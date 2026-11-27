@@ -11,8 +11,9 @@ from nnunet_mlx.runtime import import_mlx
 
 
 @pytest.mark.metal
-def test_single_channel_conv_reproduces_native_convolution_bits() -> None:
-    """Compare the kernel with ``mx.conv3d`` bit for bit in the dispatched configuration.
+@pytest.mark.parametrize("outputs", [16, 32])
+def test_single_channel_conv_reproduces_native_convolution_bits(outputs: int) -> None:
+    """Compare the kernel with ``mx.conv3d`` bit for bit for the two dispatched channel counts.
 
     The network replaces the native convolution with this kernel on the strength
     of that equality, so a changed accumulation order on either side must fail here.
@@ -21,7 +22,7 @@ def test_single_channel_conv_reproduces_native_convolution_bits() -> None:
     rng = np.random.default_rng(1117)
     values = rng.normal(size=(2, 9, 12, 10, 1)).astype(np.float32)
     values[0, :2] = 0.0  # exact zeros next to the zero padding
-    weight = rng.uniform(-0.2, 0.2, (32, 3, 3, 3, 1)).astype(np.float32)
+    weight = rng.uniform(-0.2, 0.2, (outputs, 3, 3, 3, 1)).astype(np.float32)
     inputs, weights = mx.array(values), mx.array(weight)
     got = host_array(single_channel_conv3d(inputs, weights), copy=True)
     expected = host_array(mx.conv3d(inputs, weights, 1, 1, 1), copy=True)
