@@ -114,7 +114,11 @@ def _class_counts(
     for start in range(0, target.size, block):
         expected = target.flat[start : start + block]
         predicted = prediction.flat[start : start + block]
-        sizes += np.bincount(expected[(expected >= 0) & (expected < classes)], minlength=classes)
+        # Older NumPy releases reject even in-range uint64 input to bincount.
+        sizes += np.bincount(
+            expected[(expected >= 0) & (expected < classes)].astype(np.intp, copy=False),
+            minlength=classes,
+        )
         if ignore is not None:
             sizes += np.bincount(predicted[expected != ignore], minlength=classes)
         else:

@@ -223,13 +223,14 @@ def test_warm_start_checks_source_labels_and_topology(tmp_path: Path) -> None:
         train_model(prepared, tmp_path / "bad-topology", epochs=1, initialize_from=checkpoint)
 
 
-@pytest.mark.parametrize("ignore", [None, 117])
+@pytest.mark.parametrize(("ignore", "dtype"), [(None, np.int32), (117, np.uint64)])
 def test_many_class_validation_excludes_ignored_voxels(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     tiny_model_plans: dict[str, object],
     tiny_spec: PlainConvUNetSpec,
     ignore: int | None,
+    dtype: type[np.int32] | type[np.uint64],
 ) -> None:
     from dataclasses import replace
 
@@ -241,10 +242,11 @@ def test_many_class_validation_excludes_ignored_voxels(
 
     # Strided predictions and a final label beyond the first count block.
     prediction = np.zeros((1, 400, 1600), dtype=np.uint16)[..., ::2]
-    target = np.zeros_like(prediction, dtype=np.int32)
+    target = np.zeros_like(prediction, dtype=dtype)
     prediction[0, 0, :5] = (3, 9, 3, 96, 9)
     target[0, 0, :5] = (3, 9, 1, 96, 117 if ignore is not None else 3)
     prediction[0, -1, -1], target[0, -1, -1] = 116, 116
+    target[0, 1, 0] = np.iinfo(dtype).max
     case = tmp_path / "cases" / "val"
     case.mkdir(parents=True)
     np.save(case / "image.npy", np.zeros((*target.shape, 1), dtype=np.float32))
