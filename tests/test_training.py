@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
+import numpy.typing as npt
 import pytest
 from nibabel.nifti1 import Nifti1Image
 from nnunet_reference.arrays import host_array
@@ -22,6 +23,8 @@ from nnunet_mlx.training.data import PreparedDataset
 
 if TYPE_CHECKING:
     from mlx.core import array
+
+    from nnunet_mlx.model.topology import PlainConvUNetSpec
 
 
 @pytest.mark.metal
@@ -218,6 +221,56 @@ def test_warm_start_checks_source_labels_and_topology(tmp_path: Path) -> None:
     source_weights.write_bytes(b"invalid checkpoint weights")
     with pytest.raises(ContractError, match="topology does not match"):
         train_model(prepared, tmp_path / "bad-topology", epochs=1, initialize_from=checkpoint)
+
+
+@pytest.mark.parametrize("ignore", [None, 117])
+def test_many_class_validation_excludes_ignored_voxels(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tiny_model_plans: dict[str, object],
+    tiny_spec: PlainConvUNetSpec,
+    ignore: int | None,
+) -> None:
+    from dataclasses import replace
+
+    from nnunet_mlx.data.labels import parse_dataset_label_semantics
+    from nnunet_mlx.model.network import PlainConvUNet
+    from nnunet_mlx.plans import PlansContract
+    from nnunet_mlx.training import validation
+    from nnunet_mlx.training.data import Split
+
+    # Strided predictions and a final label beyond the first count block.
+    prediction = np.zeros((1, 400, 1600), dtype=np.uint16)[..., ::2]
+    target = np.zeros_like(prediction, dtype=np.int32)
+    prediction[0, 0, :5] = (3, 9, 3, 96, 9)
+    target[0, 0, :5] = (3, 9, 1, 96, 117 if ignore is not None else 3)
+    prediction[0, -1, -1], target[0, -1, -1] = 116, 116
+    case = tmp_path / "cases" / "val"
+    case.mkdir(parents=True)
+    np.save(case / "image.npy", np.zeros((*target.shape, 1), dtype=np.float32))
+    np.save(case / "labels.npy", target)
+
+    labels = {"background": 0} | {f"class_{value}": value for value in range(1, 117)}
+    if ignore is not None:
+        labels["ignore"] = ignore
+    dataset: dict[str, object] = {"labels": labels}
+    prepared = PreparedDataset(
+        tmp_path, "test", 0, Split(("train",), ("val",)),
+        PlansContract.from_payload(tiny_model_plans, configuration="3d_fullres"),
+        dataset, parse_dataset_label_semantics(dataset), 1,
+    )
+
+    def fixed_prediction(*_args: object, **_kwargs: object) -> npt.NDArray[np.uint16]:
+        return prediction
+
+    monkeypatch.setattr(validation, "predict_labels", fixed_prediction)
+    score = validation.validate_cases(PlainConvUNet(replace(tiny_spec, num_classes=117)), prepared)
+    expected: list[float | None] = [None] * 116
+    expected[0] = 0.0
+    expected[2] = 2 / (3 if ignore is not None else 4)
+    expected[8] = 2 / (2 if ignore is not None else 3)
+    expected[95] = expected[115] = 1.0
+    assert score.per_output == tuple(expected)
 
 
 @pytest.mark.metal

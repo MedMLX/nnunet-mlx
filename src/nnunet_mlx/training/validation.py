@@ -13,7 +13,7 @@ from nnunet_mlx.errors import ContractError
 from nnunet_mlx.model.network import Network
 from nnunet_mlx.prediction.sliding_window import predict_device_logits, predict_labels
 from nnunet_mlx.runtime import import_mlx
-from nnunet_mlx.training.data import PreparedDataset
+from nnunet_mlx.training.data import Labels, PreparedDataset
 
 _mx, _ = import_mlx()
 
@@ -67,6 +67,16 @@ def validate_cases(model: Network, data: PreparedDataset) -> ValidationScore:
                     prediction = np.asarray(
                         decoded, dtype=np.bool_ if semantics.has_regions else np.int32
                     )
+                # A class-by-class scan dominates scoring once the class list is large.
+                if not semantics.has_regions and semantics.output_channels >= 96:
+                    hits, sizes = _class_counts(
+                        prediction, target,
+                        classes=semantics.output_channels, ignore=semantics.ignore_label,
+                    )
+                    for index, (hit, size) in enumerate(zip(hits, sizes, strict=True)):
+                        intersections[index] += int(hit)
+                        totals[index] += int(size)
+                    continue
                 valid = (
                     target != semantics.ignore_label if semantics.ignore_label is not None else True
                 )
@@ -87,3 +97,27 @@ def validate_cases(model: Network, data: PreparedDataset) -> ValidationScore:
     )
     measured = [score for score in scores if score is not None]
     return ValidationScore(fmean(measured) if measured else None, scores)
+
+
+def _class_counts(
+    prediction: npt.NDArray[np.uint16 | np.int32 | np.bool_],
+    target: Labels,
+    *,
+    classes: int,
+    ignore: int | None,
+) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int64]]:
+    """Count exact foreground intersections and pooled sizes for consecutive classes."""
+    hits = np.zeros(classes, dtype=np.int64)
+    sizes = np.zeros(classes, dtype=np.int64)
+    # A volume-sized intp conversion would make the scoring scratch grow with the scan.
+    block = 1 << 18
+    for start in range(0, target.size, block):
+        expected = target.flat[start : start + block]
+        predicted = prediction.flat[start : start + block]
+        sizes += np.bincount(expected[(expected >= 0) & (expected < classes)], minlength=classes)
+        if ignore is not None:
+            sizes += np.bincount(predicted[expected != ignore], minlength=classes)
+        else:
+            sizes += np.bincount(predicted, minlength=classes)
+        hits += np.bincount(predicted[expected == predicted], minlength=classes)
+    return hits[1:], sizes[1:]
