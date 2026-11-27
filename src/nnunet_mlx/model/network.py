@@ -320,7 +320,7 @@ def _single_channel_kernel_applies(conv: Conv3d, values: array) -> bool:
     pads one input channel to 16; the direct kernel matched the native
     result on CT tiles and odd-sized batches. Other output counts can select
     different MLX tiles and keep the native path. The direct output index
-is uint32; use MLX when the output would exceed its range.
+    is uint32; use MLX when the output would exceed its range.
     """
     mx = _mx()
     return (

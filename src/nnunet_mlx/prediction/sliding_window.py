@@ -7,6 +7,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from functools import lru_cache
 from importlib import import_module
 from itertools import combinations, product
+from math import prod
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
@@ -397,6 +398,7 @@ def visit_validation_label_slabs(
     _reduce_label_slabs(
         model, data_channels_first, patch_size=patch_size, num_classes=num_classes,
         mirroring_axes=(), step_fraction=0.5, accumulation="float32", consume=visit,
+        gather_validation_weights=True,
     )
     # Match full-volume inference: model/geometry errors take precedence.
     if invalid:
@@ -413,6 +415,7 @@ def _reduce_label_slabs(
     step_fraction: float,
     accumulation: str,
     consume: Callable[[int, int, array, tuple[slice, ...]], None],
+    gather_validation_weights: bool = False,
 ) -> tuple[slice, ...]:
     """Decode each completed padded label slab for a materializing consumer."""
     from nnunet_mlx.kernels.metal_normalized_labels import normalized_labels
@@ -433,6 +436,7 @@ def _reduce_label_slabs(
         model, padded, patch=patch, axes=axes, num_classes=num_classes,
         step_fraction=step_fraction, accumulation=accumulation, finalize=finalize,
         finish_update_first=not axes and accumulation == "nnunet-fp16",
+        gather_validation_weights=gather_validation_weights,
     )
     return crop
 
@@ -485,6 +489,7 @@ def _accumulate_logits(
     accumulation: str,
     finalize: Callable[[int, int, array, array], None],
     finish_update_first: bool = False,
+    gather_validation_weights: bool = False,
 ) -> None:
     """Accumulate Gaussian-weighted tiles, finalizing first-axis slabs as they complete.
 
@@ -508,10 +513,18 @@ def _accumulate_logits(
     dtype = mx.float16 if upstream_fp16 else mx.float32
     window_shape = (patch[0], *spatial[1:])
     logits = mx.zeros((*window_shape, num_classes), dtype=dtype)
-    normalizer = mx.zeros((*window_shape, 1), dtype=dtype)
     origin = 0
     weights = nnunet_fp16_gaussian(patch) if upstream_fp16 else gaussian_importance(patch)
+    gather = None
     gaussian = mx.array(weights)[..., None]
+    if (
+        gather_validation_weights and len(patch) == 3 and not axes and not upstream_fp16
+        and max(spatial) < (1 << 31) and prod(window_shape) < (1 << 31)
+    ):
+        from nnunet_mlx.kernels.metal_gaussian_slab import gaussian_slab_weights
+
+        gather = gaussian_slab_weights(steps, spatial, patch, gaussian)
+    normalizer = mx.zeros((*window_shape, 1), dtype=dtype) if gather is None else None
     add_weighted_tile = mx.compile(_add_weighted_tile, shapeless=True)
     permutation = (*range(1, padded.ndim), 0)
     volume = (mx.array(np.transpose(padded, permutation))
@@ -566,30 +579,44 @@ def _accumulate_logits(
             mx.eval(updated)
             logits[local] = updated
             del updated
-        normalizer = cast(IndexedUpdates, normalizer.at)[local].add(gaussian)
-        mx.async_eval(logits, normalizer)
+        if normalizer is None:
+            mx.async_eval(logits)
+        else:
+            normalizer = cast(IndexedUpdates, normalizer.at)[local].add(gaussian)
+            mx.async_eval(logits, normalizer)
         if finish_update_first:
             queue_next(index)
         following = starts[index + 1][0] if index + 1 < len(tiles) else spatial[0]
         if following == starts[index][0]:
             continue
         completed = following - origin
-        finalize(origin, following, logits[:completed], normalizer[:completed])
+        if normalizer is not None:
+            finalize(origin, following, logits[:completed], normalizer[:completed])
+        else:
+            assert gather is not None
+            finalize(origin, following, logits[:completed], gather(origin, following))
         if index + 1 == len(tiles):
             break
         # Carry the still-open overlap into a fresh window. Releasing the old
         # window before allocating the new one bounds the peak to one window
         # plus the overlap.
-        carried = (logits[completed:] * 1, normalizer[completed:] * 1)
-        mx.eval(*carried)
-        del logits, normalizer
+        carried_logits = logits[completed:] * 1
+        carried_weights = None if normalizer is None else normalizer[completed:] * 1
+        if carried_weights is None:
+            mx.eval(carried_logits)
+        else:
+            mx.eval(carried_logits, carried_weights)
+        del logits
+        normalizer = None
         overlap = patch[0] - completed
         logits = mx.zeros((*window_shape, num_classes), dtype=dtype)
-        normalizer = mx.zeros((*window_shape, 1), dtype=dtype)
+        if carried_weights is not None:
+            normalizer = mx.zeros((*window_shape, 1), dtype=dtype)
         if overlap:
-            logits[:overlap] = carried[0]
-            normalizer[:overlap] = carried[1]
-        del carried
+            logits[:overlap] = carried_logits
+            if normalizer is not None and carried_weights is not None:
+                normalizer[:overlap] = carried_weights
+        del carried_logits, carried_weights
         origin = following
 
 

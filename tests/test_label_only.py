@@ -48,6 +48,35 @@ def test_label_only_matches_normalized_host_logits(
 
 
 @pytest.mark.metal
+def test_gaussian_validation_slabs_preserve_ordered_weights() -> None:
+    """Every float32 addition follows tile order, even for repeated starts."""
+    from itertools import product
+
+    from nnunet_mlx.kernels.metal_gaussian_slab import gaussian_slab_weights
+    from nnunet_mlx.prediction.sliding_window import compute_steps
+    from nnunet_mlx.runtime import import_mlx
+
+    mx, _ = import_mlx()
+    shape, patch = (5, 7, 9), (3, 4, 5)
+    steps = compute_steps(shape, patch, step_fraction=0.25)
+    assert len(set(steps[0])) < len(steps[0])
+    rng = np.random.default_rng(718)
+    weights = rng.lognormal(0.0, 2.0, (*patch, 1)).astype(np.float32)
+    expected = np.zeros((*shape, 1), dtype=np.float32)
+    for origin in product(*steps):
+        tile = tuple(
+            slice(start, start + width) for start, width in zip(origin, patch, strict=True)
+        )
+        expected[tile] += weights
+    gather = gaussian_slab_weights(steps, shape, patch, mx.array(weights))
+    for first, stop in ((0, 1), (1, 3), (3, 5)):
+        slab = gather(first, stop)
+        assert slab.dtype == mx.float32
+        actual = np.asarray(slab, dtype=np.float32)
+        np.testing.assert_array_equal(actual.view(np.uint32), expected[first:stop].view(np.uint32))
+
+
+@pytest.mark.metal
 @pytest.mark.parametrize(("shape", "patch"), [((9, 3, 7), (4, 6, 6)), ((3, 7, 4), (6, 4, 7))])
 def test_validation_label_slabs_match_cropped_labels(
     shape: tuple[int, int, int], patch: tuple[int, int, int],
