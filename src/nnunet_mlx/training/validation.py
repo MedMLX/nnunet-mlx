@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 from statistics import fmean
 
 import numpy as np
@@ -11,7 +12,11 @@ from mlx import core as mx
 
 from nnunet_mlx.errors import ContractError
 from nnunet_mlx.model.network import Network
-from nnunet_mlx.prediction.sliding_window import predict_device_logits, predict_labels
+from nnunet_mlx.prediction.sliding_window import (
+    predict_device_logits,
+    predict_labels,
+    visit_validation_label_slabs,
+)
 from nnunet_mlx.runtime import import_mlx
 from nnunet_mlx.training.data import Labels, PreparedDataset
 
@@ -37,10 +42,52 @@ def validate_cases(model: Network, data: PreparedDataset) -> ValidationScore:
     )
     intersections = [0] * len(regions)
     totals = [0] * len(regions)
+
+    def count(
+        prediction: npt.NDArray[np.uint16 | np.bool_ | np.int32], target: Labels,
+    ) -> None:
+        """Add integer foreground counts from one full target or contiguous slab."""
+        # A class-by-class scan dominates scoring once the class list is large.
+        if not semantics.has_regions and semantics.output_channels >= 96:
+            hits, sizes = _class_counts(
+                prediction, target,
+                classes=semantics.output_channels, ignore=semantics.ignore_label,
+            )
+            for index, (hit, size) in enumerate(zip(hits, sizes, strict=True)):
+                intersections[index] += int(hit)
+                totals[index] += int(size)
+            return
+        valid = (
+            target != semantics.ignore_label if semantics.ignore_label is not None else True
+        )
+        for index, region in enumerate(regions):
+            label, *other_labels = region
+            truth = np.isin(target, region) if other_labels else target == label
+            positive = (
+                prediction[..., index] if semantics.has_regions else prediction == label
+            )
+            positive = positive & valid
+            intersections[index] += int(np.count_nonzero(positive & truth))
+            totals[index] += int(np.count_nonzero(positive)) + int(np.count_nonzero(truth))
+
+    def count_slab(target: Labels, offset: int, prediction: npt.NDArray[np.uint16]) -> None:
+        """Pool the completed planes of the current case before moving on."""
+        count(prediction, target[offset : offset + prediction.shape[0]])
+
     model.eval()
     try:
         for identifier in data.split.val:
             image, labels = data.arrays(identifier)
+            # Avoid a full uint16 allocation once the label map would exceed 128 MiB.
+            if (
+                not semantics.has_regions and semantics.output_channels == 3 and len(patch) == 3
+                and labels.shape[0] > patch[0] and labels.size > (64 << 20)
+            ):
+                visit_validation_label_slabs(
+                    model, np.moveaxis(image, -1, 0), patch_size=patch,
+                    num_classes=semantics.output_channels, consume=partial(count_slab, labels),
+                )
+                continue
             items = ((image, labels),) if len(patch) == 3 else zip(image, labels, strict=True)
             for values, target in items:
                 channels_first = np.moveaxis(values, -1, 0)
@@ -67,28 +114,7 @@ def validate_cases(model: Network, data: PreparedDataset) -> ValidationScore:
                     prediction = np.asarray(
                         decoded, dtype=np.bool_ if semantics.has_regions else np.int32
                     )
-                # A class-by-class scan dominates scoring once the class list is large.
-                if not semantics.has_regions and semantics.output_channels >= 96:
-                    hits, sizes = _class_counts(
-                        prediction, target,
-                        classes=semantics.output_channels, ignore=semantics.ignore_label,
-                    )
-                    for index, (hit, size) in enumerate(zip(hits, sizes, strict=True)):
-                        intersections[index] += int(hit)
-                        totals[index] += int(size)
-                    continue
-                valid = (
-                    target != semantics.ignore_label if semantics.ignore_label is not None else True
-                )
-                for index, region in enumerate(regions):
-                    label, *other_labels = region
-                    truth = np.isin(target, region) if other_labels else target == label
-                    positive = (
-                        prediction[..., index] if semantics.has_regions else prediction == label
-                    )
-                    positive = positive & valid
-                    intersections[index] += int(np.count_nonzero(positive & truth))
-                    totals[index] += int(np.count_nonzero(positive)) + int(np.count_nonzero(truth))
+                count(prediction, target)
     finally:
         model.train()
     scores = tuple(

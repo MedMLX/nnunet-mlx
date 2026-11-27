@@ -5,10 +5,16 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import numpy as np
+import numpy.typing as npt
 import pytest
 from nnunet_reference.oracle.network import real_image_input
 
-from nnunet_mlx.prediction.sliding_window import predict_labels, predict_logits
+from nnunet_mlx.errors import ContractError
+from nnunet_mlx.prediction.sliding_window import (
+    predict_labels,
+    predict_logits,
+    visit_validation_label_slabs,
+)
 
 if TYPE_CHECKING:
     from mlx.core import array
@@ -39,6 +45,67 @@ def test_label_only_matches_normalized_host_logits(
         step_fraction=0.5, accumulation=accumulation,
     )
     np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.metal
+@pytest.mark.parametrize(("shape", "patch"), [((9, 3, 7), (4, 6, 6)), ((3, 7, 4), (6, 4, 7))])
+def test_validation_label_slabs_match_cropped_labels(
+    shape: tuple[int, int, int], patch: tuple[int, int, int],
+) -> None:
+    """Cover first-axis overlap, odd minimum padding, and invalid padded logits."""
+    from nnunet_mlx.runtime import import_mlx
+
+    mx, _ = import_mlx()
+    values = (np.arange(np.prod(shape), dtype=np.float32).reshape((1, *shape)) % 8) + 1
+
+    def model(tile: array) -> array:
+        """Map coordinate-coded values to classes and put NaNs outside the real grid."""
+        x = mx.where(tile == 0, float("nan"), tile)
+        return mx.concatenate((4 - x, x - 4, mx.zeros_like(x)), axis=-1)
+
+    expected = predict_labels(model, values, patch_size=patch, num_classes=3)
+    actual = np.empty_like(expected)
+    next_plane = 0
+
+    def consume(offset: int, slab: npt.NDArray[np.uint16]) -> None:
+        """Place labels on the caller's unpadded grid."""
+        nonlocal next_plane
+        assert offset == next_plane
+        next_plane += slab.shape[0]
+        actual[offset:next_plane] = slab
+
+    visit_validation_label_slabs(model, values, patch_size=patch, num_classes=3, consume=consume)
+    assert next_plane == shape[0]
+    np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.metal
+@pytest.mark.parametrize("late_shape_failure", [False, True])
+def test_validation_label_slabs_preserve_prediction_failures(late_shape_failure: bool) -> None:
+    """Report an invalid crop only if all model forwards passed their output contract."""
+    from nnunet_mlx.runtime import import_mlx
+
+    mx, _ = import_mlx()
+    forwards = 0
+
+    def model(tile: array) -> array:
+        """Disable the class head on the last tile only in the shape failure case."""
+        nonlocal forwards
+        forwards += 1
+        if forwards == 3 and late_shape_failure:
+            return tile
+        first = mx.full(tile.shape, float("nan")) if forwards == 1 else tile
+        return mx.concatenate((first, tile, tile), axis=-1)
+
+    def unused(_offset: int, _slab: npt.NDArray[np.uint16]) -> None:
+        """Discard any partial prediction."""
+
+    label = "model output shape" if late_shape_failure else "non-finite logits"
+    with pytest.raises(ContractError, match=label):
+        visit_validation_label_slabs(
+            model, np.ones((1, 8, 4, 4), dtype=np.float32),
+            patch_size=(4, 4, 4), num_classes=3, consume=unused,
+        )
 
 
 @pytest.mark.host

@@ -335,28 +335,20 @@ def predict_labels(
     ``predict_logits``. Equal normalized values choose the earliest channel.
     This path does not resample logits or average multiple folds.
     """
-    from nnunet_mlx.kernels.metal_normalized_labels import INVALID_LABEL, normalized_labels
+    from nnunet_mlx.kernels.metal_normalized_labels import INVALID_LABEL
 
-    if data_channels_first.ndim != 4 or len(patch_size) != 3:
-        raise ContractError("label-only inference requires three-dimensional class data")
-    patch, axes = _validate_request(data_channels_first, patch_size, num_classes, mirroring_axes)
-    padded, crop = _pad_minimum(data_channels_first, patch)
     mx, _ = import_mlx()
     slabs: list[array] = []
 
-    def finalize(start: int, stop: int, logits: array, normalizer: array) -> None:
-        """Reduce normalized logits to class labels for one completed slab."""
-        del start, stop
-        labels = normalized_labels(
-            logits, normalizer, round_to_float16=accumulation == "nnunet-fp16",
-        )
+    def collect(_start: int, _stop: int, labels: array, _crop: tuple[slice, ...]) -> None:
+        """Keep materialized slabs for the exported mask."""
         mx.eval(labels)
         slabs.append(labels)
 
-    _accumulate_logits(
-        model, padded, patch=patch, axes=axes, num_classes=num_classes,
-        step_fraction=step_fraction, accumulation=accumulation, finalize=finalize,
-        finish_update_first=not axes and accumulation == "nnunet-fp16",
+    crop = _reduce_label_slabs(
+        model, data_channels_first, patch_size=patch_size, num_classes=num_classes,
+        mirroring_axes=mirroring_axes, step_fraction=step_fraction,
+        accumulation=accumulation, consume=collect,
     )
     cropped = mx.concatenate(slabs, axis=0)[crop]
     # The host-logit path also excludes minimum padding before checking finiteness.
@@ -365,6 +357,84 @@ def predict_labels(
     if not bool(finite.item()):
         raise ContractError("sliding-window inference produced non-finite logits")
     return np.asarray(cropped, dtype=np.uint16)
+
+
+def visit_validation_label_slabs(
+    model: PredictionModel,
+    data_channels_first: InputArray,
+    *,
+    patch_size: Sequence[int],
+    num_classes: int,
+    consume: Callable[[int, npt.NDArray[np.uint16]], None],
+) -> None:
+    """Score native 3-D validation slabs without building a full prediction.
+
+    The consumer runs synchronously after clipping minimum padding and checking
+    the labels for non-finite logits. Its offset is relative to the input grid.
+    No mirroring or half-precision accumulation is used. A consumer must not
+    publish intermediate results: the case can still fail after a valid slab.
+    """
+    from nnunet_mlx.kernels.metal_normalized_labels import INVALID_LABEL
+
+    mx, _ = import_mlx()
+    invalid = False
+
+    def visit(start: int, stop: int, labels: array, crop: tuple[slice, ...]) -> None:
+        """Transfer one cropped slab and then release its device storage."""
+        nonlocal invalid
+        first = crop[0]
+        lower, upper = max(start, first.start), min(stop, first.stop)
+        if lower >= upper:
+            mx.eval(labels)
+            return
+        selected = labels[(slice(lower - start, upper - start), *crop[1:])]
+        mx.eval(selected)
+        host = np.asarray(selected, dtype=np.uint16)
+        invalid |= int(host.max(initial=0)) == INVALID_LABEL
+        if not invalid:
+            consume(lower - first.start, host)
+
+    _reduce_label_slabs(
+        model, data_channels_first, patch_size=patch_size, num_classes=num_classes,
+        mirroring_axes=(), step_fraction=0.5, accumulation="float32", consume=visit,
+    )
+    # Match full-volume inference: model/geometry errors take precedence.
+    if invalid:
+        raise ContractError("sliding-window inference produced non-finite logits")
+
+
+def _reduce_label_slabs(
+    model: PredictionModel,
+    data_channels_first: InputArray,
+    *,
+    patch_size: Sequence[int],
+    num_classes: int,
+    mirroring_axes: Sequence[int],
+    step_fraction: float,
+    accumulation: str,
+    consume: Callable[[int, int, array, tuple[slice, ...]], None],
+) -> tuple[slice, ...]:
+    """Decode each completed padded label slab for a materializing consumer."""
+    from nnunet_mlx.kernels.metal_normalized_labels import normalized_labels
+
+    if data_channels_first.ndim != 4 or len(patch_size) != 3:
+        raise ContractError("label-only inference requires three-dimensional class data")
+    patch, axes = _validate_request(data_channels_first, patch_size, num_classes, mirroring_axes)
+    padded, crop = _pad_minimum(data_channels_first, patch)
+
+    def finalize(start: int, stop: int, logits: array, normalizer: array) -> None:
+        """Run reduction in the same order as tile accumulation."""
+        labels = normalized_labels(
+            logits, normalizer, round_to_float16=accumulation == "nnunet-fp16",
+        )
+        consume(start, stop, labels, crop)
+
+    _accumulate_logits(
+        model, padded, patch=patch, axes=axes, num_classes=num_classes,
+        step_fraction=step_fraction, accumulation=accumulation, finalize=finalize,
+        finish_update_first=not axes and accumulation == "nnunet-fp16",
+    )
+    return crop
 
 
 @lru_cache(maxsize=2)
