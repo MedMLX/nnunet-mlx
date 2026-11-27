@@ -300,12 +300,12 @@ def _unbiased_convolution(conv: Conv3d, values: array | tuple[array, array]) -> 
 
 
 def _convolve_part(conv: Conv3d, values: array, weight: array) -> array:
-    """Use Metal fragments sized to the qualified full-resolution channel counts."""
+    """Use Metal fragments sized to the qualified channel counts and resolutions."""
     mx = _mx()
     if _conv3d_to_16_applies(conv, values, weight):
         return conv3d_to_16(values, weight)
     if (
-        values.shape == (1, 128, 128, 128, 32)
+        values.shape in ((1, 48, 48, 48, 32), (1, 128, 128, 128, 32))
         and weight.shape == (32, 3, 3, 3, 32)
         and values.dtype == weight.dtype == mx.float32
         and _all_ones(conv.stride)

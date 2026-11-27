@@ -11,14 +11,16 @@ from nnunet_mlx.runtime import import_mlx
 
 
 @pytest.mark.metal
-@pytest.mark.parametrize(("inputs", "outputs"), [(32, 32), (16, 16), (32, 16)])
-def test_fullres_conv3d_matches_native_bits_for_strided_inputs_and_weights(
-    inputs: int, outputs: int,
+@pytest.mark.parametrize(
+    ("inputs", "outputs", "width"), [(32, 32, 32), (32, 32, 48), (16, 16, 32), (32, 16, 32)],
+)
+def test_tiled_conv3d_matches_native_bits_for_strided_inputs_and_weights(
+    inputs: int, outputs: int, width: int,
 ) -> None:
     """Cover strip boundaries, zero padding, and both weight slices of a decoder layer."""
     mx, _ = import_mlx()
     rng = np.random.default_rng(291)
-    features = mx.array(rng.standard_normal((2, 5, 7, 32, inputs * 2), dtype=np.float32))
+    features = mx.array(rng.standard_normal((2, 5, 7, width, inputs * 2), dtype=np.float32))
     weights = mx.array(rng.standard_normal((outputs, 3, 3, 3, inputs * 2), dtype=np.float32))
     convolve = conv3d_32 if outputs == 32 else conv3d_to_16
     for start in (0, inputs):
