@@ -7,7 +7,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from functools import lru_cache
 from importlib import import_module
 from itertools import combinations, product
-from math import ceil
+from math import ceil, prod
 from sys import maxsize
 from typing import TYPE_CHECKING, cast
 
@@ -355,7 +355,7 @@ def predict_labels(
     ``predict_logits``. Equal normalized values choose the earliest channel.
     This path does not resample logits or average multiple folds.
     """
-    from nnunet_mlx.kernels.metal_normalized_labels import INVALID_LABEL, normalized_labels
+    from nnunet_mlx.kernels.metal_normalized_labels import INVALID_LABEL
 
     if data_channels_first.ndim != 4 or len(patch_size) != 3:
         raise ContractError("label-only inference requires three-dimensional class data")
@@ -363,24 +363,94 @@ def predict_labels(
     padded, crop = _pad_minimum(data_channels_first, patch)
     output = np.empty(data_channels_first.shape[1:], dtype=np.uint16)
 
+    def collect(destination: slice, labels: array) -> None:
+        """Copy the retained labels into the host output."""
+        output[destination] = np.asarray(labels)
+
+    _reduce_label_slabs(
+        model, padded, crop, patch=patch, axes=axes, num_classes=num_classes,
+        step_fraction=step_fraction,
+        accumulation=accumulation, consume=collect,
+    )
+    if output.max(initial=0) == INVALID_LABEL:
+        raise ContractError("sliding-window inference produced non-finite logits")
+    return output
+
+
+def visit_validation_label_slabs(
+    model: PredictionModel,
+    data_channels_first: InputArray,
+    *,
+    patch_size: Sequence[int],
+    num_classes: int,
+    consume: Callable[[int, npt.NDArray[np.uint16]], None],
+) -> None:
+    """Score native 3-D validation slabs without building a full prediction.
+
+    The consumer runs synchronously after clipping minimum padding and checking
+    the labels for non-finite logits. Its offset is relative to the input grid.
+    No mirroring or half-precision accumulation is used. A consumer must not
+    publish intermediate results: the case can still fail after a valid slab.
+    """
+    from nnunet_mlx.kernels.metal_normalized_labels import INVALID_LABEL
+
+    if data_channels_first.ndim != 4 or len(patch_size) != 3:
+        raise ContractError("label-only inference requires three-dimensional class data")
+    patch, axes = _validate_request(data_channels_first, patch_size, num_classes, ())
+    padded, crop = _pad_minimum(data_channels_first, patch)
+    invalid = False
+
+    def visit(destination: slice, labels: array) -> None:
+        """Transfer one cropped slab and then release its device storage."""
+        nonlocal invalid
+        host = np.asarray(labels, dtype=np.uint16)
+        invalid |= int(host.max(initial=0)) == INVALID_LABEL
+        if not invalid:
+            consume(destination.start, host)
+
+    _reduce_label_slabs(
+        model, padded, crop, patch=patch, axes=axes, num_classes=num_classes,
+        step_fraction=0.5, accumulation="float32", consume=visit,
+        gather_validation_weights=True,
+    )
+    # Match full-volume inference: model/geometry errors take precedence.
+    if invalid:
+        raise ContractError("sliding-window inference produced non-finite logits")
+
+
+def _reduce_label_slabs(
+    model: PredictionModel,
+    padded: InputArray,
+    crop: tuple[slice, ...],
+    *,
+    patch: tuple[int, ...],
+    axes: tuple[int, ...],
+    num_classes: int,
+    step_fraction: float,
+    accumulation: str,
+    consume: Callable[[slice, array], None],
+    gather_validation_weights: bool = False,
+) -> None:
+    """Pass each cropped label slab and its input-grid slice to the consumer."""
+    from nnunet_mlx.kernels.metal_normalized_labels import normalized_labels
+
     def finalize(start: int, stop: int, logits: array, normalizer: array) -> None:
-        """Reduce normalized logits and copy the retained labels to the host."""
+        """Run reduction in the same order as tile accumulation."""
+        placement = _cropped_slab(crop, start, stop)
+        if placement is None:
+            return
+        source, destination = placement
         labels = normalized_labels(
             logits, normalizer, round_to_float16=accumulation == "nnunet-fp16",
         )
-        placement = _cropped_slab(crop, start, stop)
-        if placement is not None:
-            source, destination = placement
-            output[destination] = np.asarray(labels[source])
+        consume(destination, labels[source])
 
     _accumulate_logits(
         model, padded, patch=patch, axes=axes, num_classes=num_classes,
         step_fraction=step_fraction, accumulation=accumulation, finalize=finalize,
         finish_update_first=not axes and accumulation == "nnunet-fp16",
+        gather_validation_weights=gather_validation_weights,
     )
-    if output.max(initial=0) == INVALID_LABEL:
-        raise ContractError("sliding-window inference produced non-finite logits")
-    return output
 
 
 @lru_cache(maxsize=2)
@@ -431,6 +501,7 @@ def _accumulate_logits(
     accumulation: str,
     finalize: Callable[[int, int, array, array], None],
     finish_update_first: bool = False,
+    gather_validation_weights: bool = False,
 ) -> None:
     """Accumulate Gaussian-weighted tiles, finalizing first-axis slabs as they complete.
 
@@ -454,10 +525,18 @@ def _accumulate_logits(
     dtype = mx.float16 if upstream_fp16 else mx.float32
     window_shape = (patch[0], *spatial[1:])
     logits = mx.zeros((*window_shape, num_classes), dtype=dtype)
-    normalizer = mx.zeros((*window_shape, 1), dtype=dtype)
     origin = 0
     weights = nnunet_fp16_gaussian(patch) if upstream_fp16 else gaussian_importance(patch)
+    gather = None
     gaussian = mx.array(weights)[..., None]
+    if (
+        gather_validation_weights and len(patch) == 3 and not axes and not upstream_fp16
+        and max(spatial) < (1 << 31) and prod(window_shape) < (1 << 31)
+    ):
+        from nnunet_mlx.kernels.metal_gaussian_slab import gaussian_slab_weights
+
+        gather = gaussian_slab_weights(steps, spatial, patch, gaussian)
+    normalizer = mx.zeros((*window_shape, 1), dtype=dtype) if gather is None else None
     add_weighted_tile = mx.compile(_add_weighted_tile, shapeless=True)
     permutation = (*range(1, padded.ndim), 0)
     volume = (mx.array(np.transpose(padded, permutation))
@@ -507,8 +586,11 @@ def _accumulate_logits(
             mx.eval(updated)
             logits[local] = updated
             del updated
-        normalizer = cast(IndexedUpdates, normalizer.at)[local].add(gaussian)
-        mx.async_eval(logits, normalizer)
+        if normalizer is None:
+            mx.async_eval(logits)
+        else:
+            normalizer = cast(IndexedUpdates, normalizer.at)[local].add(gaussian)
+            mx.async_eval(logits, normalizer)
         if upcoming is not None and finish_update_first:
             queued.append(forward(upcoming))
         following = spatial[0] if upcoming is None else upcoming[0].start
@@ -517,22 +599,33 @@ def _accumulate_logits(
         if following == origin:
             continue
         completed = following - origin
-        finalize(origin, following, logits[:completed], normalizer[:completed])
+        if normalizer is not None:
+            finalize(origin, following, logits[:completed], normalizer[:completed])
+        else:
+            assert gather is not None
+            finalize(origin, following, logits[:completed], gather(origin, following))
         if upcoming is None:
             break
         # Carry the still-open overlap into a fresh window. Releasing the old
         # window before allocating the new one bounds the peak to one window
         # plus the overlap.
-        carried = (logits[completed:] * 1, normalizer[completed:] * 1)
-        mx.eval(*carried)
-        del logits, normalizer
+        carried_logits = logits[completed:] * 1
+        carried_weights = None if normalizer is None else normalizer[completed:] * 1
+        if carried_weights is None:
+            mx.eval(carried_logits)
+        else:
+            mx.eval(carried_logits, carried_weights)
+        del logits
+        normalizer = None
         overlap = patch[0] - completed
         logits = mx.zeros((*window_shape, num_classes), dtype=dtype)
-        normalizer = mx.zeros((*window_shape, 1), dtype=dtype)
+        if carried_weights is not None:
+            normalizer = mx.zeros((*window_shape, 1), dtype=dtype)
         if overlap:
-            logits[:overlap] = carried[0]
-            normalizer[:overlap] = carried[1]
-        del carried
+            logits[:overlap] = carried_logits
+            if normalizer is not None and carried_weights is not None:
+                normalizer[:overlap] = carried_weights
+        del carried_logits, carried_weights
         origin = following
 
 

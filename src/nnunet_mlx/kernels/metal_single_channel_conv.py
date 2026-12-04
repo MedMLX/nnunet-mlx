@@ -11,8 +11,8 @@ One thread per voxel reads the 27 input taps once, with zeros for taps in the
 padding, and reuses them for every output channel. Each output starts from
 zero and accumulates its taps with ``fma`` in weight memory order (depth,
 height, width). MLX compiles custom kernels in ``safe`` math mode, so that
-chain is not reassociated. For one input channel and 32 output channels the
-result has the same bits as ``mx.conv3d``. That equality is measured against
+chain is not reassociated. With 16 or 32 output channels the result has the
+same bits as ``mx.conv3d``. That equality is measured against
 MLX 0.32.5, not guaranteed by its API, so the dispatch in
 ``nnunet_mlx.model.network`` is limited to the compared configuration.
 """

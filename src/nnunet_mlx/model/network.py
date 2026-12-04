@@ -12,7 +12,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, cast
 
 from nnunet_mlx.errors import ContractError
-from nnunet_mlx.kernels.metal_conv3d_32 import conv3d_32
+from nnunet_mlx.kernels.metal_conv3d_32 import conv3d_32, conv3d_to_16
 from nnunet_mlx.kernels.metal_native_norm import instance_norm
 from nnunet_mlx.kernels.metal_single_channel_conv import single_channel_conv3d
 from nnunet_mlx.model.topology import PlainConvUNetSpec, ResidualEncoderUNetSpec, SpatialShape
@@ -268,6 +268,8 @@ def _unbiased_convolution(conv: Conv3d, values: array | tuple[array, array]) -> 
         return _convolve_part(conv, values, weight)
     if not _split_concatenated_input(conv, values):
         concatenated = mx.concatenate(values, axis=-1)
+        if _conv3d_to_16_applies(conv, concatenated, weight):
+            return conv3d_to_16(concatenated, weight)
         return mx.conv3d(concatenated, weight, conv.stride, conv.padding, conv.dilation)
     first, second = values
     split = first.shape[-1]
@@ -277,10 +279,12 @@ def _unbiased_convolution(conv: Conv3d, values: array | tuple[array, array]) -> 
 
 
 def _convolve_part(conv: Conv3d, values: array, weight: array) -> array:
-    """Use the 32-channel Metal kernel on the qualified 128³ native resolution."""
+    """Use Metal fragments sized to the qualified channel counts and resolutions."""
     mx = _mx()
+    if _conv3d_to_16_applies(conv, values, weight):
+        return conv3d_to_16(values, weight)
     if (
-        values.shape == (1, 128, 128, 128, 32)
+        values.shape in ((1, 48, 48, 48, 32), (1, 128, 128, 128, 32))
         and weight.shape == (32, 3, 3, 3, 32)
         and values.dtype == weight.dtype == mx.float32
         and _all_ones(conv.stride)
@@ -291,16 +295,29 @@ def _convolve_part(conv: Conv3d, values: array, weight: array) -> array:
     return mx.conv3d(values, weight, conv.stride, conv.padding, conv.dilation)
 
 
+def _conv3d_to_16_applies(conv: Conv3d, values: array, weight: array) -> bool:
+    """Select the two 16-output convolutions compared with native MLX at 96³."""
+    if values.shape[:4] != (1, 96, 96, 96) or values.shape[-1] not in (16, 32):
+        return False
+    mx = _mx()
+    return (
+        weight.shape == (16, 3, 3, 3, values.shape[-1])
+        and values.dtype == weight.dtype == mx.float32
+        and _all_ones(conv.stride)
+        and _all_ones(conv.dilation)
+        and _all_ones(conv.padding)
+    )
+
+
 def _single_channel_kernel_applies(conv: Conv3d, values: array) -> bool:
     """Return whether ``conv`` is the one-channel convolution compared bit for bit with MLX.
 
-    The configuration is the first convolution of the released liver model:
-    one float32 input channel to 32 outputs, 3x3x3 kernel, stride 1, padding 1
-    and dilation 1. MLX 0.32.5 pads that input to 16 channels; the direct
-    kernel gave identical bits on CT tiles, other spatial shapes and batch
-    sizes, and with unrelated weights. Other output channel counts, some of
-    which select different MLX tile sizes, were not compared and keep the
-    native path.
+    This covers the first convolution of the released liver model (32
+    outputs) and the narrower native training plans (16 outputs). MLX 0.32.5
+    pads one input channel to 16; the direct kernel matched the native
+    result on CT tiles and odd-sized batches. Other output counts can select
+    different MLX tiles and keep the native path. The direct output index
+    is uint32; use MLX when the output would exceed its range.
     """
     mx = _mx()
     return (
@@ -308,7 +325,9 @@ def _single_channel_kernel_applies(conv: Conv3d, values: array) -> bool:
         and values.shape[-1] == 1
         and values.dtype == mx.float32
         and conv.weight.dtype == mx.float32
-        and tuple(conv.weight.shape) == (32, 3, 3, 3, 1)
+        and conv.weight.shape[0] in (16, 32)
+        and tuple(conv.weight.shape[1:]) == (3, 3, 3, 1)
+        and values.size * conv.weight.shape[0] <= (1 << 32)
         and _all_ones(conv.stride)
         and _all_ones(conv.padding)
         and _all_ones(conv.dilation)
