@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from nibabel.nifti1 import Nifti1Image
 from nnunet_reference.arrays import host_array
 
@@ -173,9 +175,125 @@ def test_native_training_resume_and_nifti_prediction(tmp_path: Path) -> None:
 
 
 @pytest.mark.metal
-def test_warm_start_checks_source_labels_and_topology(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("role", "invalid"), [("train", -3), ("train", 2), ("val", -3), ("val", 2)],
+)
+def test_resume_rejects_invalid_prepared_labels_and_preserves_last_good_epoch(
+    tmp_path: Path, role: str, invalid: int,
+) -> None:
+    from nnunet_mlx import prepare_training_data, train_model
+
+    raw, model = tmp_path / "raw", tmp_path / "model"
+    _write_dataset(raw)
+    data = prepare_training_data(raw, tmp_path / "prepared", patch_size=(16, 16, 16))
+    final = train_model(data, model, epochs=1, options={
+        "steps_per_epoch": 8, "seed": 731, "focus_label": 1, "validate_every": 1,
+        "precision": "bfloat16", "spatial_augment": True, "recompute_stages": 1,
+    })
+    fold = final.parent
+    snapshot = fold / "checkpoint_epoch_1"
+    watched = (fold / "training.safetensors", model / "metrics.json",
+               snapshot / "state.json", snapshot / "weights.safetensors")
+    before = {path: path.read_bytes() for path in watched}
+
+    cases = data.split.train if role == "train" else data.split.val
+    originals: dict[Path, bytes] = {}
+    for case in cases:
+        labels = data.folder / "cases" / case / "labels.npy"
+        originals[labels] = labels.read_bytes()
+        targets = np.load(labels, allow_pickle=False).astype(np.int16)
+        location = tuple(size // 2 for size in targets.shape)
+        if role == "train":
+            # Use background in the overlap of every possible crop. Changing a foreground
+            # voxel would also invalidate its coordinate cache, masking the label check.
+            overlap = tuple(
+                (max(0, size - width), min(size, width))
+                for size, width in zip(
+                    targets.shape, data.plans.configuration.patch_size, strict=True,
+                )
+            )
+            assert all(start < stop for start, stop in overlap)
+            location = tuple(start for start, _ in overlap)
+            assert targets[location] == 0
+        targets[location] = invalid
+        np.save(labels, targets, allow_pickle=False)
+
+    with pytest.raises(ContractError, match=r"prepared labels .* absent from dataset\.json"):
+        train_model(data, model, resume=True, epochs=2)
+    assert not (fold / "checkpoint_epoch_2").exists()
+    assert (fold / "checkpoint_best").resolve() == final.resolve() == snapshot
+    assert {path: path.read_bytes() for path in watched} == before
+    for labels, original in originals.items():
+        labels.write_bytes(original)
+    assert read_json_object(
+        train_model(data, model, resume=True, epochs=2) / "state.json"
+    )["current_epoch"] == 2
+
+
+@pytest.mark.metal
+def test_native_training_allows_declared_ignore_label_in_prepared_cache(tmp_path: Path) -> None:
+    from nnunet_mlx import prepare_training_data, train_model
+
+    raw = tmp_path / "raw"
+    _write_dataset(raw)
+    dataset_file = raw / "dataset.json"
+    dataset = read_json_object(dataset_file)
+    dataset["labels"] = {"background": 0, "ellipsoid": 1, "ignore": 2}
+    dataset_file.write_text(json.dumps(dataset), encoding="utf-8")
+    nibabel = import_module("nibabel")
+    for label_file in (raw / "labelsTr").glob("*.nii.gz"):
+        image = Nifti1Image.from_filename(str(label_file))
+        target = np.asarray(image.dataobj, dtype=np.uint8).copy()
+        target[9, 10, 10] = 2
+        nibabel.save(Nifti1Image(target, image.affine), label_file)
+    data = prepare_training_data(raw, tmp_path / "prepared", patch_size=(16, 16, 16))
+    for case in (*data.split.train, *data.split.val):
+        _, labels = data.arrays(case)
+        assert {int(label) for label in np.unique(labels)} == {0, 1, 2}
+    final = train_model(data, tmp_path / "run", epochs=1, options={"steps_per_epoch": 2})
+    assert read_json_object(final / "state.json")["current_epoch"] == 1
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("malformed", ["text", "archive", "truncated_archive", "empty_spatial"])
+def test_prepared_arrays_reject_malformed_numpy_cache(tmp_path: Path, malformed: str) -> None:
+    from nnunet_mlx import prepare_training_data
+
+    raw = tmp_path / "raw"
+    _write_dataset(raw)
+    data = prepare_training_data(raw, tmp_path / "prepared", patch_size=(16, 16, 16))
+    case = data.split.train[0]
+    folder = data.folder / "cases" / case
+    image, labels = data.arrays(case)
+    image_path = folder / "image.npy"
+    if malformed == "text":
+        image_path.write_bytes(b"not a NumPy file")
+    elif malformed == "archive":
+        with image_path.open("wb") as output:
+            np.savez(output, arrays=np.zeros(1, dtype=np.float32), allow_pickle=False)
+    elif malformed == "truncated_archive":
+        image_path.write_bytes(b"PK\x03\x04truncated zip")
+    else:
+        np.save(image_path, np.empty((0, *image.shape[1:]), dtype=np.float32))
+        np.save(folder / "labels.npy", np.empty((0, *labels.shape[1:]), dtype=np.uint8))
+    with pytest.raises(ContractError, match=f"prepared .*{case}"):
+        data.arrays(case)
+
+
+@pytest.mark.metal
+@settings(max_examples=6, deadline=None, derandomize=True)
+@given(
+    label=st.text(alphabet="abcdefghijklmnopqrstuvwxyz ", max_size=24)
+    .map(lambda text: f"other {text}"),
+    slope=st.floats(0.05, 0.9, allow_nan=False, allow_infinity=False),
+)
+@example(label="other structure", slope=0.2)
+def test_warm_start_checks_source_labels_and_topology(
+    tmp_path_factory: pytest.TempPathFactory, label: str, slope: float,
+) -> None:
     from nnunet_mlx import TrainingOverrides, prepare_training_data, train_model
 
+    tmp_path = tmp_path_factory.mktemp("warm-start")
     raw, original = tmp_path / "raw", tmp_path / "original"
     _write_dataset(raw)
     prepared = prepare_training_data(str(raw), str(tmp_path / "prepared"), patch_size=(16, 16, 16))
@@ -197,7 +315,7 @@ def test_warm_start_checks_source_labels_and_topology(tmp_path: Path) -> None:
 
     dataset_path = original / "dataset.json"
     dataset = read_json_object(dataset_path)
-    changed = dataset | {"labels": {"background": 0, "other structure": 1}}
+    changed = dataset | {"labels": {"background": 0, label: 1}}
     dataset_path.write_text(json.dumps(changed), encoding="utf-8")
     with pytest.raises(ContractError, match="labels do not match"):
         train_model(prepared, tmp_path / "bad-labels", epochs=1, initialize_from=checkpoint)
@@ -209,7 +327,7 @@ def test_warm_start_checks_source_labels_and_topology(tmp_path: Path) -> None:
     config = parse_mapping(configs["3d_fullres"], name="configuration")
     arch = parse_mapping(config["architecture"], name="architecture")
     kwargs = parse_mapping(arch["arch_kwargs"], name="architecture keyword arguments")
-    kwargs["nonlin_kwargs"] = {"negative_slope": 0.2}
+    kwargs["nonlin_kwargs"] = {"negative_slope": slope}
     arch["arch_kwargs"] = kwargs
     config["architecture"] = arch
     configs["3d_fullres"] = config
@@ -221,22 +339,66 @@ def test_warm_start_checks_source_labels_and_topology(tmp_path: Path) -> None:
 
 
 @pytest.mark.metal
-def test_dice_respects_patch_grouping() -> None:
+@settings(max_examples=24, deadline=None, derandomize=True)
+@given(
+    foreground=st.tuples(*(st.integers(1, 15) for _ in range(4))),
+    balanced=st.booleans(),
+)
+def test_dice_respects_patch_grouping_and_ce_class_weights(
+    foreground: tuple[int, int, int, int], balanced: bool,
+) -> None:
+    """Match the binary soft-Dice and class-weighted CE formulas for uneven groups."""
     from nnunet_mlx.data.labels import parse_dataset_label_semantics
     from nnunet_mlx.training.step import segmentation_loss
 
     mx, _ = import_mlx()
     semantics = parse_dataset_label_semantics({"labels": {"background": 0, "target": 1}})
-    logits = mx.log(mx.array([[[[0.9, 0.1], [0.5, 0.5]]], [[[0.6, 0.4], [0.8, 0.2]]]]))
+    p0, p1, p2, p3 = (value / 16 for value in foreground)
+    probabilities = np.array((p0, p1, p2, p3), dtype=np.float32).reshape(2, 1, 2)
+    logits = mx.log(mx.array(np.stack((1 - probabilities, probabilities), axis=-1)))
     labels = mx.array([[[0, 1]], [[1, 1]]])
-    ce = -math.log(0.9 * 0.5 * 0.4 * 0.2) / 4
-    pooled = 1 - 2.2 / 4.2
-    per_patch = 1 - (1.0 / 1.6 + 1.2 / 2.6) / 2
-    assert segmentation_loss(semantics, batch_dice=True)(logits, labels).item() == pytest.approx(
-        ce + pooled
-    )
-    assert segmentation_loss(semantics, batch_dice=False)(logits, labels).item() == pytest.approx(
-        ce + per_patch
+    weight = 1 / math.sqrt(3) if balanced else 1
+    ce = -(math.log(1 - p0) + weight * math.log(p1 * p2 * p3)) / (1 + 3 * weight)
+    pooled = 1 - 2 * (p1 + p2 + p3) / (p0 + p1 + p2 + p3 + 3)
+    per_patch = 1 - p1 / (p0 + p1 + 1) - (p2 + p3) / (p2 + p3 + 2)
+    for batch_dice, expected in ((True, pooled), (False, per_patch)):
+        loss = segmentation_loss(semantics, batch_dice=batch_dice, balanced_ce=balanced)
+        assert loss(logits, labels).item() == pytest.approx(ce + expected)
+
+
+@pytest.mark.metal
+@pytest.mark.parametrize("balanced_ce", [False, True])
+@pytest.mark.parametrize("batch_dice", [False, True])
+def test_class_loss_is_invariant_to_common_logit_offsets(
+    balanced_ce: bool, batch_dice: bool,
+) -> None:
+    from mlx.core import grad
+
+    from nnunet_mlx.data.labels import parse_dataset_label_semantics
+    from nnunet_mlx.training.step import segmentation_loss
+
+    mx, _ = import_mlx()
+    semantics = parse_dataset_label_semantics({
+        "labels": {"background": 0, "organ": 1, "lesion": 2, "ignore": 3},
+    })
+    targets = mx.array([[0, 1, 1, 2, -1], [0, 0, 1, -1, -1]], dtype=mx.int32)
+    offsets = mx.array([[[2**26]], [[-(2**26)]]], dtype=mx.float32)
+    logits = mx.zeros((2, 5, 3), dtype=mx.float32)
+    loss = segmentation_loss(semantics, batch_dice=batch_dice, balanced_ce=balanced_ce)
+
+    def objective(scores: array) -> array:
+        return loss(scores, targets)
+
+    shifted_logits = logits + offsets
+    centered_loss, shifted_loss = objective(logits), objective(shifted_logits)
+    derivative = grad(objective)
+    centered_gradients, shifted_gradients = derivative(logits), derivative(shifted_logits)
+    mx.eval(centered_loss, centered_gradients, shifted_loss, shifted_gradients)
+    np.testing.assert_allclose(host_array(shifted_loss), host_array(centered_loss), atol=1e-7)
+    np.testing.assert_allclose(
+        host_array(shifted_gradients).astype(np.float32),
+        host_array(centered_gradients).astype(np.float32),
+        atol=1e-7,
     )
 
 

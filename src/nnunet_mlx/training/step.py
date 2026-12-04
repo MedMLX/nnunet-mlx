@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Literal, cast
 
 from medmlx_core.typing import IndexedUpdates
 from mlx import core as mx
-from mlx.nn import value_and_grad
+from mlx.nn import log_softmax, value_and_grad
 from mlx.optimizers import AdamW, clip_grad_norm
 from mlx.utils import tree_map
 
@@ -57,7 +57,8 @@ def _class_loss(
     targets = mx.reshape(labels, (groups, -1))
     valid = targets >= 0
     indices = mx.maximum(targets, 0)
-    log_probs = scores - mx.logsumexp(scores, axis=-1, keepdims=True)
+    # Center before normalization so a common large logit cannot round away log(Z).
+    log_probs = log_softmax(scores, axis=-1)
     true_log_probs = mx.take_along_axis(log_probs, indices[..., None], axis=-1)[..., 0]
     negative_log_likelihood = -mx.where(valid, true_log_probs, 0.0)
     predicted = mx.sum(mx.where(valid[..., None], mx.exp(log_probs), 0.0), axis=1)

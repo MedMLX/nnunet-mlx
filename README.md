@@ -36,6 +36,9 @@ source .venv/bin/activate
 uv pip install "nnunet-mlx>=0.10.1"
 ```
 
+For the native training CLI and Python API, run `uv pip install -e .` from a
+clone of this repository. They were added after the 0.10.1 release.
+
 ## Run
 
 ```python
@@ -101,8 +104,8 @@ trained on synthetic images.
 
 ### Train a model
 
-Install this checkout with `uv pip install -e .`. Put split modalities in
-`imagesTr/<case>_0000.nii.gz`, `imagesTr/<case>_0001.nii.gz`, and so on.
+Put split modalities in `imagesTr/<case>_0000.nii.gz`,
+`imagesTr/<case>_0001.nii.gz`, and so on.
 Put the matching label map in `labelsTr/<case>.nii.gz`. Declare the modalities,
 labels, and file ending in `dataset.json`.
 

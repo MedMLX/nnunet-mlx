@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from nnunet_mlx.runtime import import_mlx
 
@@ -34,7 +36,7 @@ _STRIDED_LAYOUTS = ["channels_first", "width_slice", "channel_slice", "spatial_t
     [(*geometry, "contiguous") for geometry in _GEOMETRIES]
     + [(*_GEOMETRIES[index], layout) for layout in _STRIDED_LAYOUTS for index in (2, 9)],
 )
-def test_padded_convolution_matches_original_bits(
+def test_padded_convolution_matches_virtual_padding(
     batch: int,
     channels: int,
     outputs: int,
@@ -53,8 +55,8 @@ def test_padded_convolution_matches_original_bits(
     native = nn.Conv3d(channels, outputs, kernel, stride=stride, padding=padding)
     native.weight = mx.array(rng.normal(size=(outputs, *kernel, channels)).astype(np.float32))
     native.bias = mx.array(rng.normal(size=outputs).astype(np.float32))
-    original = OrderedConv3d(native)
-    original.eval()
+    virtual = OrderedConv3d(native)
+    virtual.eval()
     depth, height, width = spatial
     input_width = width * 2 if layout == "width_slice" else width
     input_channels = channels * 2 if layout == "channel_slice" else channels
@@ -70,7 +72,7 @@ def test_padded_convolution_matches_original_bits(
     elif layout == "spatial_transpose":
         storage = mx.contiguous(mx.transpose(values, (0, 3, 2, 1, 4)))
         values = mx.transpose(storage, (0, 3, 2, 1, 4))
-    expected = original(values)
+    expected = virtual(values)
     actual = padded_ordered_conv3d(values, native.weight, native.bias, stride, padding)
     mx.eval(expected, actual)
     expected_host, actual_host = (
@@ -87,15 +89,11 @@ def test_padded_convolution_preserves_bias_rounding_with_zero_products() -> None
     """Preserve bias-first rounding when convolution products are zero."""
     mx, nn = import_mlx()
     from nnunet_mlx.kernels.metal_fused_ordered_conv import padded_ordered_conv3d
-    from nnunet_mlx.prediction.arithmetic import OrderedConv3d
-
     native = nn.Conv3d(3, 8, 3, padding=1)
     native.weight = mx.ones_like(native.weight)
-    native.bias = mx.array([0.0, -0.0, 1e-30, -1e-30, 1e20, -1e20, 1.0, -1.0], dtype=mx.float32)
-    original = OrderedConv3d(native)
-    original.eval()
+    bias = np.array([0.0, -0.0, 1e-30, -1e-30, 1e20, -1e20, 1.0, -1.0], dtype=np.float32)
+    native.bias = mx.array(bias)
     values = mx.zeros((1, 4, 4, 8, 3), dtype=mx.float32)
-    expected = original(values)
     actual = padded_ordered_conv3d(
         values,
         native.weight,
@@ -103,7 +101,43 @@ def test_padded_convolution_preserves_bias_rounding_with_zero_products() -> None
         (1, 1, 1),
         (1, 1, 1),
     )
-    mx.eval(expected, actual)
+    expected = np.broadcast_to(bias + np.float32(0), actual.shape)
     np.testing.assert_array_equal(
-        np.array(actual).view(np.uint32), np.array(expected).view(np.uint32)
+        np.array(actual).view(np.uint32), expected.view(np.uint32)
     )
+
+
+@settings(max_examples=18, deadline=None, derandomize=True)
+@given(
+    spatial=st.tuples(st.integers(2, 7), st.integers(2, 7), st.integers(3, 8)),
+    kernel=st.sampled_from(((1, 3, 5), (3, 3, 3), (5, 5, 5), (7, 3, 5))),
+    stride=st.tuples(*(st.integers(1, 2) for _ in range(3))),
+    channels=st.sampled_from((1, 3, 8)),
+    outputs=st.sampled_from((3, 8, 17)),
+)
+@example(spatial=(2, 3, 5), kernel=(5, 5, 5), stride=(1, 1, 1), channels=8, outputs=17)
+def test_ordered_convolution_covers_odd_filters_and_strides(
+    spatial: tuple[int, int, int], kernel: tuple[int, int, int], stride: tuple[int, int, int],
+    channels: int, outputs: int,
+) -> None:
+    """All taps agree with a dense integer oracle, including filters larger than a threadgroup."""
+    from nnunet_mlx.kernels.metal_fused_ordered_conv import ordered_conv3d, padded_ordered_conv3d
+
+    mx, _ = import_mlx()
+    rng = np.random.default_rng(928)
+    values = rng.integers(-4, 5, size=(1, *spatial, channels), dtype=np.int32)
+    weight = rng.integers(-4, 5, size=(outputs, *kernel, channels), dtype=np.int32)
+    bias = rng.integers(-4, 5, size=(outputs,), dtype=np.int32)
+    padding = tuple(width // 2 for width in kernel)
+    padded = np.pad(values, ((0, 0), *((width, width) for width in padding), (0, 0)))
+    windows = np.lib.stride_tricks.sliding_window_view(padded, kernel, axis=(1, 2, 3))
+    windows = windows[:, ::stride[0], ::stride[1], ::stride[2]]
+    # The selected integer ranges and dyadic scaling make every partial exactly representable.
+    sums = np.einsum("bzyxcijk,oijkc->bzyxo", windows, weight)
+    expected = (sums + bias).astype(np.float32) * np.float32(0.25)
+    features = mx.array(values.astype(np.float32) * np.float32(0.5))
+    weights = mx.array(weight.astype(np.float32) * np.float32(0.5))
+    offset = mx.array(bias.astype(np.float32) * np.float32(0.25))
+    for convolution in (ordered_conv3d, padded_ordered_conv3d):
+        actual = convolution(features, weights, offset, stride, padding)
+        np.testing.assert_array_equal(np.array(actual, dtype=np.float32), expected)

@@ -23,9 +23,13 @@ The resume file stores the last completed epoch, model weights, and optimizer st
 Resumed runs retain their recorded class weighting.
 Validation pools Dice over held-out cases on the preprocessed grid with mirroring
 disabled. The final model folder can be passed directly to `model predict-folder`.
-The best checkpoint uses the mean of the pooled foreground Dice scores. The cosine
-schedule retains its original step budget across resume and holds at 5% of the
-configured learning rate after that budget.
+The best checkpoint uses the mean of the pooled foreground Dice scores by default.
+For mutually exclusive class targets with a validation split, `--best-label 2`
+selects the best checkpoint by label 2's pooled validation Dice. A missing score
+does not replace the current best. The choice is fixed when training starts and
+does not affect `--focus-label` sampling or the final checkpoint.
+The cosine schedule retains its original step budget across resume and holds at
+5% of the configured learning rate after that budget.
 
 The M5 Max test used one 64³ batch-one crop from the HCC-TACE-Seg `HCC_063` CT and
 liver mask. MLX 0.32.5 ran with `MLX_ENABLE_TF32=0`. Each value is a median across
@@ -227,8 +231,15 @@ channel-count mismatch.
 ## Folder prediction, ensembling and postprocessing
 
 `predict-folder --continue-existing` skips cases with matching completion receipts and
-replaces stale ones; it cannot be combined with `--overwrite`. Receipts compare file size
-and modification time.
+replaces stale ones; it cannot be combined with `--overwrite`. For local resume, inputs
+and checkpoint weights are compared by size, modification time, device, inode, and
+change time, so replacing a file with a timestamp-preserving copy invalidates the result.
+These are not content hashes or portable source identities. The receipt format used for
+explicit probability ensembling is unchanged; pre-change receipts rerun once on resume.
+Exported file signatures remain size and modification time.
+Reload a long-lived model bundle after replacing its weights. A multi-fold bundle checks
+the validated file metadata before and after switching folds; it does not check weights
+that remain resident.
 
 `ensemble` averages saved probabilities in `--input-folder` order and decodes the labels,
 as nnU-Net's folder ensemble does. Save predictions with `--save-probabilities` first and
@@ -425,6 +436,12 @@ and 688 ms on one thread. An earlier implementation parallelized whole channels
 within a 4 GiB budget. For three float16 logit channels resized from 160×384×384
 to 200×480×480, that reduced time from 2.64 to 1.05 s and increased host memory
 from 0.55 to 1.43 GB.
+
+Nearest label resampling gathers the original integer IDs. Linear resampling for
+larger label sets evaluates the labels among the two neighboring samples per
+changed axis. Homogeneous neighborhoods copy their label directly. Mixed
+neighborhoods accumulate weights in SciPy's tap order, including the exact tie
+rules and the separate-axis strict threshold used by legacy plans.
 
 ## Torch-grid resampling on Metal
 

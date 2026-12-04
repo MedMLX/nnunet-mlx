@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, cast
 from nnunet_mlx.errors import ContractError
 from nnunet_mlx.kernels.metal_chunked_conv import chunked_conv2d
 from nnunet_mlx.kernels.metal_fused_ordered_conv import (
+    ordered_conv3d,
     ordered_conv3d_from_packed,
     padded_ordered_conv3d,
     upsample_concat_padded,
@@ -15,11 +16,7 @@ from nnunet_mlx.kernels.metal_fused_ordered_norm import (
     affine_activation_padded_from_statistics,
     instance_norm_activation,
 )
-from nnunet_mlx.kernels.metal_fused_ordered_norm import (
-    spatial_statistics as queued_spatial_statistics,
-)
-from nnunet_mlx.kernels.metal_instance_norm import instance_norm
-from nnunet_mlx.kernels.metal_ordered_conv import ordered_conv3d
+from nnunet_mlx.kernels.metal_instance_norm import instance_norm, spatial_statistics
 from nnunet_mlx.model.network import (
     ConvNormAct,
     MlxModule,
@@ -28,6 +25,7 @@ from nnunet_mlx.model.network import (
     ResidualEncoderUNet,
     SpatialInstanceNorm,
     StackedConvs,
+    nonoverlapping_conv_transpose,
 )
 from nnunet_mlx.prediction.source import (
     SMILE_SOURCE_PROFILE,
@@ -180,18 +178,9 @@ class NonOverlappingConvTranspose2d(MlxModule):
             or (bias is not None and bias.dtype != mx.float32)
         ):
             raise ContractError("ordered transpose requires float32 NHWC inference")
-        batch, height, width, channels = values.shape
-        outputs, kh, kw, inputs = self.weight.shape
-        if channels != inputs or any(s < 1 for s in values.shape):
+        if values.shape[-1] != self.weight.shape[-1] or any(s < 1 for s in values.shape):
             raise ContractError("ordered transpose input channels or shape do not match")
-        projected = mx.matmul(
-            mx.reshape(values, (-1, channels)), mx.reshape(self.weight, (-1, channels)).T
-        )
-        result = mx.reshape(projected, (batch, height, width, outputs, kh, kw))
-        result = mx.reshape(
-            mx.transpose(result, (0, 1, 4, 2, 5, 3)), (batch, height * kh, width * kw, outputs)
-        )
-        return result + bias if bias is not None else result
+        return nonoverlapping_conv_transpose(values, self.weight, bias)
 
 
 class OrderedInstanceNorm(SpatialInstanceNorm):
@@ -314,7 +303,7 @@ class AffinePaddedPair(StackedConvs):
         mx, _ = import_mlx()
         if values.dtype != mx.float32 or values.shape[-1] != first_norm.dims:
             raise ContractError("ordered normalization input dtype or channels do not match")
-        average, inverse = queued_spatial_statistics(values, first_norm.eps)
+        average, _, inverse = spatial_statistics(values, first_norm.eps)
         second_conv = cast(PaddedOrderedConv3d, second.conv)
         packed = affine_activation_padded_from_statistics(
             values, average, inverse, first_norm.weight, first_norm.bias,

@@ -9,11 +9,12 @@ import platform
 import tempfile
 import zipfile
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib.metadata import PackageNotFoundError, version
 from itertools import product
 from math import prod
 from pathlib import Path
+from time import perf_counter
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
@@ -32,15 +33,18 @@ from nnunet_mlx.kernels.metal_restore import (
 from nnunet_mlx.plans import PlansContract
 from nnunet_mlx.prediction.inference import (
     ArrayPredictor,
+    LogitArray,
+    device_logits_to_host,
     logits_to_probabilities,
     probabilities_to_segmentation,
 )
 from nnunet_mlx.prediction.sliding_window import InputArray, predict_labels
 from nnunet_mlx.storage.imageio import (
     image_reader_output_sidecar,
-    read_segmentation,
+    require_segmentation_matches,
     write_segmentation,
 )
+from nnunet_mlx.storage.probability_archive import write_probability_archive
 from nnunet_mlx.storage.properties import load_properties_pickle
 
 if TYPE_CHECKING:
@@ -175,27 +179,18 @@ def restore_prediction(
         raise ContractError("prediction logits do not match the nnU-Net output contract")
     if not np.issubdtype(values.dtype, np.floating):
         raise ContractError("prediction logits must be finite floating-point values")
-    shape_before = _shape(
-        properties.get("shape_before_cropping"), name="shape_before_cropping"
-    )
-    crop_shape = _shape(
-        properties.get("shape_after_cropping_and_before_resampling"),
-        name="shape_after_cropping_and_before_resampling",
-    )
-    bounding_box = _bounding_box(properties.get("bbox_used_for_cropping"), shape_before)
+    shape_before, crop_shape, bounding_box = _crop_geometry(properties)
+    decode_probabilities = return_probabilities or semantics.has_regions
+    if decode_probabilities and not np.isfinite(values).all():
+        raise ContractError("prediction logits must be finite floating-point values")
+    current, original = _prediction_resampling_spacings(properties, plans)
+    resampling = (crop_shape, current, original, plans.configuration.probability_resampling)
 
     restored_probabilities = None
-    if not return_probabilities and not semantics.has_regions:
-        cropped_segmentation = _resample_class_logits_to_segmentation(
-            values,
-            properties,
-            plans,
-            crop_shape,
-        )
+    if not decode_probabilities:
+        cropped_segmentation = resample_class_logits_argmax_optimized(values, *resampling)
     else:
-        if not np.isfinite(values).all():
-            raise ContractError("prediction logits must be finite floating-point values")
-        restored_values = _resample_logits_to_crop(values, properties, plans, crop_shape)
+        restored_values = resample_probabilities_or_data(values, *resampling)
         cropped_segmentation, restored_probabilities = _restore_probability_chunks(
             restored_values, shape_before, bounding_box, plans, semantics,
             return_probabilities=return_probabilities,
@@ -289,11 +284,7 @@ def predict_same_grid_segmentation(
         or semantics.output_channels > np.iinfo(np.uint16).max
     ):
         return None
-    crop_shape = _shape(
-        properties.get("shape_after_cropping_and_before_resampling"),
-        name="shape_after_cropping_and_before_resampling",
-    )
-    if data.shape[1:] != crop_shape:
+    if data.shape[1:] != _crop_shape(properties):
         return None
     shape_before = _shape(properties.get("shape_before_cropping"), name="shape_before_cropping")
     bounding_box = _bounding_box(properties.get("bbox_used_for_cropping"), shape_before)
@@ -308,21 +299,45 @@ def predict_same_grid_segmentation(
     )
 
 
-def can_restore_device_segmentation(
-    source_shape: Sequence[int], properties: Mapping[str, object],
-    plans: PlansContract, semantics: LabelSemantics,
-) -> bool:
-    """Preflight the score grid and resampling policy without allocating logits."""
-    if semantics.has_regions or len(source_shape) != 3:
-        return False
-    crop_shape = _shape(properties.get("shape_after_cropping_and_before_resampling"),
-                        name="shape_after_cropping_and_before_resampling")
-    current_spacing, original_spacing = _prediction_resampling_spacings(
-        properties, plans, crop_shape
-    )
-    return device_class_restore_supported(
-        source_shape, crop_shape, current_spacing, original_spacing,
+def infer_prediction(
+    predictor: ArrayPredictor, data: InputArray, properties: Mapping[str, object],
+    plans: PlansContract, semantics: LabelSemantics, *, host_logits: bool,
+) -> tuple[LogitArray | RestoredPrediction, float]:
+    """Return host logits or restore 3-D class labels on Metal.
+
+    Use bounded slabs for unsupported device restoration and requests that
+    need scores. Timing covers device restoration after the fold average.
+    """
+    if host_logits or semantics.has_regions or len(predictor.patch_size) != 3:
+        return predictor.predict_logits_from_preprocessed_data(data), 0.0
+    crop_shape = _crop_shape(properties)
+    current, original = _prediction_resampling_spacings(properties, plans)
+    if not device_class_restore_supported(
+        data.shape[1:], crop_shape, current, original,
         plans.configuration.probability_resampling, classes=semantics.output_channels,
+    ):
+        return predictor.predict_logits_from_preprocessed_data(data), 0.0
+    streamed = predict_same_grid_segmentation(predictor, data, properties, plans, semantics)
+    if streamed is not None:
+        return streamed, 0.0
+    # Fold averaging synchronizes the device logits before the restoration timer.
+    device_logits = predictor.predict_device_logits_from_preprocessed_data(data)
+    restoring = perf_counter()
+    restored = restore_device_segmentation(device_logits, properties, plans, semantics)
+    restoration_s = perf_counter() - restoring
+    return (restored if restored is not None else device_logits_to_host(device_logits),
+            restoration_s)
+
+
+def restore_inference(
+    inference: LogitArray | RestoredPrediction, properties: Mapping[str, object],
+    plans: PlansContract, semantics: LabelSemantics, *, return_probabilities: bool,
+) -> RestoredPrediction:
+    """Restore host logits, or return the labels already restored on Metal."""
+    if isinstance(inference, RestoredPrediction):
+        return inference
+    return restore_prediction(
+        inference, properties, plans, semantics, return_probabilities=return_probabilities,
     )
 
 
@@ -345,15 +360,8 @@ def restore_device_segmentation(
         or int(logits.shape[-1]) != semantics.output_channels
     ):
         raise ContractError("device restoration requires class logits matching the output contract")
-    shape_before = _shape(properties.get("shape_before_cropping"), name="shape_before_cropping")
-    crop_shape = _shape(
-        properties.get("shape_after_cropping_and_before_resampling"),
-        name="shape_after_cropping_and_before_resampling",
-    )
-    bounding_box = _bounding_box(properties.get("bbox_used_for_cropping"), shape_before)
-    current_spacing, spacing_transposed = _prediction_resampling_spacings(
-        properties, plans, crop_shape
-    )
+    shape_before, crop_shape, bounding_box = _crop_geometry(properties)
+    current_spacing, spacing_transposed = _prediction_resampling_spacings(properties, plans)
     cropped = resample_device_logits_argmax(
         logits, crop_shape, current_spacing, spacing_transposed,
         plans.configuration.probability_resampling,
@@ -374,61 +382,25 @@ def _uncrop_segmentation(
 ) -> npt.NDArray[np.uint16]:
     """Restore a cropped label map to the original shape and axis order."""
     _validate_crop_shape(cropped.shape, bounding_box)
-    segmentation = np.zeros(shape_before, dtype=np.uint16)
-    segmentation[tuple(slice(start, stop) for start, stop in bounding_box)] = cropped
-    return np.ascontiguousarray(segmentation.transpose(plans.transpose_backward), dtype=np.uint16)
+    axes = plans.transpose_backward
+    cropped_reader = cropped.transpose(axes)
+    if cropped.shape == shape_before:
+        if cropped.flags.owndata and cropped.flags.writeable:
+            return np.ascontiguousarray(cropped_reader, dtype=np.uint16)
+        # A device result can share its MLX allocation through a NumPy view.
+        return np.array(cropped_reader, dtype=np.uint16, order="C", copy=True)
 
-
-def _resample_logits_to_crop(
-    values: npt.NDArray[np.generic],
-    properties: Mapping[str, object],
-    plans: PlansContract,
-    crop_shape: tuple[int, int, int],
-) -> FloatArray:
-    """Resample probabilities/logits from the plans' spacing to the cropped image grid."""
-    current_spacing, spacing_transposed = _prediction_resampling_spacings(
-        properties,
-        plans,
-        crop_shape,
-    )
-    return resample_probabilities_or_data(
-        values,
-        crop_shape,
-        current_spacing,
-        spacing_transposed,
-        plans.configuration.probability_resampling,
-    )
-
-
-def _resample_class_logits_to_segmentation(
-    values: npt.NDArray[np.generic],
-    properties: Mapping[str, object],
-    plans: PlansContract,
-    crop_shape: tuple[int, int, int],
-) -> npt.NDArray[np.uint16]:
-    """Resample logits to the cropped grid and return the argmax labels directly."""
-    current_spacing, spacing_transposed = _prediction_resampling_spacings(
-        properties,
-        plans,
-        crop_shape,
-    )
-    return resample_class_logits_argmax_optimized(
-        values,
-        crop_shape,
-        current_spacing,
-        spacing_transposed,
-        plans.configuration.probability_resampling,
-    )
+    # Place the crop in reader order instead of transposing the whole uncropped volume.
+    reader_shape = tuple(shape_before[axis] for axis in axes)
+    reader_crop = tuple(slice(*bounding_box[axis]) for axis in axes)
+    segmentation = np.zeros(reader_shape, dtype=np.uint16)
+    segmentation[reader_crop] = cropped_reader
+    return segmentation
 
 
 def _prediction_resampling_spacings(
-    properties: Mapping[str, object],
-    plans: PlansContract,
-    crop_shape: tuple[int, int, int],
+    properties: Mapping[str, object], plans: PlansContract,
 ) -> tuple[tuple[float, ...], tuple[float, float, float]]:
-    # Logits live at the plans' spacing and go back to the image's own spacing, both
-    # in the plans' axis order. Null entries and the omitted leading axis in 2-D
-    # plans take this image's spacing, matching preprocessing's per-case resolution.
     """Resolve plans and original-grid spacings for prediction restoration."""
     spacing = _positive_float_tuple(properties.get("spacing"), name="spacing")
     if len(spacing) != 3:
@@ -437,17 +409,7 @@ def _prediction_resampling_spacings(
         tuple[float, float, float],
         tuple(spacing[axis] for axis in plans.transpose_forward),
     )
-    configuration_spacing = plans.configuration.spacing
-    configured_spacing = (
-        configuration_spacing
-        if len(configuration_spacing) == len(crop_shape)
-        else (spacing_transposed[0], *configuration_spacing)
-    )
-    current_spacing = tuple(
-        original if configured is None else configured
-        for configured, original in zip(configured_spacing, spacing_transposed, strict=True)
-    )
-    return current_spacing, spacing_transposed
+    return plans.configuration.resolve_spacing(spacing_transposed), spacing_transposed
 
 
 def export_prediction(
@@ -492,15 +454,13 @@ def export_prediction(
         ContractError: If outputs exist and ``overwrite`` is false, the identity is
             not JSON-native, or a staged file does not read back as written.
     """
-    files = prediction_output_files(
-        output_prefix, file_ending=file_ending, image_reader_writer=image_reader_writer,
-        save_probabilities=prediction.probabilities is not None, probability_stem=probability_stem,
-    )
     prefix = Path(output_prefix)
     generation = prediction_output_files(
         prefix, file_ending=file_ending, image_reader_writer=image_reader_writer,
         save_probabilities=True, probability_stem=probability_stem,
     )
+    files = (generation if prediction.probabilities is not None
+             else replace(generation, probabilities=None, properties=None))
     inputs = (*_identity_inputs(completion_identity), *input_files)
     require_prediction_destination(generation, overwrite=overwrite, input_files=inputs,
                                    extra_paths=(completion_receipt_path(prefix),))
@@ -517,13 +477,7 @@ def export_prediction(
         )
         if (staged.probabilities is not None and staged.properties is not None
                 and prediction.probabilities is not None):
-            with (
-                zipfile.ZipFile(
-                    staged.probabilities, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=3,
-                ) as archive,
-                archive.open("probabilities.npy", "w", force_zip64=True) as member,
-            ):
-                np.save(member, prediction.probabilities, allow_pickle=False)
+            write_probability_archive(staged.probabilities, prediction.probabilities)
             sidecar_properties = dict(properties)
             sidecar_properties["probability_grid"] = {
                 "shape": list(prediction.probabilities.shape[1:]),
@@ -662,24 +616,24 @@ def prediction_is_complete(
     mismatched receipt yields ``False`` rather than an error.
     """
     receipt_path = completion_receipt_path(output_prefix)
-    if not receipt_path.is_file() or not all(path.is_file() for path in files.paths):
-        return False
     try:
+        if not receipt_path.is_file() or not all(path.is_file() for path in files.paths):
+            return False
         receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        if not isinstance(receipt, dict):
+            return False
+        receipt = cast(dict[str, object], receipt)
+        return (
+            type(receipt.get("schema_version")) is int
+            and receipt.get("schema_version") == COMPLETION_RECEIPT_SCHEMA_VERSION
+            and type(receipt.get("prediction_contract_version")) is int
+            and receipt.get("prediction_contract_version") == PREDICTION_CONTRACT_VERSION
+            and isinstance(receipt.get("execution_provenance"), dict)
+            and receipt.get("identity") == canonical_prediction_identity(identity)
+            and receipt.get("outputs") == {path.name: file_signature(path) for path in files.paths}
+        )
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return False
-    if not isinstance(receipt, dict):
-        return False
-    receipt = cast(dict[str, object], receipt)
-    return (
-        type(receipt.get("schema_version")) is int
-        and receipt.get("schema_version") == COMPLETION_RECEIPT_SCHEMA_VERSION
-        and type(receipt.get("prediction_contract_version")) is int
-        and receipt.get("prediction_contract_version") == PREDICTION_CONTRACT_VERSION
-        and isinstance(receipt.get("execution_provenance"), dict)
-        and receipt.get("identity") == canonical_prediction_identity(identity)
-        and receipt.get("outputs") == {path.name: file_signature(path) for path in files.paths}
-    )
 
 
 def file_signature(path: Path) -> list[int]:
@@ -711,11 +665,7 @@ def _validate_staged_prediction(
     """Read staged outputs back and require an exact match with ``prediction``."""
     if files.image_properties is not None and not files.image_properties.is_file():
         raise ContractError("staged segmentation geometry sidecar is missing")
-    data = read_segmentation(reader, files.segmentation, properties)
-    restored = np.asarray(data[0])
-    expected = prediction.segmentation
-    if not np.array_equal(restored, expected):
-        raise ContractError("staged segmentation does not match prediction")
+    require_segmentation_matches(reader, files.segmentation, prediction.segmentation, properties)
     probabilities = prediction.probabilities
     if (
         files.probabilities is not None
@@ -731,10 +681,11 @@ _COMPARE_BYTES = 16 << 20
 def npz_array_equals(path: Path, name: str, expected: npt.NDArray[np.generic]) -> bool:
     """Return whether member ``name`` of ``path`` stores exactly ``expected``.
 
-    The member is decompressed and compared in 16 MiB blocks instead of being
+    The member is decompressed and compared bit for bit in blocks instead of being
     loaded as a second full array. ``expected`` is flattened in the stored memory
-    order, a view whenever ``np.save`` wrote it without reordering. Header shape,
-    dtype and order must match, and the stream must end with the data.
+    order, a view whenever ``np.save`` wrote it without reordering. Header shape
+    and dtype must match, and the stream must end with the data.
+    Floating-point expectations containing NaNs fail validation.
     """
     with zipfile.ZipFile(path) as archive, archive.open(f"{name}.npy") as stream:
         version = np.lib.format.read_magic(stream)
@@ -747,15 +698,30 @@ def npz_array_equals(path: Path, name: str, expected: npt.NDArray[np.generic]) -
         if tuple(shape) != expected.shape or dtype != expected.dtype or dtype.hasobject:
             return False
         flat = np.ravel(expected, order="F" if fortran else "C")
-        step = max(1, _COMPARE_BYTES // dtype.itemsize)
-        for start in range(0, flat.size, step):
-            count = min(step, flat.size - start)
-            block = stream.read(count * dtype.itemsize)
-            if len(block) != count * dtype.itemsize:
+        if dtype.kind in "fc":
+            values = cast(npt.NDArray[np.floating | np.complexfloating], flat)
+            if np.isnan(values.min(initial=0)):
                 return False
-            if not np.array_equal(np.frombuffer(block, dtype=dtype), flat[start : start + count]):
+        data = memoryview(flat.view(np.uint8))
+        for start in range(0, len(data), _COMPARE_BYTES):
+            if memoryview(stream.read(_COMPARE_BYTES)) != data[start : start + _COMPARE_BYTES]:
                 return False
         return stream.read(1) == b""
+
+
+def _crop_geometry(
+    properties: Mapping[str, object],
+) -> tuple[tuple[int, int, int], tuple[int, int, int], tuple[tuple[int, int], ...]]:
+    """Parse the source shape, target crop and placement in the plans' axis order."""
+    shape = _shape(properties.get("shape_before_cropping"), name="shape_before_cropping")
+    crop = _crop_shape(properties)
+    return shape, crop, _bounding_box(properties.get("bbox_used_for_cropping"), shape)
+
+
+def _crop_shape(properties: Mapping[str, object]) -> tuple[int, int, int]:
+    """Read the target crop shape before logits are resampled."""
+    name = "shape_after_cropping_and_before_resampling"
+    return _shape(properties.get(name), name=name)
 
 
 def _shape(value: object, *, name: str) -> tuple[int, int, int]:

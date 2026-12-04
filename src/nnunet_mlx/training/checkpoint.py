@@ -19,6 +19,7 @@ from nnunet_mlx.storage.checkpoint import (
     CheckpointIdentity,
     InferenceCheckpointState,
     assert_finite,
+    read_inference_checkpoint_state,
     save_inference_checkpoint,
 )
 
@@ -30,47 +31,50 @@ _SCHEMA = "nnunet-mlx.training-checkpoint.v1"
 _mx, _ = import_mlx()
 
 
-def save_training_state(path: Path, model: Network, optimizer: AdamW, history: History) -> None:
+def save_training_state(
+    path: Path, model: Network, optimizer: AdamW, history: History, *, run_id: str | None,
+) -> None:
     """Replace the resume file only after all weights, moments and metrics are written."""
     weights = model.parameters()
     state = optimizer.state
     assert_finite(weights, name="model")
     assert_finite(state, name="optimizer")
     arrays = dict(tree_flatten({"model": weights, "optimizer": state}))
+    metadata = {"schema": _SCHEMA, "history": json.dumps(history, allow_nan=False)}
+    if run_id is not None:
+        metadata["run_id"] = run_id
     with TemporaryDirectory(dir=path.parent, prefix=".training-") as temporary:
         staged = Path(temporary) / path.name
-        _mx.save_safetensors(
-            staged,
-            arrays,
-            metadata={
-                "schema": _SCHEMA,
-                "history": json.dumps(history, allow_nan=False),
-            },
-        )
+        _mx.save_safetensors(staged, arrays, metadata=metadata)
         staged.replace(path)
 
 
-def load_training_state(path: Path, model: Network, optimizer: AdamW) -> History:
-    """Restore both trees and return the history of committed epochs."""
+def load_training_state(
+    path: Path, model: Network, optimizer: AdamW, *, run_id: str | None, steps_per_epoch: int,
+) -> History:
+    """Verify provenance and completed steps before restoring both state trees."""
     if not path.is_file():
         raise ContractError(f"training checkpoint does not exist: {path}")
-    arrays, metadata = _mx.load(path, format="safetensors", return_metadata=True)
+    try:
+        arrays, metadata = _mx.load(path, format="safetensors", return_metadata=True)
+    except (OSError, RuntimeError) as error:
+        # MLX reports SafeTensors I/O and header parsing through RuntimeError.
+        if isinstance(error, RuntimeError) and not str(error).startswith(
+            ("[load_safetensors]", "[read]", "[json.exception."),
+        ):
+            raise
+        raise ContractError(f"cannot read training checkpoint {path}: {error}") from error
     if metadata.get("schema") != _SCHEMA or "history" not in metadata:
         raise ContractError("unsupported training checkpoint schema")
+    # An old run stays unbound only if both its manifest and checkpoint lack an ID.
+    if metadata.get("run_id") != run_id:
+        raise ContractError("training checkpoint run ID does not match training.json")
     expected = dict(tree_flatten({"model": model.parameters(), "optimizer": optimizer.state}))
     if arrays.keys() != expected.keys() or any(
         actual.shape != expected[key].shape or actual.dtype != expected[key].dtype
         for key, actual in arrays.items()
     ):
         raise ContractError("training checkpoint tensors do not match the model and optimizer")
-    trees = parse_mapping(tree_unflatten(arrays), name="training checkpoint tensors")
-    weights = cast("Parameters", trees["model"])
-    state = cast("Parameters", trees["optimizer"])
-    assert_finite(weights, name="model")
-    assert_finite(state, name="optimizer")
-    model.update(weights)
-    optimizer.state = state
-    optimizer.init(model.trainable_parameters())
     try:
         records: object = json.loads(metadata["history"])
     except json.JSONDecodeError as error:
@@ -81,6 +85,21 @@ def load_training_state(path: Path, model: Network, optimizer: AdamW) -> History
     ]
     if any(record.get("epoch") != index for index, record in enumerate(history, start=1)):
         raise ContractError("training checkpoint epochs are out of sequence")
+    step = arrays["optimizer.step"].item()
+    expected_step = len(history) * steps_per_epoch
+    if step != expected_step:
+        raise ContractError(
+            f"training checkpoint optimizer step {step} does not match {expected_step} "
+            f"updates for {len(history)} completed epochs"
+        )
+    trees = parse_mapping(tree_unflatten(arrays), name="training checkpoint tensors")
+    weights = cast("Parameters", trees["model"])
+    state = cast("Parameters", trees["optimizer"])
+    assert_finite(weights, name="model")
+    assert_finite(state, name="optimizer")
+    model.update(weights)
+    optimizer.state = state
+    optimizer.init(model.trainable_parameters())
     return history
 
 
@@ -94,9 +113,25 @@ def export_checkpoint(
     augment: bool,
     name: Literal["checkpoint_best", "checkpoint_final"],
 ) -> Path:
-    """Publish an epoch snapshot and atomically select it for inference."""
+    """Publish or validate an epoch snapshot before selecting it for inference."""
     snapshot = folder / f"checkpoint_epoch_{epoch}"
-    if not snapshot.is_dir():
+    identity = CheckpointIdentity(NATIVE_TRAINER_NAME, configuration, fold)
+    if snapshot.exists() or snapshot.is_symlink():
+        try:
+            existing = read_inference_checkpoint_state(snapshot)
+        except (ContractError, OSError) as error:
+            raise ContractError(
+                f"cannot reuse checkpoint snapshot {snapshot.name}: {error}"
+            ) from error
+        if not (snapshot / "weights.safetensors").is_file():
+            raise ContractError(f"checkpoint snapshot {snapshot.name} weights are not a file")
+        if existing.identity != identity or existing.current_epoch != epoch:
+            raise ContractError(
+                f"checkpoint snapshot {snapshot.name} does not match the training run "
+                f"(expected {identity}, epoch {epoch}; got {existing.identity}, "
+                f"epoch {existing.current_epoch})"
+            )
+    else:
         if model is None:
             raise ContractError(f"saved validation checkpoint is missing: {snapshot}")
         rank = model.spec.spatial_dims
@@ -104,7 +139,7 @@ def export_checkpoint(
             snapshot,
             model=model,
             state=InferenceCheckpointState(
-                identity=CheckpointIdentity(NATIVE_TRAINER_NAME, configuration, fold),
+                identity=identity,
                 current_epoch=epoch,
                 spatial_dims=rank,
                 inference_allowed_mirroring_axes=tuple(range(rank)) if augment else (),

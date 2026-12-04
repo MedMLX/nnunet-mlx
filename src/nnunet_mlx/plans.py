@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast
@@ -177,6 +177,14 @@ class PlanConfiguration:
     segmentation_resampling: ResamplingContract
     probability_resampling: ResamplingContract
     previous_stage_name: str | None
+
+    def resolve_spacing(self, original: Sequence[float]) -> tuple[float, ...]:
+        """Resolve per-case spacing in plans order, including the slice axis in 2-D."""
+        configured = self.spacing if len(self.spacing) == 3 else (original[0], *self.spacing)
+        return tuple(
+            source if target is None else target
+            for target, source in zip(configured, original, strict=True)
+        )
 
     @classmethod
     def from_mapping(

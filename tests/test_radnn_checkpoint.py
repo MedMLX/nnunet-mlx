@@ -1,0 +1,233 @@
+"""RadNN v1 SafeTensors conversion without pickle or external model assets."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from importlib import import_module
+from pathlib import Path
+from typing import Protocol, cast
+
+import numpy as np
+import numpy.typing as npt
+import pytest
+from nnunet_reference.arrays import host_array
+from nnunet_reference.oracle.network import build_torch_plain_conv_unet
+
+from nnunet_mlx.errors import ContractError
+from nnunet_mlx.model.topology import PlainConvUNetSpec
+from nnunet_mlx.storage import upstream
+
+_STATE = "__nnunet_checkpoint_state__"
+_CHECKPOINT = "checkpoint_final.safetensors"
+type Weight = npt.NDArray[np.float32] | npt.NDArray[np.float16]
+
+
+class _SaveSafeFile(Protocol):
+    def __call__(
+        self,
+        tensors: Mapping[str, Weight | npt.NDArray[np.uint8]],
+        path: Path,
+        *,
+        metadata: dict[str, str],
+    ) -> None: ...
+
+
+def _write_checkpoint(
+    path: Path,
+    tensors: Mapping[str, Weight],
+    *,
+    aliases: Mapping[str, str] | None = None,
+    version: str = "1",
+    fold: int = 0,
+) -> None:
+    """Create the documented fields directly, without depending on RadNN."""
+    references = {key: key for key in tensors}
+    references.update(aliases or {})
+    state = {
+        "network_weights": {
+            "$type": "OrderedDict",
+            "items": [[key, {"$type": "tensor", "name": ref}] for key, ref in references.items()],
+            # A state dict can carry version attributes. They are never needed here.
+            "attributes": {"_metadata": {"ignored": True}},
+        },
+        "trainer_name": "nnUNetTrainer",
+        "init_args": {"configuration": "3d_fullres", "fold": fold},
+        "current_epoch": 9,
+        "inference_allowed_mirroring_axes": {"$type": "tuple", "items": [0, 2]},
+        # Non-inference state is not dereferenced, even if its tensor was stripped.
+        "optimizer_state": {"$type": "tensor", "name": "unused"},
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    save_file = cast(_SaveSafeFile, import_module("safetensors.numpy").save_file)
+    save_file(
+        {**tensors, _STATE: np.frombuffer(json.dumps(state).encode("utf-8"), dtype=np.uint8)},
+        path,
+        metadata={"format": json.dumps("nnunetv2-checkpoint"), "format_version": version},
+    )
+
+
+def _no_legacy_reader(_source: Path) -> object:
+    raise AssertionError("SafeTensors attempted to use the legacy checkpoint loader")
+
+
+def test_radnn_resolves_aliases_without_loading_training_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(upstream, "_read_legacy_checkpoint", _no_legacy_reader)
+    exact = np.array([0.5, -2.0, 1.0], dtype=np.float16)
+    path = tmp_path / _CHECKPOINT
+    _write_checkpoint(path, {"weights": exact}, aliases={"alias": "weights"})
+    state = upstream.load_upstream_checkpoint(path)
+    assert state.source_fold == 0
+    assert state.trainer_name == "nnUNetTrainer" and state.configuration == "3d_fullres"
+    assert state.mirroring_axes == (0, 2) and state.current_epoch == 9
+    np.testing.assert_array_equal(state.network_weights["weights"], exact)
+    assert state.network_weights["weights"] is state.network_weights["alias"]
+
+
+@pytest.mark.parametrize(
+    ("version", "aliases", "message"),
+    [
+        ("2", {}, "RadNN v1"),
+        ("1", {"alias": "missing"}, "cannot read RadNN SafeTensors"),
+        ("1", {"alias": _STATE}, "not weights"),
+    ],
+)
+def test_radnn_incompatible_archive_does_not_retry_pth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str,
+    aliases: dict[str, str], message: str,
+) -> None:
+    monkeypatch.setattr(upstream, "_read_legacy_checkpoint", _no_legacy_reader)
+    path = tmp_path / _CHECKPOINT
+    path.with_suffix(".pth").write_bytes(b"irrelevant legacy sibling")
+    _write_checkpoint(
+        path, {"weights": np.ones((1,), dtype=np.float32)}, aliases=aliases, version=version
+    )
+    with pytest.raises(ContractError, match=message):
+        upstream.load_upstream_checkpoint(path)
+
+
+@pytest.mark.parametrize(
+    ("metadata", "state", "message"),
+    [
+        ({}, b"{}", "RadNN v1"),
+        ({"format": '"nnunetv2-checkpoint"', "format_version": "1"}, b"{", "cannot read RadNN"),
+        (
+            {"format": '"nnunetv2-checkpoint"', "format_version": "1"},
+            b'{"network_weights":{},"network_weights":{}}',
+            "duplicate fields",
+        ),
+    ],
+)
+def test_radnn_rejects_missing_format_or_malformed_state(
+    tmp_path: Path, metadata: dict[str, str], state: bytes, message: str,
+) -> None:
+    save_file = cast(_SaveSafeFile, import_module("safetensors.numpy").save_file)
+    path = tmp_path / _CHECKPOINT
+    save_file({_STATE: np.frombuffer(state, dtype=np.uint8)}, path, metadata=metadata)
+    with pytest.raises(ContractError, match=message):
+        upstream.load_upstream_checkpoint(path)
+
+
+def test_radnn_rejects_conflicting_encoder_alias(tmp_path: Path) -> None:
+    path = tmp_path / _CHECKPOINT
+    key = "encoder.stages.0.0.convs.0.conv.weight"
+    _write_checkpoint(
+        path,
+        {key: np.zeros(1, dtype=np.float32), "bad_weight": np.ones(1, dtype=np.float32)},
+        aliases={f"decoder.{key}": "bad_weight"},
+    )
+    with pytest.raises(ContractError, match="conflicting RadNN encoder alias"):
+        upstream.load_upstream_checkpoint(path)
+
+
+def test_radnn_keeps_unambiguous_legacy_layer_alias(tmp_path: Path) -> None:
+    path = tmp_path / _CHECKPOINT
+    layer = "encoder.stages.0.0.convs.0"
+    key, alias = f"{layer}.conv.weight", f"{layer}.all_modules.0.weight"
+    _write_checkpoint(path, {key: np.zeros(1, dtype=np.float32)}, aliases={alias: key})
+    checkpoint = upstream.load_upstream_checkpoint(path)
+    assert checkpoint.network_weights[alias] is checkpoint.network_weights[key]
+
+
+def test_explicit_pth_keeps_restricted_torch_loader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch = pytest.importorskip("torch")
+    path = tmp_path / "checkpoint_final.pth"
+    torch.save({
+        "network_weights": {"parameter": torch.ones(1)},
+        "init_args": {"configuration": "3d_fullres"},
+        "trainer_name": "nnUNetTrainer",
+    }, path)
+    load = torch.load
+
+    def checked(source: Path, *, map_location: str, weights_only: bool) -> object:
+        assert source == path and map_location == "cpu" and weights_only is True
+        return load(source, map_location=map_location, weights_only=weights_only)
+
+    monkeypatch.setattr(torch, "load", checked)
+    state = upstream.load_upstream_checkpoint(path)
+    assert state.configuration == "3d_fullres" and state.source_fold is None
+
+
+@pytest.mark.metal
+@pytest.mark.oracle
+def test_radnn_checkpoint_converts_native_logits_and_masks(
+    tmp_path: Path,
+    tiny_two_class_spec: PlainConvUNetSpec,
+    tiny_model_plans: dict[str, object],
+    tiny_model_dataset: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("dynamic_network_architectures")
+    from nnunet_mlx.model.folder import load_model_bundle
+    from nnunet_mlx.runtime import import_mlx
+
+    monkeypatch.setattr(upstream, "_read_legacy_checkpoint", _no_legacy_reader)
+    model = build_torch_plain_conv_unet(tiny_two_class_spec, seed=771)
+    # Keep the canonical entries; the real RadNN native encoder no longer
+    # repeats the deprecated upstream aliases in its state dict.
+    weights: dict[str, Weight] = {
+        key: cast(Weight, tensor.detach().cpu().numpy())
+        for key, tensor in model.state_dict().items()
+        if "all_modules" not in key and not key.startswith("decoder.encoder.")
+    }
+    plans = tiny_model_plans
+    configurations = cast(dict[str, object], plans["configurations"])
+    base = cast(dict[str, object], configurations["base"])
+    architecture = cast(dict[str, object], base["architecture"])
+    cast(dict[str, object], architecture["arch_kwargs"])["n_stages"] = 2
+    source = tmp_path / "radnn"
+    archive = source / "fold_0" / _CHECKPOINT
+    _write_checkpoint(archive, weights)
+    (source / "plans.json").write_text(json.dumps(plans), encoding="utf-8")
+    (source / "dataset.json").write_text(json.dumps(tiny_model_dataset), encoding="utf-8")
+    destination = tmp_path / "mlx"
+    assert upstream.convert_trained_model(
+        source, destination, checkpoint_name=_CHECKPOINT
+    ).folds == (0,)
+    bundle = load_model_bundle(destination, configuration="3d_fullres", folds=(0,))
+    assert bundle.mirroring_axes == (0, 2)
+    mx, _ = import_mlx()
+    values = np.random.default_rng(11).standard_normal((1, 1, 8, 8, 8), dtype=np.float32)
+    with torch.inference_mode():
+        expected = cast(npt.NDArray[np.float32], model(torch.from_numpy(values)).numpy())
+    actual = np.moveaxis(host_array(bundle.models[0](mx.array(np.moveaxis(values, 1, -1)))), -1, 1)
+    np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-5)
+    np.testing.assert_array_equal(actual.argmax(axis=1), expected.argmax(axis=1))
+
+    _write_checkpoint(archive, weights, fold=1)
+    wrong_destination = tmp_path / "wrong"
+    with pytest.raises(ContractError, match="records fold 1, not fold 0"):
+        upstream.convert_trained_model(source, wrong_destination, checkpoint_name=_CHECKPOINT)
+    assert not wrong_destination.exists()
+
+    _write_checkpoint(archive, weights)
+    tiny_model_dataset["channel_names"] = {"0": "CT", "1": "CT"}
+    (source / "dataset.json").write_text(json.dumps(tiny_model_dataset), encoding="utf-8")
+    with pytest.raises(ContractError, match="weights do not match the network"):
+        upstream.convert_trained_model(source, wrong_destination, checkpoint_name=_CHECKPOINT)
+    assert not wrong_destination.exists()

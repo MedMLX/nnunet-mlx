@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import TYPE_CHECKING, cast
+from math import prod
+from typing import TYPE_CHECKING, Literal, cast
 
 if TYPE_CHECKING:
     from mlx.core import array
 
 import numpy as np
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from nnunet_reference.arrays import host_array
 from nnunet_reference.oracle.network import real_image_input
 
@@ -61,8 +64,15 @@ def test_mirrored_running_sum_preserves_order_bitwise(classes: int) -> None:
 
 @pytest.mark.metal
 @pytest.mark.parametrize("residual", [False, True])
+@settings(max_examples=10, deadline=None, derandomize=True)
+@given(
+    coordinate=st.tuples(st.integers(0, 7), st.integers(0, 7), st.integers(9, 11)),
+    changed=st.floats(min_value=0.0, max_value=8.0, width=32),
+)
+@example(coordinate=(3, 5, 11), changed=7)
 def test_constant_and_nearly_constant_host_tiles_match_all_device_views(
     tiny_spec: PlainConvUNetSpec, tiny_residual_spec: ResidualEncoderUNetSpec, residual: bool,
+    coordinate: tuple[int, int, int], changed: float,
 ) -> None:
     """Cover asymmetric padding on a constant tile and one off-center voxel on the next."""
     from nnunet_mlx.model.network import PlainConvUNet, ResidualEncoderUNet
@@ -76,7 +86,7 @@ def test_constant_and_nearly_constant_host_tiles_match_all_device_views(
     model.eval()
     data = np.ones((2, 8, 8, 12), dtype=np.float32)
     data[1] = -2
-    data[1, 3, 5, 11] = 7
+    data[1, *coordinate] = changed
     from_host, from_device = (
         predict_logits(model, source, patch_size=(8, 8, 8), num_classes=3, mirroring_axes=(0, 1, 2))
         for source in (data, mx.array(data))
@@ -85,26 +95,39 @@ def test_constant_and_nearly_constant_host_tiles_match_all_device_views(
 
 
 @pytest.mark.metal
-def test_constant_tile_preserves_stateful_callable_predictions() -> None:
+@settings(max_examples=12, deadline=None, derandomize=True)
+@given(
+    axes=st.lists(st.integers(0, 2), unique=True, max_size=3).map(tuple),
+    first=st.integers(-64, 64), spacing=st.integers(1, 8),
+)
+@example(axes=(0, 1, 2), first=1, spacing=1)
+def test_constant_tile_preserves_stateful_callable_predictions(
+    axes: tuple[int, ...], first: int, spacing: int,
+) -> None:
     """A custom predictor can return a different score for each identical input."""
     mx, _ = import_mlx()
-    scores = iter(range(1, 9))
+    views = 1 << len(axes)
+    scores = iter(range(first, first + views * spacing, spacing))
 
     def next_score(tile: array) -> array:
         return mx.full(tile.shape, next(scores), dtype=mx.float32)
 
     actual = predict_logits(
         next_score, np.zeros((1, 1, 1, 1), dtype=np.float32),
-        patch_size=(1, 1, 1), num_classes=1, mirroring_axes=(0, 1, 2),
+        patch_size=(1, 1, 1), num_classes=1, mirroring_axes=axes,
     )
-    assert actual.item() == 4.5
+    assert actual.item() == first + spacing * (views - 1) / 2
 
 
 @pytest.mark.metal
-@pytest.mark.parametrize(
-    ("accumulation", "shape", "axes", "folds"),
-    [("float32", (3, 3, 7), (), 1), ("nnunet-fp16", (4, 7, 9), (0, 1), 2)],
+@settings(max_examples=16, deadline=None, derandomize=True)
+@given(
+    accumulation=st.sampled_from(("float32", "nnunet-fp16")),
+    shape=st.tuples(st.integers(1, 4), st.integers(2, 8), st.integers(2, 9)),
+    axes=st.sampled_from(((), (0,), (1,), (0, 1))),
+    folds=st.integers(1, 2),
 )
+@example(accumulation="nnunet-fp16", shape=(4, 7, 9), axes=(0, 1), folds=2)
 def test_2d_volume_logits_match_ordered_slice_stack(
     accumulation: str, shape: tuple[int, int, int], axes: tuple[int, ...], folds: int,
 ) -> None:
@@ -136,8 +159,84 @@ def test_2d_volume_logits_match_ordered_slice_stack(
     np.testing.assert_array_equal(actual, expected)
 
 
+@pytest.mark.metal
+@settings(max_examples=10, deadline=None, derandomize=True)
+@given(
+    shape=st.tuples(st.integers(4, 5), st.integers(61, 65), st.integers(61, 67)),
+    axes=st.sampled_from(((), (0, 1))),
+    accumulation=st.sampled_from(("float32", "nnunet-fp16")),
+)
+@example(shape=(4, 64, 64), axes=(), accumulation="float32")
+@example(shape=(5, 63, 63), axes=(), accumulation="nnunet-fp16")
+def test_native_2d_stack_preserves_independent_slice_bits(
+    shape: tuple[int, int, int], axes: tuple[int, ...], accumulation: str,
+) -> None:
+    """Protect slice logits when batching would cross MLX's 2-D convolution thresholds."""
+    from nnunet_mlx.model.network import PlainConvUNet
+    from nnunet_mlx.prediction.inference import average_fold_logits
+
+    mx, _ = import_mlx()
+    mx.random.seed(812)
+    model = PlainConvUNet(PlainConvUNetSpec(
+        input_channels=1, num_classes=3, features=(8, 128),
+        kernel_sizes=((3, 3), (3, 3)), strides=((1, 1), (2, 2)),
+        encoder_convs=(1, 2), decoder_convs=(1,),
+    ))
+    model.eval()
+    slices, height, width = shape
+    image = real_image_input((height + slices - 1, width), 1)
+    data = np.stack([image[:, index : index + height] for index in range(slices)], axis=1)
+    patch_size = (64, 64)
+    expected = np.stack([
+        predict_logits(
+            model, plane, patch_size=patch_size, num_classes=3,
+            mirroring_axes=axes, accumulation=accumulation,
+        ) for plane in np.moveaxis(data, 1, 0)
+    ], axis=1)
+    actual = average_fold_logits(
+        [model], data, patch_size=patch_size, num_outputs=3,
+        mirroring_axes=axes, accumulation=accumulation,
+    )
+    np.testing.assert_array_equal(
+        actual.astype(np.float32).view(np.uint32), expected.view(np.uint32),
+    )
+
+
+@pytest.mark.metal
+@settings(max_examples=10, deadline=None, derandomize=True)
+@given(
+    patch=st.tuples(st.integers(3, 6), st.integers(5, 12), st.integers(13, 23)),
+    stride=st.sampled_from((512, 1024, 2048)),
+)
+def test_fp16_window_releases_previous_tile_storage(
+    patch: tuple[int, int, int], stride: int,
+) -> None:
+    """After the weighted update, the next forward can reuse the prior tile's storage."""
+    mx, _ = import_mlx()
+    active: list[int] = []
+    shape = (1, patch[0] + 1, *patch[1:])
+    backing_elements = prod(patch) * 2 * stride
+
+    def model(tile: array) -> array:
+        mx.synchronize()
+        active.append(mx.get_active_memory())
+        storage = mx.arange(backing_elements, dtype=mx.float32) / backing_elements
+        return mx.reshape(storage, (*tile.shape[:-1], 2, stride))[..., 0]
+
+    predict_logits(
+        model, np.zeros(shape, dtype=np.float32), patch_size=patch, num_classes=2,
+        accumulation="nnunet-fp16", step_fraction=1,
+    )
+    before_first, before_second = active
+    assert before_second - before_first < backing_elements * np.dtype(np.float32).itemsize // 2
+
+
 @pytest.mark.oracle
-@pytest.mark.parametrize("patch", [(31, 38), (112, 112, 128), (128, 128, 128)])
+@settings(max_examples=24, deadline=None, derandomize=True)
+@given(st.lists(st.integers(1, 64), min_size=2, max_size=3).map(tuple))
+@example((31, 38))
+@example((112, 112, 128))
+@example((128, 128, 128))
 def test_fp16_gaussian_matches_pinned_upstream(patch: tuple[int, ...]) -> None:
     """Compare the FP16 Gaussian importance map with the pinned source."""
     torch = pytest.importorskip("torch")
@@ -152,9 +251,56 @@ def test_fp16_gaussian_matches_pinned_upstream(patch: tuple[int, ...]) -> None:
     assert actual.min() > 0
 
 
+@pytest.mark.metal
+@settings(max_examples=16, deadline=None, derandomize=True)
+@given(
+    shape=st.tuples(*(st.integers(2, 9) for _ in range(3))),
+    patch=st.tuples(*(st.integers(3, 8) for _ in range(3))),
+    folds=st.integers(1, 3),
+    accumulation=st.sampled_from(("float32", "nnunet-fp16")),
+)
+@example(shape=(2, 7, 5), patch=(5, 4, 8), folds=3, accumulation="nnunet-fp16")
+def test_device_fold_destination_matches_padding_then_cropping(
+    shape: tuple[int, int, int], patch: tuple[int, int, int], folds: int, accumulation: str,
+) -> None:
+    """Place overlapping logits on the original grid even when padding is asymmetric."""
+    from nnunet_mlx.prediction.inference import average_fold_device_logits
+
+    data = np.linspace(-2, 3, num=int(np.prod(shape)), dtype=np.float32).reshape(1, *shape)
+    padding = tuple(max(0, tile - size) for size, tile in zip(shape, patch, strict=True))
+    before = tuple(total // 2 for total in padding)
+    pad_width = tuple((left, total - left) for left, total in zip(before, padding, strict=True))
+    padded = np.pad(data, ((0, 0), *pad_width))
+    crop = tuple(slice(b, b + size) for b, size in zip(before, shape, strict=True))
+    models = tuple(PointwiseModel(scale) for scale in (1.0, 0.7, -0.4)[:folds])
+    full = average_fold_device_logits(
+        models, padded, patch_size=patch, num_outputs=2, accumulation=accumulation,
+    )
+    actual = average_fold_device_logits(
+        models, data, patch_size=patch, num_outputs=2, accumulation=accumulation,
+    )
+    np.testing.assert_array_equal(host_array(actual), host_array(full)[crop], strict=True)
+
+
+@pytest.fixture(scope="module")
+def ct_window() -> np.ndarray[tuple[int, ...], np.dtype[np.float32]]:
+    """Load one CT crop for varied sliding-window schedules."""
+    return real_image_input((8, 9, 11), 1)
+
+
 @pytest.mark.oracle
-def test_fp16_multitile_accumulation_matches_pinned_upstream() -> None:
-    """Compare overlapping FP16 tile accumulation with upstream."""
+@settings(max_examples=12, deadline=None, derandomize=True)
+@given(
+    shape=st.tuples(st.integers(3, 8), st.integers(4, 9), st.integers(5, 11)),
+    step=st.sampled_from((0.18, 0.5, 1.0)),
+)
+@example(shape=(7, 9, 11), step=0.5)
+@example(shape=(6, 6, 7), step=0.18)
+def test_fp16_multitile_accumulation_matches_pinned_upstream(
+    ct_window: np.ndarray[tuple[int, ...], np.dtype[np.float32]],
+    shape: tuple[int, int, int], step: float,
+) -> None:
+    """Match padded, overlapping and repeated starts in upstream tile order."""
     torch = pytest.importorskip("torch")
     prediction = pytest.importorskip("nnunetv2.inference.predict_from_raw_data")
     labels = pytest.importorskip("nnunetv2.utilities.label_handling.label_handling")
@@ -165,10 +311,10 @@ def test_fp16_multitile_accumulation_matches_pinned_upstream() -> None:
             """Return source pointwise logits for the FP16 tile comparison."""
             return torch.cat((values, -values), dim=1)
 
-    values = real_image_input((7, 9, 11), 1)
+    values = ct_window[:, :shape[0], :shape[1], :shape[2]].copy()
     predictor = prediction.nnUNetPredictor(
-        device=torch.device("cpu"), perform_everything_on_device=False, use_mirroring=False,
-        allow_tqdm=False,
+        tile_step_size=step, device=torch.device("cpu"), perform_everything_on_device=False,
+        use_mirroring=False, allow_tqdm=False,
     )
     predictor.network = TorchPointwise()
     predictor.configuration_manager = plans.ConfigurationManager(
@@ -179,7 +325,8 @@ def test_fp16_multitile_accumulation_matches_pinned_upstream() -> None:
     assert isinstance(returned, torch.Tensor)
     expected = returned.numpy()
     actual = predict_logits(
-        PointwiseModel(), values, patch_size=(4, 5, 6), num_classes=2, accumulation="nnunet-fp16"
+        PointwiseModel(), values, patch_size=(4, 5, 6), num_classes=2,
+        accumulation="nnunet-fp16", step_fraction=step,
     )
     assert actual.dtype == np.float32
     assert np.array_equal(actual, expected.astype(np.float32))
@@ -212,3 +359,62 @@ def test_compiled_model_preserves_multitile_logits(
         for candidate in (model, compile_inference_model(model))
     )
     assert np.array_equal(compiled, reference)
+
+
+@pytest.mark.metal
+@pytest.mark.parametrize(
+    ("accumulation", "value", "fold_count"),
+    [("nnunet-fp16", 6400.0, 11), ("float32", float(np.finfo(np.float32).max) * 0.6, 2)],
+)
+@pytest.mark.parametrize("overflow_policy", ["warn", "raise"])
+def test_host_fold_overflow_raises_contract_error_with_caller_numpy_policy(
+    accumulation: str, value: float, fold_count: int, overflow_policy: Literal["warn", "raise"],
+) -> None:
+    """Reject a nonfinite ordered sum without leaking NumPy overflow diagnostics."""
+    import warnings
+
+    from nnunet_mlx.errors import ContractError
+    from nnunet_mlx.prediction.inference import average_fold_logits
+
+    data = np.ones((1, 8, 8, 8), dtype=np.float32)
+    caller_policy = np.geterr()
+    with np.errstate(over=overflow_policy), warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        scoped_policy = np.geterr()
+        with pytest.raises(ContractError, match="fold averaging produced non-finite logits"):
+            average_fold_logits(
+                (PointwiseModel(value),) * fold_count, data,
+                patch_size=(8, 8, 8), num_outputs=2, accumulation=accumulation,
+            )
+        assert np.geterr() == scoped_policy
+    assert np.geterr() == caller_policy
+
+
+@pytest.mark.metal
+@pytest.mark.parametrize("subnormal", [False, True])
+def test_host_fold_mean_keeps_finite_half_results_under_strict_numpy_policy(
+    subnormal: bool,
+) -> None:
+    """Retain finite near-limit sums and half means that validly round to zero."""
+    from nnunet_mlx.prediction.inference import average_fold_device_logits, average_fold_logits
+
+    data = np.ones((1, 8, 8, 8), dtype=np.float32)
+    models = (
+        (PointwiseModel(2.0**-24), PointwiseModel(0.0)) if subnormal
+        else (PointwiseModel(6400.0),) * 10
+    )
+    device = average_fold_device_logits(
+        models, data, patch_size=(8, 8, 8), num_outputs=2, accumulation="nnunet-fp16",
+    )
+    expected = np.moveaxis(host_array(device), -1, 0)
+    caller_policy = np.geterr()
+    with np.errstate(over="raise", under="raise"):
+        scoped_policy = np.geterr()
+        actual = average_fold_logits(
+            models, data, patch_size=(8, 8, 8), num_outputs=2, accumulation="nnunet-fp16",
+        )
+        assert np.geterr() == scoped_policy
+    assert np.geterr() == caller_policy
+    assert actual.dtype == np.float16
+    assert actual[0, 4, 4, 4] == (0 if subnormal else 6400)
+    np.testing.assert_array_equal(actual.view(np.uint16), expected.view(np.uint16))

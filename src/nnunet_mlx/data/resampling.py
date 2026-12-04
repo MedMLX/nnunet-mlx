@@ -7,6 +7,8 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from importlib import import_module
+from itertools import pairwise, product
+from math import prod
 from typing import TYPE_CHECKING, Literal, cast, overload
 
 import numpy as np
@@ -32,6 +34,8 @@ _PARALLEL_RESIZE_BYTES = 4 << 30
 _RESIZE_THREADS = min(8, os.cpu_count() or 1)
 # Three float64 coordinate arrays take 6 MiB per worker at this slab size.
 _SPLINE_SLAB_VOXELS = 1 << 18
+_SPLINE_PREFILTER_PAD = 12
+_CUBIC_HALO = 2
 
 
 def resize_worker_count(count: int, working_set_bytes: int, *, retained_bytes: int = 0) -> int:
@@ -126,7 +130,7 @@ def resample_probabilities_or_data(
         if not np.isfinite(result).all():
             raise ContractError("resampling produced non-finite values")
         return result
-    separate_z, axis = separate_z_axis(
+    _, axis = separate_z_axis(
         source_spacing,
         target_spacing,
         force=contract.force_separate_z,
@@ -146,17 +150,9 @@ def resample_probabilities_or_data(
                 raise ContractError("resampling produced non-finite values")
             return device_result
         result = np.asarray(device_result, dtype=np.float32)
-    elif separate_z:
-        if axis is None:
-            raise AssertionError("separate-z resampling unexpectedly lacks an axis")
-        result = _resample_separate_z(
-            values,
-            target_shape,
-            axis=axis,
-            order=contract.order,
-            order_z=contract.order_z,
-            dtype=output_dtype,
-        )
+    elif axis is not None:
+        result = _resample_separate_z(values, target_shape, axis=axis, contract=contract,
+                                      dtype=output_dtype, label_data=False)
     elif (contract.order in (1, 3) and values.dtype == np.dtype(output_dtype)
           and target_shape[0] > slab_depth and _RESIZE_THREADS > 1):
         result = np.empty((len(values), *target_shape), dtype=np.float32)
@@ -191,21 +187,13 @@ def _resize_volume_slabs(
     Half logits round from float64 to half before storage in the float32 result.
     """
     sample = _map_coordinates()
-    padding = 12 if order == 3 else 0
-    source: HostArray = channel
-    if padding:
-        # scipy.ndimage.zoom pre-pads nearest-boundary cubic splines by 12.
-        spline_filter = cast(
-            Callable[..., npt.NDArray[np.float64]], import_module("scipy.ndimage").spline_filter
-        )
-        source = spline_filter(
-            np.pad(channel.astype(np.float32, copy=False), padding, mode="edge"),
-            order=3, mode="nearest",
-        )
-    axes = tuple(
-        (np.arange(new, dtype=np.float64) + 0.5) * (old / new) - 0.5 + padding
-        for old, new in zip(channel.shape, output.shape, strict=True)
-    )
+    source: HostArray = _cubic_coefficients(channel) if order == 3 else channel
+    axes = tuple(_axis_coordinates(old, new)
+                 for old, new in zip(channel.shape, output.shape, strict=True))
+    if order == 3:
+        # Round on SciPy's padded grid before shifting to the retained coefficients.
+        axes = tuple(axis + _SPLINE_PREFILTER_PAD - (_SPLINE_PREFILTER_PAD - _CUBIC_HALO)
+                     for axis in axes)
     lower, upper = channel.min(), channel.max()
     half = channel.dtype == np.float16
 
@@ -233,6 +221,44 @@ def _resize_volume_slabs(
 
     count = (output.shape[0] + slab_depth - 1) // slab_depth
     _run_indexed(resize_slab, count, _RESIZE_THREADS)
+
+
+def _cubic_coefficients(channel: HostArray) -> npt.NDArray[np.float64]:
+    """Run SciPy's padded filter in axis order, keeping the reachable taps."""
+    if not channel.size:
+        raise ContractError("cubic filtering requires nonempty source axes")
+    halo, pad = _CUBIC_HALO, _SPLINE_PREFILTER_PAD
+    inside, retained = slice(halo, -halo), slice(pad - halo, halo - pad)
+    coefficients = np.empty(tuple(size + 2 * halo for size in channel.shape), dtype=np.float64)
+    spline_filter = cast(
+        Callable[..., npt.NDArray[np.float64]], import_module("scipy.ndimage").spline_filter1d
+    )
+
+    def filter_axis(source: HostArray, destination: npt.NDArray[np.float64], axis: int) -> None:
+        """Filter disjoint strips of complete, contiguous lines along one axis."""
+        lines, result = np.moveaxis(source, axis, -1), np.moveaxis(destination, axis, -1)
+        plane_voxels = lines.shape[1] * (lines.shape[2] + 2 * pad)
+        width = max(1, _SPLINE_SLAB_VOXELS // plane_voxels)
+
+        def filter_strip(index: int) -> None:
+            strip = slice(index * width, (index + 1) * width)
+            padded = np.pad(lines[strip], ((0, 0), (0, 0), (pad, pad)), mode="edge")
+            padded = np.ascontiguousarray(padded, dtype=np.float64)
+            spline_filter(padded, order=3, axis=-1, output=padded, mode="nearest")
+            result[strip] = padded[..., retained]
+
+        count = (len(lines) + width - 1) // width
+        workers = resize_worker_count(count, 16 * width * plane_voxels,
+                                      retained_bytes=coefficients.nbytes)
+        _run_indexed(filter_strip, count, workers)
+
+    source = channel
+    for axis in range(3):
+        # Filtering a line is independent of padding and trimming on other axes.
+        destination = coefficients[(slice(None),) * (axis + 1) + (inside,) * (2 - axis)]
+        filter_axis(source, destination, axis)
+        source = destination
+    return coefficients
 
 
 def resample_segmentation(
@@ -272,7 +298,7 @@ def resample_segmentation(
         raise ContractError("resample_torch_fornnunet labels must be in [-1, 32767]")
     if values.shape[1:] == target_shape:
         return np.ascontiguousarray(values)
-    separate_z, axis = separate_z_axis(
+    _, axis = separate_z_axis(
         source_spacing,
         target_spacing,
         force=contract.force_separate_z,
@@ -283,17 +309,9 @@ def resample_segmentation(
             _resample_torch(values, target_shape, axis=axis, contract=contract, is_seg=True),
             dtype=values.dtype,
         )
-    elif separate_z:
-        if axis is None:
-            raise AssertionError("separate-z resampling unexpectedly lacks an axis")
-        result = _resample_segmentation_separate_z(
-            values,
-            target_shape,
-            axis=axis,
-            order=contract.order,
-            order_z=contract.order_z,
-            seg_tiebreak=contract.seg_tiebreak,
-        )
+    elif axis is not None:
+        result = _resample_separate_z(values, target_shape, axis=axis, contract=contract,
+                                      dtype=values.dtype, label_data=True)
     else:
         result = np.stack(
             [
@@ -329,83 +347,67 @@ def _resample_torch(
 
 
 def _resample_separate_z(
-    data: npt.NDArray[np.generic],
-    new_shape: tuple[int, int, int],
-    *,
-    axis: int,
-    order: int,
-    order_z: int,
-    dtype: type[np.float16] | type[np.float32] = np.float32,
-) -> npt.NDArray[np.float16 | np.float32]:
-    """Resample ``(C, X, Y, Z)`` data in-plane slice by slice, then along ``axis``.
-
-    The low-resolution ``axis`` is kept at its source size during the in-plane
-    pass and only resized afterwards with ``order_z``, matching nnU-Net's
-    separate-z strategy for anisotropic spacing. As upstream, the in-plane result
-    stays float64 and is rounded to ``dtype`` once, after the out-of-plane pass.
-    """
-    source_shape = tuple(int(value) for value in data.shape[1:])
-    in_plane_axes = tuple(index for index in range(3) if index != axis)
-    in_plane_shape = tuple(new_shape[index] for index in in_plane_axes)
-    intermediate_shape = list(new_shape)
-    intermediate_shape[axis] = source_shape[axis]
-    result = np.empty((len(data), *new_shape), dtype=dtype)
-    for channel_index, channel in enumerate(data):
-        # Rounding planes before an interpolating out-of-plane pass would round twice.
-        intermediate = np.empty(tuple(intermediate_shape), dtype=np.float64)
-        working_set = 16 * (channel.size // source_shape[axis] + int(np.prod(in_plane_shape)))
-        _run_indexed(
-            partial(_resize_plane_into, channel, intermediate, axis, in_plane_shape, order),
-            source_shape[axis],
-            resize_worker_count(source_shape[axis], working_set,
-                                retained_bytes=intermediate.nbytes + result.nbytes),
-        )
-        result[channel_index] = resize_out_of_plane(
-            intermediate,
-            new_shape,
-            order=order_z,
-            dtype=dtype,
-        )
-    return result
-
-
-def _resample_segmentation_separate_z(
     data: HostArray,
     new_shape: tuple[int, int, int],
     *,
     axis: int,
-    order: int,
-    order_z: int,
-    seg_tiebreak: SegmentationTieBreak | None,
+    contract: ResamplingContract,
+    dtype: type[np.float16] | type[np.float32] | np.dtype[np.generic],
+    label_data: bool,
 ) -> HostArray:
-    """Separate-axis resampling of integer labels, preserving the input dtype.
+    """Resize each source plane and place it along the anisotropic axis.
 
-    Same two-pass scheme as :func:`_resample_separate_z`, but each pass picks
-    labels with :func:`_resize_segmentation` instead of interpolating values.
+    Nearest out-of-plane sampling writes each plane directly to its target run.
+    Interpolating out-of-plane passes retain float64 intensities or exact integer
+    labels in the in-plane buffer until the final output cast.
     """
-    source_shape = tuple(int(value) for value in data.shape[1:])
-    in_plane_axes = tuple(index for index in range(3) if index != axis)
-    in_plane_shape = tuple(new_shape[index] for index in in_plane_axes)
-    intermediate_shape = list(new_shape)
-    intermediate_shape[axis] = source_shape[axis]
-    result = np.empty((len(data), *new_shape), dtype=data.dtype)
-    for channel_index, channel in enumerate(data):
-        intermediate = np.empty(tuple(intermediate_shape), dtype=data.dtype)
-        for slice_index in range(source_shape[axis]):
-            source_slice = np.take(channel, slice_index, axis=axis)
-            resized = _resize_segmentation(
-                source_slice, in_plane_shape, order=order,
-                seg_tiebreak=seg_tiebreak or "nearest",
-            )
-            selector: list[slice | int] = [slice(None)] * 3
-            selector[axis] = slice_index
-            intermediate[tuple(selector)] = resized
-        result[channel_index] = _resize_segmentation_out_of_plane(
-            intermediate,
-            new_shape,
-            order=order_z,
-            seg_tiebreak=seg_tiebreak,
-        )
+    order_z = contract.order_z
+    source_count = data.shape[axis + 1]
+    in_plane_shape = new_shape[:axis] + new_shape[axis + 1 :]
+    runs = (
+        tuple((index, slice(index, index + 1)) for index in range(source_count))
+        if order_z else nearest_axis_runs(source_count, new_shape[axis])
+    )
+    result = np.empty((len(data), *new_shape), dtype=dtype)
+    intermediate_dtype = dtype if label_data else np.float64
+    interpolate_plane = (
+        partial(_resize_segmentation, order=contract.order,
+                seg_tiebreak=contract.seg_tiebreak or "nearest")
+        if label_data else partial(_resize_channel, order=contract.order, dtype=np.float64)
+    )
+
+    def resize_channel(channel: HostArray, destination: HostArray) -> None:
+        """Resample a channel into its assigned slot in the result."""
+        planes = np.moveaxis(channel, axis, 0)
+        resized = (np.empty((source_count, *in_plane_shape), dtype=intermediate_dtype)
+                   if order_z else np.moveaxis(destination, axis, 0))
+
+        def resize(index: int) -> None:
+            """Interpolate the source plane once for all of its target planes."""
+            source, target = runs[index]
+            resized[target] = interpolate_plane(planes[source], in_plane_shape)
+
+        workers = 1
+        if not label_data:
+            working_set = 16 * (planes[0].size + prod(in_plane_shape))
+            retained = result.nbytes + (resized.nbytes if order_z else 0)
+            workers = resize_worker_count(len(runs), working_set, retained_bytes=retained)
+        _run_indexed(resize, len(runs), workers)
+        if order_z:
+            intermediate: HostArray = np.moveaxis(resized, 0, axis)
+            if label_data:
+                intermediate = _resize_segmentation_out_of_plane(
+                    intermediate, new_shape, order=order_z, seg_tiebreak=contract.seg_tiebreak,
+                )
+            elif intermediate.shape != new_shape:
+                intermediate = _map_coordinates()(
+                    intermediate, coordinate_map(intermediate.shape, new_shape),
+                    order=order_z, mode="nearest",
+                )
+            destination[...] = intermediate
+
+    for channel, destination in zip(data, result, strict=True):
+        resize_channel(channel, destination)
     return result
 
 
@@ -418,12 +420,11 @@ def _resize_segmentation_out_of_plane(
 ) -> HostArray:
     """Resize labels along the single changed axis of an intermediate volume.
 
-    Order zero is nearest-axis indexing. Otherwise the plans' ``seg_tiebreak``
-    selects the exact-tie rules; when it is absent the per-label 0.5 threshold of
-    v2.8.1 plans is used.
+    The plans' ``seg_tiebreak`` selects the exact-tie rules. The per-label 0.5
+    threshold applies when v2.8.1 plans omit the field.
     """
-    if order == 0:
-        return nearest_axis_resize(array, new_shape)
+    if order == 1:
+        return _resize_linear_labels(array, new_shape, seg_tiebreak)
     if seg_tiebreak is not None:
         if array.shape == new_shape:
             return array
@@ -439,54 +440,19 @@ def _resize_segmentation_out_of_plane(
     return result
 
 
-def resize_out_of_plane(
-    array: npt.NDArray[np.generic],
-    new_shape: tuple[int, int, int],
-    *,
-    order: int,
-    dtype: type[np.float16] | type[np.float32] = np.float32,
-) -> npt.NDArray[np.float16 | np.float32]:
-    """Resize a 3-D intermediate to ``new_shape`` as ``dtype`` with nearest boundaries.
-
-    Order zero uses nearest-axis indexing and permits at most one changed axis;
-    higher orders use the half-pixel coordinate map and SciPy interpolation. An
-    unchanged shape is only cast, as upstream skips this pass.
-    """
-    if order == 0 or array.shape == new_shape:
-        return np.asarray(nearest_axis_resize(array, new_shape), dtype=dtype)
-    coordinates = coordinate_map(array.shape, new_shape)
-    return np.asarray(
-        _map_coordinates()(array, coordinates, order=order, mode="nearest"),
-        dtype=dtype,
-    )
-
-
 def nearest_axis_indices(old: int, new: int) -> npt.NDArray[np.intp]:
     """Return the pinned half-pixel nearest indices for one resized axis."""
 
-    coordinates = float(old) / new * (np.arange(new, dtype=np.float64) + 0.5) - 0.5
-    indices = np.floor(coordinates + 0.5).astype(np.intp)
+    indices = np.floor(_axis_coordinates(old, new) + 0.5).astype(np.intp)
     np.clip(indices, 0, old - 1, out=indices)
     return indices
 
 
-def nearest_axis_resize(
-    array: HostArray,
-    new_shape: tuple[int, int, int],
-) -> HostArray:
-    """Nearest-resize one changed axis; return the original array if none changed.
-
-    More than one changed axis raises ``ContractError``. Index locations follow
-    :func:`nearest_axis_indices`.
-    """
-    changed = [axis for axis, size in enumerate(new_shape) if array.shape[axis] != size]
-    if not changed:
-        return array
-    if len(changed) != 1:
-        raise ContractError("separate-axis nearest resizing requires only one changed dimension")
-    axis = changed[0]
-    old, new = array.shape[axis], new_shape[axis]
-    return np.take(array, nearest_axis_indices(old, new), axis=axis)
+def nearest_axis_runs(old: int, new: int) -> tuple[tuple[int, slice], ...]:
+    """Group consecutive target planes that use the same source plane."""
+    indices = nearest_axis_indices(old, new)
+    boundaries = (0, *(int(index) + 1 for index in np.flatnonzero(np.diff(indices))), new)
+    return tuple((int(indices[start]), slice(start, stop)) for start, stop in pairwise(boundaries))
 
 
 def coordinate_map(
@@ -497,28 +463,17 @@ def coordinate_map(
     Axis ``i`` uses ``old[i] / new[i] * (output_index + 0.5) - 0.5``; boundary
     handling is left to the sampling operation.
     """
-    scales = tuple(float(old) / new for old, new in zip(old_shape, new_shape, strict=True))
-    grids = np.mgrid[: new_shape[0], : new_shape[1], : new_shape[2]]
-    return np.asarray(
-        [scale * (grid + 0.5) - 0.5 for scale, grid in zip(scales, grids, strict=True)],
-        dtype=np.float64,
-    )
+    coordinates = np.empty((3, *new_shape), dtype=np.float64)
+    for axis, (old, new) in enumerate(zip(old_shape, new_shape, strict=True)):
+        axis_shape = [1, 1, 1]
+        axis_shape[axis] = new
+        coordinates[axis] = _axis_coordinates(old, new).reshape(axis_shape)
+    return coordinates
 
 
-def _resize_plane_into(
-    channel: npt.NDArray[np.generic],
-    intermediate: npt.NDArray[np.float64],
-    axis: int,
-    shape: Sequence[int],
-    order: int,
-    index: int,
-) -> None:
-    """Resize plane ``index`` of ``channel`` along ``axis`` into ``intermediate``."""
-    plane = np.take(channel, index, axis=axis)
-    resized = _resize_channel(plane, shape, order=order, dtype=np.float64)
-    selector: list[slice | int] = [slice(None)] * 3
-    selector[axis] = index
-    intermediate[tuple(selector)] = resized
+def _axis_coordinates(old: int, new: int) -> npt.NDArray[np.float64]:
+    """Retain upstream's float64 operation order at halfway boundaries."""
+    return float(old) / new * (np.arange(new, dtype=np.float64) + 0.5) - 0.5
 
 
 def _run_indexed(task: Callable[[int], None], count: int, workers: int) -> None:
@@ -573,10 +528,97 @@ def resize_plane(
     """Resize one in-plane slice with the pinned order-N interpolation, as float32.
 
     Half-precision planes are rounded to float16 first, as upstream does.
+    Interpolation overflow is rejected before the plane participates in argmax.
     """
 
     dtype = np.float16 if np.asarray(plane).dtype == np.float16 else np.float32
-    return np.asarray(_resize_channel(plane, shape, order=order, dtype=dtype), dtype=np.float32)
+    resized = _resize_channel(plane, shape, order=order, dtype=dtype)
+    if not np.isfinite(resized).all():
+        raise ContractError("resampling produced non-finite values")
+    return np.asarray(resized, dtype=np.float32)
+
+
+def _resize_linear_labels(
+    source: HostArray, shape: tuple[int, ...], mode: SegmentationTieBreak | None,
+) -> HostArray:
+    """Score only the labels touched by a linear stencil, in SciPy tap order."""
+    if source.shape == shape:
+        return source
+    if source.size == 0:
+        return np.zeros(shape, dtype=source.dtype)
+    axes = tuple(zip(source.shape, shape, strict=True))
+    mixed = np.zeros(source.shape, dtype=bool)
+    for axis, (old, new) in enumerate(axes):
+        if old != new:
+            values = np.moveaxis(source, axis, 0)
+            flags = np.moveaxis(mixed, axis, 0)
+            # The combined neighborhood is mixed when either face is mixed
+            # or their anchor labels differ.
+            flags[:-1] |= flags[1:] | (values[:-1] != values[1:])
+    stencil_taps = tuple(product(*((0, 1) if old != new else (0,) for old, new in axes)))
+    coordinates = tuple(_axis_coordinates(old, new) for old, new in axes)
+    floors = tuple(np.floor(axis) for axis in coordinates)
+    weights = tuple(1.0 - (axis - floor) for axis, floor in zip(coordinates, floors, strict=True))
+    factors = (weights, tuple(1.0 - weight for weight in weights))
+    bounds = tuple(
+        tuple(np.clip(floor.astype(np.intp) + tap, 0, old - 1)
+              for floor, (old, _) in zip(floors, axes, strict=True))
+        for tap in (0, 1)
+    )
+    nearest = (
+        tuple(nearest_axis_indices(old, new) for old, new in axes) if mode == "nearest" else ()
+    )
+    output = np.empty(shape, dtype=source.dtype)
+    slab_width = max(1, _SPLINE_SLAB_VOXELS // prod(shape[1:]))
+    for start in range(0, shape[0], slab_width):
+        slab = slice(start, start + slab_width)
+        anchors = np.ix_(bounds[0][0][slab], *bounds[0][1:])
+        destination = output[slab]
+        destination[...] = source[anchors]
+        locations = np.flatnonzero(mixed[anchors])
+        for offset in range(0, len(locations), _SPLINE_SLAB_VOXELS):
+            part = locations[offset : offset + _SPLINE_SLAB_VOXELS]
+            first, *rest = np.unravel_index(part, destination.shape)
+            points = (first + start, *rest)
+            labels = np.empty((len(stencil_taps), len(part)), dtype=source.dtype)
+            products = np.empty(labels.shape, dtype=np.float64)
+            for row, taps in enumerate(stencil_taps):
+                axis_taps = tuple(zip(taps, points, strict=True))
+                neighbors = tuple(
+                    bounds[tap][axis][point] for axis, (tap, point) in enumerate(axis_taps)
+                )
+                labels[row] = source[neighbors]
+                products[row].fill(1.0)
+                for axis, (tap, point) in enumerate(axis_taps):
+                    products[row] *= factors[tap][axis][point]
+            nearest_labels = (
+                source[tuple(axis[point] for axis, point in zip(nearest, points, strict=True))]
+                if nearest else None
+            )
+            destination.flat[part] = _linear_label_winners(labels, products, mode, nearest_labels)
+    return output
+
+
+def _linear_label_winners(
+    labels: HostArray, weights: npt.NDArray[np.float64],
+    mode: SegmentationTieBreak | None, nearest: HostArray | None,
+) -> HostArray:
+    """Resolve exact ties or apply the legacy separate-axis strict threshold."""
+    best = np.zeros(labels.shape[1], dtype=np.float64)
+    chosen = labels[0].copy()
+    for label in labels:
+        # accumulate preserves the source rounding order even across duplicate taps.
+        score = np.add.accumulate(np.where(labels == label, weights, 0.0), axis=0)[-1]
+        preferred = label > chosen if mode == "highest" else label < chosen
+        better = (score > best) | ((score == best) & preferred)
+        np.copyto(chosen, label, where=better)
+        np.maximum(best, score, out=best)
+    if nearest is not None:
+        score = np.add.accumulate(np.where(labels == nearest, weights, 0.0), axis=0)[-1]
+        np.copyto(chosen, nearest, where=(score == best) & (score > 0))
+    if mode is None:
+        chosen[best <= 0.5] = 0
+    return chosen
 
 
 def _resize_segmentation(
@@ -587,40 +629,27 @@ def _resize_segmentation(
     seg_tiebreak: SegmentationTieBreak,
 ) -> HostArray:
     """Select label-indicator maxima with batchgenerators 0.25.5's exact-tie rules."""
+    shape = tuple(shape)
+    if segmentation.shape == shape:
+        return segmentation
+    if segmentation.size == 0:
+        return np.zeros(shape, dtype=segmentation.dtype)
     if order == 0:
-        return np.asarray(
-            _resize()(
-                segmentation.astype(float),
-                tuple(shape),
-                order=0,
-                mode="edge",
-                anti_aliasing=False,
-            ),
-            dtype=segmentation.dtype,
-        )
-    result = np.zeros(tuple(shape), dtype=segmentation.dtype)
-    labels = np.sort(np.unique(segmentation))
-    if not len(labels):
-        return result
-    nearest = None
-    if seg_tiebreak == "nearest":
-        nearest = np.asarray(
-            _resize()(
-                segmentation.astype(float),
-                tuple(shape),
-                order=0,
-                mode="edge",
-                anti_aliasing=False,
-            ),
-            dtype=segmentation.dtype,
-        )
+        return _nearest_labels(segmentation, shape)
+    labels = np.unique(segmentation)
+    resized_axes = sum(old != new for old, new in zip(segmentation.shape, shape, strict=True))
+    # With few labels, the compiled whole-grid scorer beats per-site grouping.
+    if order == 1 and len(labels) > 1 << resized_axes:
+        return _resize_linear_labels(segmentation, shape, seg_tiebreak)
+    nearest = _nearest_labels(segmentation, shape) if seg_tiebreak == "nearest" else None
+    result = np.zeros(shape, dtype=segmentation.dtype)
     best: npt.NDArray[np.float64] | None = None
-    nearest_top = np.zeros(tuple(shape), dtype=bool)
+    nearest_top = np.zeros(shape, dtype=bool)
     for label in labels:
         interpolated = np.asarray(
             _resize()(
                 (segmentation == label).astype(float),
-                tuple(shape),
+                shape,
                 order=order,
                 mode="edge",
                 anti_aliasing=False,
@@ -647,6 +676,13 @@ def _resize_segmentation(
     return result
 
 
+def _nearest_labels(segmentation: HostArray, shape: tuple[int, ...]) -> HostArray:
+    """Gather the half-pixel nearest grid without converting integer IDs to float."""
+    indices = tuple(nearest_axis_indices(old, new)
+                    for old, new in zip(segmentation.shape, shape, strict=True))
+    return segmentation[np.ix_(*indices)]
+
+
 def separate_z_axis(
     current_spacing: tuple[float, float, float],
     new_spacing: tuple[float, float, float],
@@ -671,10 +707,20 @@ def separate_z_axis(
     if not separate:
         return False, None
     maximum = max(basis)
-    axes = tuple(index for index, spacing in enumerate(basis) if maximum / spacing == 1)
-    if len(axes) != 1:
+    if basis.count(maximum) != 1:
         return False, None
-    return True, axes[0]
+    return True, basis.index(maximum)
+
+
+def plan_separate_axis(
+    current_spacing: Sequence[float], new_spacing: Sequence[float], contract: ResamplingContract,
+) -> int | None:
+    """Validate spacings and select the plan's single separate axis, if any."""
+    return separate_z_axis(
+        validate_spacing(current_spacing, name="current spacing"),
+        validate_spacing(new_spacing, name="new spacing"),
+        force=contract.force_separate_z, threshold=contract.separate_z_anisotropy_threshold,
+    )[1]
 
 
 def validate_spacing(value: Sequence[float], *, name: str) -> tuple[float, float, float]:

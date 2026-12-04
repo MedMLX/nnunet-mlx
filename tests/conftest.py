@@ -64,7 +64,7 @@ def tiny_model_dataset() -> dict[str, object]:
     return copy.deepcopy(dataset_json)
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def tiny_spec() -> PlainConvUNetSpec:
     """Build a small 3D plain U-Net topology for tests."""
     return PlainConvUNetSpec(
@@ -100,7 +100,7 @@ def tiny_spec_2d() -> PlainConvUNetSpec:
     )
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def tiny_residual_spec() -> ResidualEncoderUNetSpec:
     """Build a small 3D basic residual U-Net topology."""
     return ResidualEncoderUNetSpec(

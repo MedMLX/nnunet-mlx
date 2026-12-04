@@ -37,13 +37,9 @@ def run(
         fold: Converted checkpoint slot. The released fold_all is staged in slot 0.
         use_mirroring: Average test-time flips as in the original runner.
     """
-    images, _ = medmlx.check_request(
-        [image_path], output_dir=output_dir, overwrite=overwrite, folds=[fold],
-        use_mirroring=use_mirroring,
-    )
-    folder = model_folder("nnunet-pancreas", weights_path)
     return medmlx.segment_case(
-        weights_path=folder, image_paths=images, output_dir=output_dir,
+        weights_path=lambda: model_folder("nnunet-pancreas", weights_path),
+        image_paths=[image_path], output_dir=output_dir,
         configuration="3d_fullres_bs4", folds=[fold], overwrite=overwrite,
         grid_of="image_path", use_mirroring=use_mirroring,
     )

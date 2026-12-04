@@ -10,8 +10,16 @@ from pathlib import Path
 from statistics import fmean
 from time import perf_counter
 from typing import TYPE_CHECKING, Literal, TypedDict
+from uuid import uuid4
 
-from nnunet_mlx.contracts import parse_boolean, parse_integer, parse_mapping, parse_number
+from nnunet_mlx.contracts import (
+    parse_boolean,
+    parse_integer,
+    parse_mapping,
+    parse_number,
+    parse_sequence,
+    parse_string,
+)
 from nnunet_mlx.data.labels import parse_dataset_label_semantics
 from nnunet_mlx.errors import ContractError
 from nnunet_mlx.model.factory import build_model_from_plans, network_spec_from_plans
@@ -50,6 +58,7 @@ class TrainingOverrides(TypedDict, total=False):
     augment: bool
     spatial_augment: bool
     focus_label: int
+    best_label: int
     cosine_lr: bool
     compile_step: bool
 
@@ -68,6 +77,7 @@ class TrainingSettings:
     recompute_stages: int
     spatial_augment: bool
     focus_label: int | None
+    best_label: int | None
     balanced_ce: bool
     cosine_lr: bool
 
@@ -94,6 +104,7 @@ class TrainingSettings:
         if spatial and not augment:
             raise ContractError("spatial augmentation requires augmentation to be enabled")
         focus = payload.get("focus_label")
+        best_label = payload.get("best_label")
         return cls(
             batch,
             steps,
@@ -107,6 +118,7 @@ class TrainingSettings:
             stages,
             spatial,
             None if focus is None else _positive_int(focus, name="focus_label"),
+            None if best_label is None else _positive_int(best_label, name="best_label"),
             parse_boolean(payload.get("balanced_ce", False), name="balanced_ce"),
             parse_boolean(payload.get("cosine_lr", False), name="cosine_lr"),
         )
@@ -176,6 +188,8 @@ def train_model(
             schedule_steps=schedule_steps,
         )
 
+        run_id = uuid4().hex
+
         def initialize(folder: Path) -> None:
             # Keep the lock across the rename that exposes the new run to other processes.
             _lock_run(run_lock, folder)
@@ -183,22 +197,26 @@ def train_model(
             fold_folder.mkdir()
             write_training_json(folder / "plans.json", data.plans.raw)
             write_training_json(folder / "dataset.json", data.dataset)
+            recorded_settings = asdict(settings)
+            if settings.best_label is None:
+                recorded_settings.pop("best_label")
             write_training_json(
                 folder / "training.json",
                 {
                     "schema": _RUN_SCHEMA,
+                    "run_id": run_id,
                     "prepared_dataset": data.identifier,
-                    "settings": asdict(settings),
+                    "settings": recorded_settings,
                     "target_epochs": target,
                     "schedule_steps": schedule_steps,
                     "runtime": runtime.to_payload() | {"dtype": settings.precision},
                 },
             )
-            save_training_state(fold_folder / _CHECKPOINT, model, optimizer, [])
+            save_training_state(fold_folder / _CHECKPOINT, model, optimizer, [], run_id=run_id)
 
         return _run_epochs(
             destination, data, settings, target, model, optimizer, [], progress,
-            initialize=initialize,
+            run_id=run_id, initialize=initialize,
         )
 
 
@@ -230,6 +248,13 @@ def _build(
         and settings.focus_label not in data.semantics.all_labels[1:]
     ):
         raise ContractError("focus_label must be a foreground label in dataset.json")
+    if settings.best_label is not None:
+        if data.semantics.has_regions:
+            raise ContractError("best_label requires mutually exclusive class targets")
+        if settings.best_label not in data.semantics.all_labels[1:]:
+            raise ContractError("best_label must be a foreground label in dataset.json")
+        if not data.split.val:
+            raise ContractError("best_label requires one or more validation cases")
     if settings.balanced_ce and data.semantics.has_regions:
         raise ContractError("balanced cross-entropy requires mutually exclusive class targets")
     mx.random.seed(settings.seed)
@@ -337,12 +362,18 @@ def _resume_training(
     )
     model, optimizer = _build(data, settings, schedule_steps=schedule_steps)
     fold = destination / f"fold_{data.fold}"
-    history = load_training_state(fold / _CHECKPOINT, model, optimizer)
+    run_id = parse_string(run["run_id"], name="training run ID") if "run_id" in run else None
+    history = load_training_state(
+        fold / _CHECKPOINT, model, optimizer,
+        run_id=run_id, steps_per_epoch=settings.steps_per_epoch,
+    )
     if target < len(history):
         raise ContractError(f"this run already completed {len(history)} epochs")
     if target != run["target_epochs"]:
         write_training_json(run_path, run | {"target_epochs": target})
-    return _run_epochs(destination, data, settings, target, model, optimizer, history, progress)
+    return _run_epochs(
+        destination, data, settings, target, model, optimizer, history, progress, run_id=run_id,
+    )
 
 
 def _run_epochs(
@@ -355,6 +386,7 @@ def _run_epochs(
     history: History,
     progress: Callable[[Mapping[str, object]], None] | None,
     *,
+    run_id: str | None,
     initialize: Callable[[Path], None] | None = None,
 ) -> Path:
     from nnunet_mlx.training.checkpoint import (
@@ -378,10 +410,29 @@ def _run_epochs(
             name=name,
         )
 
+    foreground = data.semantics.all_labels[1:]
+    best_label = settings.best_label
+    best_index = None if best_label is None else foreground.index(best_label)
+
+    def selection_score(record: Mapping[str, object]) -> object:
+        """Read the selected score from a new or previously committed epoch."""
+        if best_index is None:
+            return record.get("validation_dice")
+        values = record.get("validation_per_output")
+        if values is None:
+            return None
+        scores = parse_sequence(values, name="foreground validation Dice scores")
+        if len(scores) != len(foreground):
+            raise ContractError("validation Dice scores do not match foreground classes")
+        return scores[best_index]
+
     best = float("-inf")
     previous_best = next((record for record in reversed(history) if record.get("best")), None)
     if previous_best is not None:
-        best = parse_number(previous_best.get("validation_dice"), name="best validation Dice")
+        score_name = "best validation Dice"
+        if best_label is not None:
+            score_name += f" for label {best_label}"
+        best = parse_number(selection_score(previous_best), name=score_name)
         publish(parse_integer(previous_best.get("epoch"), name="best epoch"), "checkpoint_best")
 
     metrics_path = destination / "metrics.json"
@@ -413,12 +464,12 @@ def _run_epochs(
     )
     for epoch in range(len(history) + 1, target + 1):
         metrics = _run_epoch(epoch, target, settings, sampler, step, model, data)
-        score = metrics.get("validation_dice")
+        score = selection_score(metrics)
         if isinstance(score, float) and score > best:
             best = score
             metrics["best"] = True
         history.append(metrics)
-        save_training_state(fold / _CHECKPOINT, model, optimizer, history)
+        save_training_state(fold / _CHECKPOINT, model, optimizer, history, run_id=run_id)
         if metrics.get("best"):
             publish(epoch, "checkpoint_best")
         write_training_json(metrics_path, history)

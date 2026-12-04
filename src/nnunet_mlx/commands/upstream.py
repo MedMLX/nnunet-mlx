@@ -30,11 +30,12 @@ def convert_command(
                      "Omit to convert every fold."),
     ] = None,
     checkpoint_name: Annotated[
-        str, typer.Option("--checkpoint", help="Upstream checkpoint file in each fold folder.")
+        str, typer.Option("--checkpoint", help="Checkpoint file in each fold folder. "
+                          "For RadNN use checkpoint_final.safetensors.")
     ] = "checkpoint_final.pth",
     json_output: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
-    """Convert a trained nnU-Net model folder (PyTorch checkpoints) to an MLX model folder."""
+    """Convert a trained nnU-Net or RadNN model folder to an MLX model folder."""
     from nnunet_mlx.storage.upstream import convert_trained_model
 
     result = convert_trained_model(

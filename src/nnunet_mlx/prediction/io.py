@@ -42,9 +42,10 @@ def prediction_input_signature(
     *,
     image_reader_writer: str,
 ) -> dict[str, object]:
-    """Record input sizes and modification times for receipt change detection.
+    """Record local input file identity for resume change detection.
 
-    These metadata can miss a content change that preserves both values.
+    The stat values also distinguish files replaced with timestamp-preserving
+    copies. They are not a content digest or a portable identity.
     """
 
     paths = tuple(Path(file) for file in image_files)
@@ -67,11 +68,17 @@ def prediction_input_signature(
 
 
 def _file_signature(path: Path, *, name: str) -> dict[str, object]:
-    """Record the size and modification time of an existing input file."""
+    """Record local stat metadata for an existing input file."""
     if not path.is_file():
         raise ContractError(f"{name} does not exist: {path}")
     metadata = path.stat()
-    return {"size": metadata.st_size, "mtime_ns": metadata.st_mtime_ns}
+    return {
+        "size": metadata.st_size,
+        "mtime_ns": metadata.st_mtime_ns,
+        "device": metadata.st_dev,
+        "inode": metadata.st_ino,
+        "ctime_ns": metadata.st_ctime_ns,
+    }
 
 
 def prepare_prediction_input(

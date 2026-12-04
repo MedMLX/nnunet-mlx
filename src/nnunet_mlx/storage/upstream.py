@@ -2,28 +2,32 @@
 
 An upstream trained model folder is what ``nnUNetv2_train`` leaves in
 ``nnUNet_results/<dataset>/<trainer>__<plans>__<configuration>``: ``plans.json``,
-``dataset.json`` and ``fold_<n>/checkpoint_final.pth``. Conversion reads each
-PyTorch checkpoint on the host with ``torch.load(weights_only=True)``, renames and
-re-lays-out its network weights for the MLX network built from the same plans,
+``dataset.json`` and ``fold_<n>/checkpoint_final.pth``. Conversion can also
+read RadNN v1 ``checkpoint_final.safetensors`` explicitly. It renames and
+re-lays-out the network weights for the MLX network built from the same plans,
 loads them strictly, and writes the ``nnunet-mlx`` model folder that
-``load_model_bundle`` and the CLI run. Torch is needed only here, never for
-inference.
+``load_model_bundle`` and the CLI run. Only legacy ``.pth`` reads need Torch
+(``torch.load(weights_only=True)``).
 """
 
 from __future__ import annotations
 
+import ctypes
+import fcntl
 import json
 import os
 import pickle
 import re
 import shutil
-from collections.abc import Sequence
+import stat
+from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from importlib import import_module
 from importlib.metadata import version
 from importlib.util import find_spec
 from pathlib import Path
+from tempfile import TemporaryDirectory, mkdtemp
 from typing import Protocol, cast
 
 import numpy as np
@@ -68,7 +72,7 @@ class _Serialization(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class UpstreamCheckpoint:
-    """The fields of an upstream ``checkpoint_final.pth`` that inference needs.
+    """The fields of an upstream or RadNN checkpoint that inference needs.
 
     ``mirroring_axes`` is the trainer's ``inference_allowed_mirroring_axes``, with
     ``None`` (mirroring disabled, e.g. ``nnUNetTrainerNoMirroring``) as ``()``.
@@ -79,6 +83,7 @@ class UpstreamCheckpoint:
     configuration: str
     mirroring_axes: tuple[int, ...]
     current_epoch: int | None
+    source_fold: int | str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,11 +97,9 @@ class ConversionResult:
 
 
 def load_upstream_checkpoint(path: str | Path) -> UpstreamCheckpoint:
-    """Read an upstream nnU-Net checkpoint with Torch's restricted unpickler.
+    """Read a RadNN SafeTensors or a legacy upstream nnU-Net checkpoint.
 
-    ``weights_only=True`` admits tensors, containers and primitives; nnU-Net's
-    training log also stores NumPy scalars, so exactly those NumPy reconstructors
-    are allowlisted. Anything else in the pickle is rejected by Torch.
+    SafeTensors never uses Torch or falls back to a sibling pickle.
 
     Raises:
         ContractError: If Torch is not installed, the file cannot be loaded, or it
@@ -105,6 +108,17 @@ def load_upstream_checkpoint(path: str | Path) -> UpstreamCheckpoint:
     source = Path(path)
     if not source.is_file():
         raise ContractError(f"upstream checkpoint does not exist: {source}")
+    if source.suffix.lower() == ".safetensors":
+        from nnunet_mlx.storage.radnn_checkpoint import read_radnn_checkpoint
+
+        return _inference_fields(read_radnn_checkpoint(source), source.name, radnn=True)
+    if source.suffix.lower() != ".pth":
+        raise ContractError("upstream checkpoint must end in .safetensors or .pth")
+    return _inference_fields(_read_legacy_checkpoint(source), source.name)
+
+
+def _read_legacy_checkpoint(source: Path) -> object:
+    """Read a .pth with Torch's restricted loader and only NumPy scalar globals."""
     if find_spec("torch") is None:
         raise ContractError(f"reading {source.name} requires torch; {_INSTALL_HINT}")
     torch = import_module("torch")
@@ -127,10 +141,18 @@ def load_upstream_checkpoint(path: str | Path) -> UpstreamCheckpoint:
         # raises RuntimeError from Torch's zip reader.
         except (pickle.UnpicklingError, RuntimeError, EOFError, OSError) as error:
             raise ContractError(f"cannot read upstream checkpoint {source}: {error}") from error
-    root = parse_mapping(raw, name=source.name)
+    return raw
+
+
+def _inference_fields(raw: object, filename: str, *, radnn: bool = False) -> UpstreamCheckpoint:
+    root = parse_mapping(raw, name=filename)
     init_args = parse_mapping(root.get("init_args"), name="checkpoint init_args")
     axes = root.get("inference_allowed_mirroring_axes")
     epoch = root.get("current_epoch")
+    fold = init_args.get("fold") if radnn else None
+    source_fold = None if fold is None else (
+        "all" if fold == "all" else parse_integer(fold, name="RadNN checkpoint fold")
+    )
     return UpstreamCheckpoint(
         network_weights=parse_mapping(root.get("network_weights"), name="network_weights"),
         trainer_name=parse_string(root.get("trainer_name"), name="trainer_name"),
@@ -142,6 +164,7 @@ def load_upstream_checkpoint(path: str | Path) -> UpstreamCheckpoint:
             )
         ),
         current_epoch=None if epoch is None else parse_integer(epoch, name="current_epoch"),
+        source_fold=source_fold,
     )
 
 
@@ -243,6 +266,10 @@ def convert_trained_model(
         entries: list[dict[str, object]] = []
         for fold, path in zip(selected, paths, strict=True):
             checkpoint = first if path == paths[0] else load_upstream_checkpoint(path)
+            if checkpoint.source_fold is not None and checkpoint.source_fold != fold:
+                raise ContractError(
+                    f"RadNN checkpoint records fold {checkpoint.source_fold}, not fold {fold}"
+                )
             if (checkpoint.trainer_name, checkpoint.configuration) != (
                 first.trainer_name, configuration
             ):
@@ -337,9 +364,13 @@ def cached_conversion(
     checkpoint keeps its recorded size and modification time, source JSON metadata
     is unchanged, and all payload files exist. A conversion-contract revision also
     forces rebuilding. Every available fold is converted for later fold selections.
+    An obsolete cache owned by this source is parked beside its replacement, not
+    deleted. Backups use disk space until removed. If exclusive rename is unsupported
+    or the existing directory cannot be identified as this source's conversion, the
+    files are preserved and the command reports an error; choose another cache.
     """
     # Normalize dot components in the cache name without resolving symlink aliases.
-    # A trailing /.. must never become a cache entry passed to rmtree.
+    # A trailing /.. must never stand in for one of the cache entry names.
     folder = Path(trained_folder).absolute()
     available = detect_upstream_folds(folder, checkpoint_name=checkpoint_name)
     wanted = available if folds is None else model_metadata.validate_folds(folds)
@@ -352,31 +383,146 @@ def cached_conversion(
         raise ContractError("trained folder needs dataset and model directory names")
     dataset_cache = root / "converted" / cache_folder.parent.name
     expected_parent = root.resolve() / "converted" / cache_folder.parent.name
-    if dataset_cache.resolve() != expected_parent:
-        raise ContractError(f"conversion cache has a symlinked parent: {dataset_cache}")
     target = dataset_cache / cache_folder.name
-    if target.is_symlink():
-        raise ContractError(f"conversion cache entry must not be a symlink: {target}")
+    _require_disjoint_cache(target, expected_parent, folder, available, checkpoint_name)
     if _conversion_is_current(target, folder, available, checkpoint_name):
         return target
-    if target.exists():
-        shutil.rmtree(target)
-    convert_trained_model(folder, target, folds=available, checkpoint_name=checkpoint_name)
-    marker = target / ".source"
-    marker.write_text(str(folder) + "\n", encoding="utf-8")
+    _require_cache_ownership(target, folder)
+    dataset_cache.mkdir(parents=True, exist_ok=True)
+    lock_path = dataset_cache / f".{target.name}.conversion.lock"
+    try:
+        lock_fd = os.open(
+            lock_path, os.O_CREAT | os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW, 0o600,
+        )
+    except OSError as error:
+        raise ContractError(f"cannot open conversion cache lock: {lock_path}") from error
+    with os.fdopen(lock_fd, "a") as lock:
+        if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
+            raise ContractError(f"conversion cache lock is not a regular file: {lock_path}")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ContractError(f"a conversion process is already using {target}") from error
+        _require_disjoint_cache(target, expected_parent, folder, available, checkpoint_name)
+        if _conversion_is_current(target, folder, available, checkpoint_name):
+            return target
+        _require_cache_ownership(target, folder)
+        with TemporaryDirectory(dir=dataset_cache, prefix=".conversion-") as temporary:
+            staged = Path(temporary) / target.name
+            convert_trained_model(folder, staged, folds=available, checkpoint_name=checkpoint_name)
+            (staged / ".source").write_text(str(folder) + "\n", encoding="utf-8")
+            _require_disjoint_cache(target, expected_parent, folder, available, checkpoint_name)
+            _publish_cache_refresh(staged, target, folder)
     return target
+
+
+def _require_disjoint_cache(
+    target: Path, expected_parent: Path, folder: Path, folds: tuple[int | str, ...],
+    checkpoint_name: str,
+) -> None:
+    """Refuse any overlap with the source tree or its resolved conversion inputs."""
+    if target.parent.resolve() != expected_parent:
+        raise ContractError(f"conversion cache has a symlinked parent: {target.parent}")
+    if target.is_symlink():
+        raise ContractError(f"conversion cache entry must not be a symlink: {target}")
+    source, destination = folder.resolve(), target.resolve()
+    dependencies = (
+        folder / "plans.json", folder / "dataset.json",
+        *(folder / f"fold_{fold}" / checkpoint_name for fold in folds),
+    )
+    if (
+        destination.is_relative_to(source)
+        or source.is_relative_to(destination)
+        or any(path.resolve().is_relative_to(destination) for path in dependencies)
+    ):
+        raise ContractError(
+            f"conversion cache overlaps trained model files: {target}; "
+            "choose another NNUNET_MLX_CACHE"
+        )
+
+
+def _owned_cache_manifest(target: Path, folder: Path) -> dict[str, object] | None:
+    """Recognize a source marker and schema without requiring all payloads to exist."""
+    marker = target / ".source"
+    manifest = target / CONVERSION_FILENAME
+    try:
+        if (
+            target.is_symlink() or not target.is_dir()
+            or marker.is_symlink() or not marker.is_file()
+            or manifest.is_symlink() or not manifest.is_file()
+            or marker.read_text(encoding="utf-8") != str(folder) + "\n"
+        ):
+            return None
+        payload = read_json_object(manifest)
+    except (ContractError, OSError, UnicodeError):
+        return None
+    return payload if payload.get("schema_version") == CONVERSION_SCHEMA else None
+
+
+def _require_cache_ownership(target: Path, folder: Path) -> None:
+    if (target.exists() or target.is_symlink()) and _owned_cache_manifest(target, folder) is None:
+        raise ContractError(
+            f"refusing to replace unowned conversion cache: {target}; "
+            "choose another NNUNET_MLX_CACHE"
+        )
+
+
+def _rename_cache_exclusive(source: Path, target: Path) -> None:
+    """Publish on supported macOS filesystems without replacing even an empty target."""
+    try:
+        rename = cast(
+            Callable[[bytes, bytes, int], int],
+            ctypes.CFUNCTYPE(
+                ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint, use_errno=True,
+            )(("renamex_np", ctypes.CDLL(None))),
+        )
+    except AttributeError as error:
+        raise ContractError(
+            "conversion cache requires exclusive directory rename support"
+        ) from error
+    # Darwin <sys/stdio.h>: RENAME_EXCL. A non-supporting filesystem fails closed.
+    if rename(os.fsencode(source), os.fsencode(target), 0x00000004) != 0:
+        detail = ctypes.get_errno()
+        raise OSError(detail, os.strerror(detail), target)
+
+
+def _publish_cache_refresh(staged: Path, target: Path, folder: Path) -> None:
+    """Publish a complete generation under the cache lock, preserving an owned original."""
+    _require_cache_ownership(target, folder)
+    previous: Path | None = None
+    if target.exists():
+        archive = Path(mkdtemp(dir=target.parent, prefix=f".{target.name}.previous-"))
+        previous = archive / target.name
+        try:
+            _rename_cache_exclusive(target, previous)
+        except (ContractError, OSError) as error:
+            archive.rmdir()
+            raise ContractError(
+                f"cannot park previous conversion cache {target}: {error}"
+            ) from error
+    try:
+        _rename_cache_exclusive(staged, target)
+    except (ContractError, OSError) as error:
+        if previous is not None:
+            try:
+                _rename_cache_exclusive(previous, target)
+            except (ContractError, OSError):
+                raise ContractError(
+                    f"cannot publish conversion cache {target}; previous cache kept at {previous}"
+                ) from error
+            previous.parent.rmdir()
+        raise ContractError(f"cannot publish conversion cache {target}: {error}") from error
 
 
 def _conversion_is_current(
     target: Path, folder: Path, folds: tuple[int | str, ...], checkpoint_name: str
 ) -> bool:
     """Check source metadata, conversion semantics and expected payload availability."""
-    marker = target / ".source"
-    if not marker.is_file() or marker.read_text(encoding="utf-8").strip() != str(folder):
+    manifest = _owned_cache_manifest(target, folder)
+    if manifest is None:
         return False
     try:
         read_conversion_manifest(target)
-        manifest = read_json_object(target / CONVERSION_FILENAME)
         source_plans = read_json_object(folder / "plans.json")
         source_dataset = read_json_object(folder / "dataset.json")
         if (

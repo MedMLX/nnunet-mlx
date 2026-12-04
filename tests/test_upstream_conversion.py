@@ -5,11 +5,15 @@ from __future__ import annotations
 import copy
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from nnunet_reference.arrays import host_array
+from nnunet_reference.oracle.fixtures import raw_inference_fixture
 from nnunet_reference.oracle.network import real_image_input
 
 if TYPE_CHECKING:
@@ -143,42 +147,56 @@ def test_legacy_plans_match_upstream_reconstruction(
 
 
 @pytest.mark.metal
+@settings(max_examples=8, deadline=None, derandomize=True)
+@given(
+    spacing=st.tuples(st.integers(2, 8), st.integers(2, 8), st.integers(2, 8)),
+    label=st.text(alphabet="abcdefghijklmnopqrstuvwxyz", min_size=1, max_size=12),
+    missing=st.sampled_from(("weights.safetensors", "state.json", "plans.json", "dataset.json")),
+    fold=st.integers(0, 1),
+)
+@example(spacing=(2, 2, 2), label="updated", missing="weights.safetensors", fold=0)
+@example(spacing=(3, 4, 5), label="changed", missing="state.json", fold=1)
+@example(spacing=(2, 4, 6), label="liver", missing="plans.json", fold=0)
+@example(spacing=(2, 5, 4), label="tumor", missing="dataset.json", fold=1)
 def test_cache_tracks_metadata_and_repairs_missing_payloads(
-    tmp_path: Path, tiny_model_plans: dict[str, object], tiny_model_dataset: dict[str, object],
+    spacing: tuple[int, int, int], label: str, missing: str, fold: int,
 ) -> None:
-    """Reuse unchanged conversions, rebuild changed plans/dataset and damaged payloads."""
+    """Admit a cache generation only while its metadata and every fold payload agree."""
     from nnunet_mlx.plans import read_json_object
     from nnunet_mlx.storage.upstream import cached_conversion
 
-    source = tmp_path / "Dataset999" / "trained"
-    source.parent.mkdir()
-    _write_trained_folder(
-        source, _tiny_plans(tiny_model_plans), tiny_model_dataset,
-        trainer="nnUNetTrainer", mirroring_axes=None,
-    )
-    cache = tmp_path / "cache"
-    converted = cached_conversion(source, folds=None, cache=cache)
-    sentinel = converted / "reuse"
-    sentinel.touch()
-    assert cached_conversion(source, folds=None, cache=cache) == converted
-    assert sentinel.exists()
-    for name in ("plans.json", "dataset.json"):
-        payload = read_json_object(source / name)
-        if name == "plans.json":
-            configurations = cast(dict[str, dict[str, object]], payload["configurations"])
-            configurations["base"]["spacing"] = [2, 2, 2]
-        else:
-            payload["labels"] = {"background": 0, "updated_label": 1}
-        (source / name).write_text(json.dumps(payload))
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        source = root / "Dataset999" / "trained"
+        source.parent.mkdir()
+        plans, dataset = copy.deepcopy(raw_inference_fixture())
+        _write_trained_folder(
+            source, _tiny_plans(plans), dataset, trainer="nnUNetTrainer", mirroring_axes=None,
+        )
+        cache = root / "cache"
+        converted = cached_conversion(source, folds=None, cache=cache)
+        sentinel = converted / "reuse"
+        sentinel.touch()
+        assert cached_conversion(source, folds=None, cache=cache) == converted
+        assert sentinel.exists()
+        for name in ("plans.json", "dataset.json"):
+            payload = read_json_object(source / name)
+            if name == "plans.json":
+                configurations = cast(dict[str, dict[str, object]], payload["configurations"])
+                configurations["base"]["spacing"] = list(spacing)
+            else:
+                payload["labels"] = {"background": 0, f"updated_{label}": 1}
+            (source / name).write_text(json.dumps(payload))
+            cached_conversion(source, folds=None, cache=cache)
+            assert read_json_object(converted / name) == payload
+            assert not sentinel.exists()
+        relative = Path(f"fold_{fold}", "checkpoint_final", missing) if missing in (
+            "weights.safetensors", "state.json",
+        ) else Path(missing)
+        payload_file = converted / relative
+        payload_file.unlink()
         cached_conversion(source, folds=None, cache=cache)
-        assert read_json_object(converted / name) == payload
-        assert not sentinel.exists()
-    for name in ("fold_0/checkpoint_final/weights.safetensors",
-                 "fold_1/checkpoint_final/state.json", "plans.json", "dataset.json"):
-        payload = converted / name
-        payload.unlink()
-        cached_conversion(source, folds=None, cache=cache)
-        assert payload.is_file()
+        assert payload_file.is_file()
 
 
 @pytest.mark.metal

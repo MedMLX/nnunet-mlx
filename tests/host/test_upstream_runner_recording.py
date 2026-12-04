@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import struct
 from dataclasses import dataclass
 
 import numpy as np
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 from nnunet_reference.arrays import NumericArray
 from nnunet_reference.fixture_types import UpstreamRecording
 
@@ -43,13 +46,16 @@ def _original_probabilities(values: np.ndarray, has_regions: bool) -> np.ndarray
     return result
 
 
-@pytest.mark.parametrize("regions", [False, True])
-@pytest.mark.parametrize("layout", ["C", "F", "transpose", "strided"])
+@given(
+    regions=st.booleans(), layout=st.sampled_from(("C", "F", "transpose", "strided")),
+    channels=st.integers(3, 40), seed=st.integers(0, 2**32 - 1),
+)
+@example(regions=False, layout="F", channels=33, seed=397)
 def test_head_conversion_preserves_input_and_memory_order_rounding(
-    regions: bool, layout: str,
+    regions: bool, layout: str, channels: int, seed: int,
 ) -> None:
     """Preserve extreme logits and near ties across NumPy reduction layouts exactly."""
-    values = np.random.default_rng(397).normal(size=(33, 3, 5, 9)).astype(np.float32)
+    values = np.random.default_rng(seed).normal(size=(channels, 3, 5, 9)).astype(np.float32)
     values[0] = np.nextafter(values[1], np.float32(np.inf))
     values[2, 0, 0, :4] = [np.finfo(np.float32).max, -np.finfo(np.float32).max, 0, -0.0]
     if layout == "F":
@@ -244,3 +250,28 @@ def test_fp16_fold_rounding_matches_recorded_upstream_operations(
         accumulation="nnunet-fp16",
     )
     np.testing.assert_array_equal(actual, arrays[f"rounding_output_{count}"])
+
+
+@given(st.lists(st.integers(-32000, 32000).map(lambda n: n / 16), min_size=1, max_size=12))
+@example([2048.0, 1.0, -2048.0])
+@example([2048.5, 1.0, -2048.0])
+def test_fp16_fold_mean_rounds_each_fold_and_each_addition(scores: list[float]) -> None:
+    """Round each fold before adding it in source order and round the final mean."""
+    def half(value: float) -> float:
+        return struct.unpack("=e", struct.pack("=e", value))[0]
+
+    def fold(model: RecordedFold, *args: object, **kwargs: object) -> NumericArray:
+        return np.full((2, 1, 1), scores[model.index], dtype=np.float32)
+
+    total = half(scores[0])
+    for score in scores[1:]:
+        total = half(total + half(score))
+    expected = np.full((2, 1, 1), half(total / len(scores)), dtype=np.float16)
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(inference, "_predict_model_logits", fold)
+        actual = inference.average_fold_logits(
+            tuple(RecordedFold(index) for index in range(len(scores))),
+            np.zeros((1, 1, 1), dtype=np.float32), patch_size=(1, 1), num_outputs=2,
+            accumulation="nnunet-fp16",
+        )
+    np.testing.assert_array_equal(actual, expected, strict=True)

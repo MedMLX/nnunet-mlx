@@ -2,7 +2,7 @@ PYTHON ?= .venv/bin/python
 TESTS ?= tests
 PYTEST_ARGS ?=
 
-.PHONY: qa test test-host test-qualified preflight
+.PHONY: qa test test-host test-qualified preflight prove
 
 qa:
 	$(PYTHON) -m ruff check src tests scripts
@@ -19,3 +19,7 @@ preflight:
 
 test-qualified: preflight
 	$(MAKE) test
+
+prove:
+	z3 -version
+	$(PYTHON) -m pytest tests/proofs -q

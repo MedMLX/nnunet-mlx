@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from concurrent.futures import Future, ProcessPoolExecutor
-from dataclasses import asdict, dataclass
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, replace
+from functools import partial
 from itertools import islice
 from math import prod
 from multiprocessing import get_context
@@ -22,21 +24,15 @@ from nnunet_mlx.model.folder import ModelBundle
 from nnunet_mlx.prediction.export import (
     ExportedFiles,
     RestoredPrediction,
-    can_restore_device_segmentation,
     completion_receipt_path,
     export_prediction,
-    predict_same_grid_segmentation,
+    infer_prediction,
     prediction_is_complete,
     prediction_output_files,
     require_prediction_destination,
-    restore_device_segmentation,
-    restore_prediction,
+    restore_inference,
 )
-from nnunet_mlx.prediction.inference import (
-    ArrayPredictor,
-    LogitArray,
-    device_logits_to_host,
-)
+from nnunet_mlx.prediction.inference import ArrayPredictor
 from nnunet_mlx.prediction.io import (
     PreparedPredictionInput,
     prediction_input_signature,
@@ -48,8 +44,6 @@ from nnunet_mlx.runtime import compile_inference_model
 if TYPE_CHECKING:
     from nibabel.nifti1 import Nifti1Image
 
-    from nnunet_mlx.data.labels import LabelSemantics
-    from nnunet_mlx.plans import PlansContract
     from nnunet_mlx.prediction.nifti import NiftiPrediction
 
 
@@ -324,8 +318,9 @@ class ModelFolderPredictor:
         prepared = self._prepare_input(image_files, previous_stage_file)
         preprocessing_s = perf_counter() - preprocessing_started
         inference_started = perf_counter()
-        logits, restored, device_restoration_s = self._infer(
-            prepared, save_probabilities=save_probabilities, host_logits=logits_path is not None
+        inference, device_restoration_s = infer_prediction(
+            self.predictor, prepared.data, prepared.properties, self.bundle.plans,
+            self.bundle.semantics, host_logits=save_probabilities or logits_path is not None,
         )
         # Restoration needs geometry and metrics need only the shape. Release
         # the network input before allocating reader-grid probabilities.
@@ -333,23 +328,24 @@ class ModelFolderPredictor:
         del prepared
         tile_inference_s = perf_counter() - inference_started - device_restoration_s
         export_started = perf_counter()
-        files = self._export(
-            logits,
-            restored,
-            properties,
-            output_prefix,
-            save_probabilities=save_probabilities,
-            overwrite=overwrite,
-            completion_identity=identity,
-            probability_stem=probability_stem,
+        output = restore_inference(
+            inference, properties, self.bundle.plans, self.bundle.semantics,
+            return_probabilities=save_probabilities,
         )
+        files = export_prediction(
+            output, properties, output_prefix,
+            file_ending=self.bundle.file_ending,
+            image_reader_writer=self.bundle.image_reader_writer,
+            overwrite=overwrite, completion_identity=identity, probability_stem=probability_stem,
+        )
+        del output
         restoration_export_s = perf_counter() - export_started + device_restoration_s
         if logits_path is not None:
-            if logits is None:
+            if isinstance(inference, RestoredPrediction):
                 raise AssertionError("requested logits export lacks host logits")
             logits_path.parent.mkdir(parents=True, exist_ok=True)
             with logits_path.open("wb") as stream:
-                np.save(stream, logits)
+                np.save(stream, inference)
         patch = tuple(self.bundle.plans.configuration.patch_size)
         padded = tuple(
             max(size, tile)
@@ -433,14 +429,16 @@ class ModelFolderPredictor:
             continue_existing=continue_existing,
             overwrite=overwrite or continue_existing,
         )
-        predictions = self._predict_planned_cases(
-            plans,
-            save_probabilities=save_probabilities,
-            overwrite=overwrite or continue_existing,
-            preprocessing_processes=preprocessing_processes,
-            export_processes=export_processes,
-            max_inflight_bytes=max_inflight_bytes,
-        )
+        with (
+            _process_pool(export_processes) as exporter,
+            _process_pool(preprocessing_processes) as preprocessor,
+        ):
+            predictions = self._run_prediction_pipeline(
+                plans, preprocess_executor=preprocessor, export_executor=exporter,
+                save_probabilities=save_probabilities, overwrite=overwrite or continue_existing,
+                preprocessing_processes=preprocessing_processes, export_processes=export_processes,
+                max_inflight_bytes=max_inflight_bytes,
+            )
         return FolderPredictionResult(
             output_folder=destination,
             predictions=tuple(predictions),
@@ -468,12 +466,6 @@ class ModelFolderPredictor:
         skipped: list[str] = []
         for case in cases:
             prefix = destination / case.identifier
-            expected = prediction_output_files(
-                prefix,
-                file_ending=self.bundle.file_ending,
-                image_reader_writer=self.bundle.image_reader_writer,
-                save_probabilities=save_probabilities,
-            )
             previous_file = (
                 None
                 if previous_stage_folder is None
@@ -487,43 +479,16 @@ class ModelFolderPredictor:
                 image_reader_writer=self.bundle.image_reader_writer, save_probabilities=True,
             )
             inputs = (*case.image_files, *((previous_file,) if previous_file is not None else ()))
-            require_prediction_destination(generation, overwrite=True, input_files=inputs,
+            require_prediction_destination(generation, overwrite=overwrite, input_files=inputs,
                                            extra_paths=(completion_receipt_path(prefix),))
-            if continue_existing and prediction_is_complete(prefix, expected, identity):
-                skipped.append(case.identifier)
-                continue
-            require_prediction_destination(generation, overwrite=overwrite,
-                                           extra_paths=(completion_receipt_path(prefix),))
+            if continue_existing:
+                expected = (generation if save_probabilities
+                            else replace(generation, probabilities=None, properties=None))
+                if prediction_is_complete(prefix, expected, identity):
+                    skipped.append(case.identifier)
+                    continue
             plans.append(_PredictionCasePlan(case, prefix, previous_file, identity))
         return tuple(plans), tuple(skipped)
-
-    def _predict_planned_cases(
-        self,
-        plans: Sequence[_PredictionCasePlan],
-        *,
-        save_probabilities: bool,
-        overwrite: bool,
-        preprocessing_processes: int,
-        export_processes: int,
-        max_inflight_bytes: int,
-    ) -> list[CasePredictionResult]:
-        """Run the pipeline with fresh preparation/export pools, always shutting them down."""
-        preprocess_executor = _process_pool(preprocessing_processes)
-        export_executor = _process_pool(export_processes)
-        try:
-            return self._run_prediction_pipeline(
-                plans,
-                preprocess_executor=preprocess_executor,
-                export_executor=export_executor,
-                save_probabilities=save_probabilities,
-                overwrite=overwrite,
-                preprocessing_processes=preprocessing_processes,
-                export_processes=export_processes,
-                max_inflight_bytes=max_inflight_bytes,
-            )
-        finally:
-            _shutdown_pool(preprocess_executor)
-            _shutdown_pool(export_executor)
 
     def _run_prediction_pipeline(
         self,
@@ -565,53 +530,48 @@ class ModelFolderPredictor:
         for plan, prepared in self._prepared_cases(
             plans, preprocess_executor, preprocessing_processes, allowance
         ):
-            if isinstance(prepared, _DeferredPreparation):
+            size = (prepared.required_bytes if isinstance(prepared, _DeferredPreparation)
+                    else prepared.data.nbytes)
+            if size > allowance:
+                # Inline input is already resident. Worker notices carry no input data.
                 finish_exports()
-                if prepared.required_bytes > max_inflight_bytes:
+                if size > max_inflight_bytes:
                     raise ContractError(
                         "preprocessed case exceeds max-inflight-bytes; increase the total budget"
                     )
+            if isinstance(prepared, _DeferredPreparation):
                 prepared = self._prepare_input(plan.case.image_files, plan.previous_stage_file,
                                                max_output_bytes=max_inflight_bytes)
-            logits, restored, _ = self._infer(
-                prepared, save_probabilities=save_probabilities, host_logits=False
+            inference, _ = infer_prediction(
+                self.predictor, prepared.data, prepared.properties, self.bundle.plans,
+                self.bundle.semantics, host_logits=save_probabilities,
             )
-            shape = tuple(int(value) for value in prepared.data.shape)
-            if export_executor is None:
-                files = self._export(
-                    logits,
-                    restored,
-                    prepared.properties,
-                    plan.output_prefix,
-                    save_probabilities=save_probabilities,
-                    overwrite=overwrite,
-                    completion_identity=plan.identity,
-                )
-                predictions.append(_case_result(plan, shape, files, self.bundle.folds))
-                # Release this case's outputs before the next case's inference.
-                del prepared, logits, restored
-                continue
-            pending_exports.append(
-                (
-                    plan,
-                    shape,
-                    self._submit_export(
-                        export_executor,
-                        logits,
-                        restored,
-                        prepared,
-                        plan.output_prefix,
-                        save_probabilities=save_probabilities,
-                        overwrite=overwrite,
-                        completion_identity=plan.identity,
-                        max_output_bytes=allowance,
-                        finish_exports=finish_exports,
-                    ),
-                )
+            properties, shape = prepared.properties, tuple(prepared.data.shape)
+            del prepared
+            output = restore_inference(
+                inference, properties, self.bundle.plans, self.bundle.semantics,
+                return_probabilities=save_probabilities,
             )
-            del prepared, logits, restored
-            if len(pending_exports) > export_processes:
-                predictions.append(_completed_export(pending_exports.popleft(), self.bundle.folds))
+            del inference
+            export = partial(
+                export_prediction, output, properties, plan.output_prefix,
+                file_ending=self.bundle.file_ending,
+                image_reader_writer=self.bundle.image_reader_writer,
+                overwrite=overwrite, completion_identity=plan.identity,
+            )
+            output_bytes = output.segmentation.nbytes
+            if output.probabilities is not None:
+                output_bytes += output.probabilities.nbytes
+            if export_executor is None or output_bytes > allowance:
+                finish_exports()
+                predictions.append(_case_result(plan, shape, export(), self.bundle.folds))
+            else:
+                pending_exports.append((plan, shape, export_executor.submit(export)))
+                if len(pending_exports) > export_processes:
+                    predictions.append(
+                        _completed_export(pending_exports.popleft(), self.bundle.folds)
+                    )
+            del export, output
         finish_exports()
         order = {plan.case.identifier: index for index, plan in enumerate(plans)}
         predictions.sort(key=lambda result: order[result.identifier])
@@ -632,19 +592,17 @@ class ModelFolderPredictor:
         """
         if executor is None:
             for plan in plans:
-                prepared = self._prepare_input(plan.case.image_files, plan.previous_stage_file)
-                if prepared.data.nbytes > allowance:
-                    size = prepared.data.nbytes
-                    del prepared
-                    yield plan, _DeferredPreparation(size)
-                else:
-                    yield plan, prepared
-                    del prepared
+                yield plan, self._prepare_input(plan.case.image_files, plan.previous_stage_file)
             return
         iterator = iter(plans)
         while batch := tuple(islice(iterator, processes)):
             pending = deque(
-                (plan, self._submit_preparation(executor, plan, allowance)) for plan in batch
+                (plan, executor.submit(
+                    _prepare_worker_input,
+                    self._case_preparation(plan.case.image_files, plan.previous_stage_file),
+                    allowance,
+                ))
+                for plan in batch
             )
             deferred: list[tuple[_PredictionCasePlan, _DeferredPreparation]] = []
             while pending:
@@ -665,167 +623,22 @@ class ModelFolderPredictor:
         max_output_bytes: int | None = None,
     ) -> PreparedPredictionInput:
         """Load and preprocess the requested raw input and previous-stage labels."""
-        return prepare_prediction_input(
+        return self._case_preparation(image_files, previous_stage_file)(
+            max_output_bytes=max_output_bytes, prefer_mlx=True,
+        )
+
+    def _case_preparation(
+        self, image_files: Sequence[str | Path], previous_stage_file: str | Path | None,
+    ) -> partial[PreparedPredictionInput]:
+        """Bind case inputs without capturing the predictor in a worker job."""
+        return partial(
+            prepare_prediction_input,
             image_files,
             image_reader_writer=self.bundle.image_reader_writer,
             image_channels=self.bundle.image_channels,
             plans=self.bundle.plans,
             semantics=self.bundle.semantics,
             previous_stage_file=previous_stage_file,
-            max_output_bytes=max_output_bytes,
-            prefer_mlx=True,
-        )
-
-    def _submit_preparation(
-        self,
-        executor: ProcessPoolExecutor,
-        plan: _PredictionCasePlan,
-        max_output_bytes: int,
-    ) -> Future[PreparedPredictionInput | _DeferredPreparation]:
-        """Submit one case preprocessing task to the process pool."""
-        return executor.submit(
-            _prepare_worker_input,
-            plan.case.image_files,
-            image_reader_writer=self.bundle.image_reader_writer,
-            image_channels=self.bundle.image_channels,
-            plans=self.bundle.plans,
-            semantics=self.bundle.semantics,
-            previous_stage_file=plan.previous_stage_file,
-            max_output_bytes=max_output_bytes,
-        )
-
-    def _infer(
-        self,
-        prepared: PreparedPredictionInput,
-        *,
-        save_probabilities: bool,
-        host_logits: bool,
-    ) -> tuple[LogitArray | None, RestoredPrediction | None, float]:
-        """Return host logits, or labels restored without leaving Metal.
-
-        Label-only 3-D class predictions keep fold logits on Metal through
-        resampling and argmax, transferring only uint16 labels. One same-grid
-        fold streams labels without a full logit volume. Cases the fused
-        restoration rejects receive the same logits on the host instead. The
-        last value is the seconds spent in Metal restoration after fold
-        inference; streamed labels count as inference. Geometry and policy checks
-        select bounded host slabs upfront for unsupported device restoration.
-        """
-        if (
-            host_logits
-            or save_probabilities
-            or self.bundle.semantics.has_regions
-            or len(self.predictor.patch_size) != 3
-            or not can_restore_device_segmentation(
-                prepared.data.shape[1:], prepared.properties, self.bundle.plans,
-                self.bundle.semantics,
-            )
-        ):
-            return self.predictor.predict_logits_from_preprocessed_data(prepared.data), None, 0.0
-        streamed = predict_same_grid_segmentation(
-            self.predictor, prepared.data, prepared.properties,
-            self.bundle.plans, self.bundle.semantics,
-        )
-        if streamed is not None:
-            return None, streamed, 0.0
-        # Fold averaging evaluates the device logits, so this boundary separates
-        # network time from restoration without an extra synchronization.
-        device_logits = self.predictor.predict_device_logits_from_preprocessed_data(prepared.data)
-        restoring = perf_counter()
-        restored = restore_device_segmentation(
-            device_logits, prepared.properties, self.bundle.plans, self.bundle.semantics
-        )
-        restoration_s = perf_counter() - restoring
-        if restored is not None:
-            return None, restored, restoration_s
-        host = device_logits_to_host(device_logits)
-        del device_logits
-        return host, None, restoration_s
-
-    def _export(
-        self,
-        logits: LogitArray | None,
-        restored: RestoredPrediction | None,
-        properties: Mapping[str, object],
-        output_prefix: str | Path,
-        *,
-        save_probabilities: bool,
-        overwrite: bool,
-        completion_identity: Mapping[str, object],
-        probability_stem: str | None = None,
-    ) -> ExportedFiles:
-        """Restore and export a prediction with its completion identity."""
-        if restored is None:
-            if logits is None:
-                raise AssertionError("prediction produced neither logits nor restored labels")
-            restored = restore_prediction(
-                logits,
-                properties,
-                self.bundle.plans,
-                self.bundle.semantics,
-                return_probabilities=save_probabilities,
-            )
-        return export_prediction(
-            restored,
-            properties,
-            output_prefix,
-            file_ending=self.bundle.file_ending,
-            image_reader_writer=self.bundle.image_reader_writer,
-            overwrite=overwrite,
-            completion_identity=completion_identity,
-            probability_stem=probability_stem,
-        )
-
-    def _submit_export(
-        self,
-        executor: ProcessPoolExecutor,
-        logits: LogitArray | None,
-        restored: RestoredPrediction | None,
-        prepared: PreparedPredictionInput,
-        output_prefix: Path,
-        *,
-        save_probabilities: bool,
-        overwrite: bool,
-        completion_identity: Mapping[str, object],
-        max_output_bytes: int,
-        finish_exports: Callable[[], None],
-    ) -> Future[ExportedFiles]:
-        """Restore labels in this process, then queue only the host export in a worker.
-
-        Oversized results drain queued exports and write inline instead of being
-        copied into a worker slot they do not fit.
-        """
-        if restored is None:
-            if logits is None:
-                raise AssertionError("prediction produced neither logits nor restored labels")
-            restored = restore_prediction(
-                logits,
-                prepared.properties,
-                self.bundle.plans,
-                self.bundle.semantics,
-                return_probabilities=save_probabilities,
-            )
-        output_bytes = restored.segmentation.nbytes
-        if restored.probabilities is not None:
-            output_bytes += restored.probabilities.nbytes
-        if output_bytes > max_output_bytes:
-            finish_exports()
-            completed: Future[ExportedFiles] = Future()
-            completed.set_result(export_prediction(
-                restored, prepared.properties, output_prefix, file_ending=self.bundle.file_ending,
-                image_reader_writer=self.bundle.image_reader_writer, overwrite=overwrite,
-                completion_identity=completion_identity,
-            ))
-            return completed
-        return executor.submit(
-            export_prediction,
-            restored,
-            prepared.properties,
-            output_prefix,
-            file_ending=self.bundle.file_ending,
-            image_reader_writer=self.bundle.image_reader_writer,
-            overwrite=overwrite,
-            completion_identity=completion_identity,
         )
 
     def _prediction_identity(
@@ -864,6 +677,13 @@ class ModelFolderPredictor:
                 None if regions_class_order is None else list(regions_class_order)
             ),
             "checkpoints": [provenance.to_payload() for provenance in self.bundle.checkpoints],
+            # Source-instance checks are local to resume. Keep portable checkpoint
+            # provenance and the signatures used to ensemble outputs unchanged.
+            "checkpoint_local_identities": [
+                None if provenance.local_weights_identity is None
+                else list(provenance.local_weights_identity)
+                for provenance in self.bundle.checkpoints
+            ],
             "folds": list(self.bundle.folds),
             "precision": self.bundle.precision,
             "compiled": self.compilation_enabled,
@@ -881,34 +701,24 @@ class ModelFolderPredictor:
         return "softmax-argmax" if save_probabilities else "logit-argmax"
 
 
-def _process_pool(processes: int) -> ProcessPoolExecutor | None:
-    """Create a spawn-based worker pool, or None when worker count is zero."""
-    return (
-        None
-        if processes == 0
-        else ProcessPoolExecutor(
-            max_workers=processes,
-            mp_context=get_context("spawn"),
-        )
-    )
-
-
-def _shutdown_pool(executor: ProcessPoolExecutor | None) -> None:
-    """Wait for the process pool and cancel queued work when one exists."""
-    if executor is not None:
+@contextmanager
+def _process_pool(processes: int) -> Generator[ProcessPoolExecutor | None]:
+    """Yield a spawned pool and cancel queued work on exit. Zero runs inline."""
+    if processes == 0:
+        yield None
+        return
+    executor = ProcessPoolExecutor(max_workers=processes, mp_context=get_context("spawn"))
+    try:
+        yield executor
+    finally:
         executor.shutdown(wait=True, cancel_futures=True)
 
 
 def _prepare_worker_input(
-    image_files: Sequence[str | Path], *, image_reader_writer: str, image_channels: int,
-    plans: PlansContract, semantics: LabelSemantics, previous_stage_file: str | Path | None,
-    max_output_bytes: int,
+    prepare: Callable[[], PreparedPredictionInput], max_output_bytes: int,
 ) -> PreparedPredictionInput | _DeferredPreparation:
     """Return only a size notice when a prepared payload exceeds its reserved slot."""
-    prepared = prepare_prediction_input(
-        image_files, image_reader_writer=image_reader_writer, image_channels=image_channels,
-        plans=plans, semantics=semantics, previous_stage_file=previous_stage_file,
-    )
+    prepared = prepare()
     if prepared.data.nbytes > max_output_bytes:
         return _DeferredPreparation(prepared.data.nbytes)
     return prepared

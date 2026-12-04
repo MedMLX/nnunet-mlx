@@ -14,7 +14,7 @@ as ``__cause__``.
 from __future__ import annotations
 
 import os
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from importlib.metadata import PackageNotFoundError, version
@@ -263,7 +263,7 @@ def segment_case(
     *,
     prepared: ModelFolderPredictor | None = None,
     grid_of: str = "image_paths",
-    weights_path: PathLike,
+    weights_path: PathLike | Callable[[], PathLike],
     image_paths: Sequence[PathLike],
     output_dir: PathLike,
     overwrite: bool = False,
@@ -279,6 +279,7 @@ def segment_case(
     """Segment one case through the shared publication path, optionally with loaded state.
 
     ``grid_of`` names the caller's input argument whose grid the mask is on.
+    A callable ``weights_path`` resolves the model folder after request validation.
     """
     from nnunet_mlx.plans import read_json_object
     from nnunet_mlx.prediction.source import DEFAULT_INFERENCE_SOURCE_PROFILE
@@ -294,7 +295,9 @@ def segment_case(
         use_mirroring=use_mirroring,
         save_probabilities=save_probabilities,
     )
-    folder = Path(weights_path).expanduser()
+    if not isinstance(weights_path, str | os.PathLike):
+        weights_path = weights_path()
+    folder = Path(cast(PathLike, weights_path)).expanduser()
     with _reported_as("asset"):
         if prepared is None:
             if not folder.is_dir():

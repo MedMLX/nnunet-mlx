@@ -9,7 +9,7 @@ import numpy as np
 from medmlx_core.typing import MetalKernel
 
 from nnunet_mlx.errors import ContractError
-from nnunet_mlx.kernels.metal_numeric import DOUBLE_SINGLE_HEADER
+from nnunet_mlx.kernels.metal_numeric import DOUBLE_SINGLE_HEADER, ORDERED_AFFINE_HEADER
 from nnunet_mlx.runtime import import_mlx
 
 if TYPE_CHECKING:
@@ -22,8 +22,16 @@ _PARTIAL_SOURCE = r"""
     uint p = (index / C) % P;
     uint b = index / (P * C);
     DoubleSingle sum = {0.0f, 0.0f};
-    for (uint i = p * 128; i < min((p+1)*128, uint(S)); ++i)
-        sum = ds_add(sum, {values[(b*S+i)*C+c], 0.0f});
+    for (uint i = p * 128; i < min((p + 1) * 128, uint(S)); ++i) {
+        float value = values[(b * S + i) * C + c];
+        if constexpr (VARIANCE) {
+            // The CPU rounds the deviation and its square before summation.
+            volatile float centered = value - average[b * C + c];
+            volatile float square = centered * centered;
+            value = square;
+        }
+        sum = ds_add(sum, {value, 0.0f});
+    }
     sums[index*2] = sum.high;
     sums[index*2+1] = sum.low;
 """
@@ -45,7 +53,7 @@ for(uint step=128;step>0;step/=2){
  threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 if(lane==0) {
-    if (ROUND_SUM) {
+    if (VARIANCE) {
         // CPU BatchNorm stores the variance sum in float32 before division.
         result[index]=(shared[0].high+shared[0].low)/float(S);
     } else {
@@ -78,14 +86,7 @@ _AFFINE_SOURCE = r"""
     if (i >= B*S*C) return;
     uint c = i%C;
     uint j = (i/(S*C))*C+c;
-    float alpha = invstd[j]*weight[c];
-    float beta = metal::fma(-mean[j], alpha, bias[c]);
-    if (OUTPUT_FMA) {
-        result[i] = metal::fma(values[i], alpha, beta);
-    } else {
-        volatile float product = values[i]*alpha;
-        result[i] = product+beta;
-    }
+    result[i] = ordered_affine(values[i], mean[j], invstd[j], weight[c], bias[c], OUTPUT_FMA);
 """
 
 
@@ -94,20 +95,21 @@ def statistics_kernels() -> tuple[MetalKernel, MetalKernel, MetalKernel, MetalKe
     """Share the ordered partial, reduction, inverse, and affine kernel instances."""
     mx, _ = import_mlx()
     specs = (
-        ("partial", ["values"], "sums", _PARTIAL_SOURCE),
-        ("reduce", ["sums"], "result", _REDUCE_SOURCE),
-        ("invstd", ["variance", "epsilon"], "result", _INVSTD_SOURCE),
-        ("affine", ["values", "mean", "invstd", "weight", "bias"], "result", _AFFINE_SOURCE),
+        ("partial", ["values", "average"], "sums", _PARTIAL_SOURCE, DOUBLE_SINGLE_HEADER),
+        ("reduce", ["sums"], "result", _REDUCE_SOURCE, DOUBLE_SINGLE_HEADER),
+        ("invstd", ["variance", "epsilon"], "result", _INVSTD_SOURCE, DOUBLE_SINGLE_HEADER),
+        ("affine", ["values", "mean", "invstd", "weight", "bias"], "result", _AFFINE_SOURCE,
+         ORDERED_AFFINE_HEADER),
     )
     kernels = [
         mx.fast.metal_kernel(
             name=f"nnunet_ordered_norm_{name}",
             input_names=inputs,
             output_names=[output],
-            header=DOUBLE_SINGLE_HEADER,
+            header=header,
             source=source,
         )
-        for name, inputs, output, source in specs
+        for name, inputs, output, source, header in specs
     ]
     return kernels[0], kernels[1], kernels[2], kernels[3]
 
@@ -117,8 +119,13 @@ def spatial_mean(values: array) -> array:
 
     Callers must supply nonempty float32 channels-last values; this helper does
     not independently validate shape or dtype. The variance path reduces with
-    the same kernels and ``ROUND_SUM``, which rounds the sum before division.
+    the same kernels and rounds the sum before division.
     """
+    return _spatial_moment(values, average=None)
+
+
+def _spatial_moment(values: array, average: array | None) -> array:
+    """Reduce the values, or the rounded squared deviations from their mean."""
     mx, _ = import_mlx()
     partial_kernel, reduce_kernel, _, _ = statistics_kernels()
     batch, channels = values.shape[0], values.shape[-1]
@@ -129,10 +136,10 @@ def spatial_mean(values: array) -> array:
         ("S", spatial),
         ("C", channels),
         ("P", partitions),
-        ("ROUND_SUM", False),
+        ("VARIANCE", average is not None),
     ]
     partial = partial_kernel(
-        inputs=[values],
+        inputs=[values, mx.zeros((1,), dtype=mx.float32) if average is None else average],
         template=template,
         grid=(batch * partitions * channels, 1, 1),
         threadgroup=(256, 1, 1),
@@ -155,15 +162,13 @@ def spatial_statistics(values: array, eps: float) -> tuple[array, array, array]:
     The variance reduces float32-rounded squared deviations in the same order
     as ``spatial_mean`` of the materialized squares, without forming them.
     """
-    from nnunet_mlx.kernels.metal_fused_ordered_norm import spatial_variance
-
     _validate_values(values)
     batch, channels = values.shape[0], values.shape[-1]
     spatial = values.size // (batch * channels)
     if spatial < 2:
         raise ContractError("ordered normalization requires spatial size >= 2")
     average = spatial_mean(values)
-    variance = spatial_variance(values, average)
+    variance = _spatial_moment(values, average)
     return average, variance, inverse_standard_deviation(variance, eps)
 
 

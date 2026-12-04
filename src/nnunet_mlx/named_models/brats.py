@@ -48,14 +48,10 @@ def run(
     if fold is not None and fold not in range(5):
         raise InvalidInputError("BraTS fold must be between 0 and 4")
     channels = input_channels(image_paths, CHANNELS)
-    images, _ = medmlx.check_request(
-        list(channels.values()), output_dir=output_dir, overwrite=overwrite,
-        folds=None if fold is None else [fold], use_mirroring=use_mirroring,
-    )
-    folder = model_folder("nnunet-brats2021", weights_path)
     folds = list(range(5)) if fold is None else [fold]
     return medmlx.segment_case(
-        weights_path=folder, image_paths=images, output_dir=output_dir,
+        weights_path=lambda: model_folder("nnunet-brats2021", weights_path),
+        image_paths=list(channels.values()), output_dir=output_dir,
         configuration="3d_fullres", folds=folds, overwrite=overwrite,
         grid_of="image_paths", use_mirroring=use_mirroring,
     )

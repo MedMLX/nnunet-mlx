@@ -122,6 +122,22 @@ class SpatialInstanceNorm(MlxModule):
         return normalized.astype(values.dtype)
 
 
+def nonoverlapping_conv_transpose(values: array, weight: array, bias: array | None) -> array:
+    """Project each voxel, then interleave its disjoint kernel block with the spatial axes."""
+    mx = _mx()
+    batch, *spatial, channels = values.shape
+    outputs, *kernel, _ = weight.shape
+    dims = len(spatial)
+    projected = mx.matmul(mx.reshape(values, (-1, channels)), mx.reshape(weight, (-1, channels)).T)
+    blocks = mx.reshape(projected, (batch, *spatial, outputs, *kernel))
+    # Adjacent input and kernel axes merge as input_index * stride + kernel_index.
+    pairs = zip(range(1, dims + 1), range(dims + 2, 2 * dims + 2), strict=True)
+    permutation = (0, *(axis for pair in pairs for axis in pair), dims + 1)
+    extent = tuple(size * stride for size, stride in zip(spatial, kernel, strict=True))
+    result = mx.reshape(mx.transpose(blocks, permutation), (batch, *extent, outputs))
+    return result if bias is None else result + bias
+
+
 class NonOverlappingConvTranspose3d(MlxModule):
     """3-D transposed convolution whose stride equals its kernel, computed as one matmul.
 
@@ -156,50 +172,13 @@ class NonOverlappingConvTranspose3d(MlxModule):
 
     def __call__(self, values: array) -> array:
         """Expand input voxels by matmul and add optional channel bias."""
-        output = self._matmul(values)
-        bias = getattr(self, "bias", None)
-        return output if bias is None else output + bias
-
-    def _matmul(self, values: array) -> array:
-        # With stride == kernel every input voxel owns a disjoint output block, so the
-        # transpose convolution is one matmul against the flattened (C_out*K, C_in)
-        # weight followed by interleaving the kernel offsets into each spatial axis.
-        """Project each voxel and interleave its nonoverlapping spatial kernel block."""
-        mx = _mx()
-        batch, depth, height, width, channels = values.shape
-        channels_out, kernel_depth, kernel_height, kernel_width, _ = self.weight.shape
-        projected = mx.matmul(
-            mx.reshape(values, (-1, channels)),
-            mx.transpose(mx.reshape(self.weight, (-1, channels))),
-        )
-        projected = mx.reshape(
-            projected,
-            (
-                batch,
-                depth,
-                height,
-                width,
-                channels_out,
-                kernel_depth,
-                kernel_height,
-                kernel_width,
-            ),
-        )
-        projected = mx.transpose(projected, (0, 1, 5, 2, 6, 3, 7, 4))
-        return mx.reshape(
-            projected,
-            (
-                batch,
-                depth * kernel_depth,
-                height * kernel_height,
-                width * kernel_width,
-                channels_out,
-            ),
-        )
+        return nonoverlapping_conv_transpose(values, self.weight, getattr(self, "bias", None))
 
 
 class ConvNorm(MlxModule):
     """Convolution (padding ``kernel // 2`` per axis) followed by instance norm."""
+
+    _activates = False
 
     def __init__(
         self,
@@ -226,18 +205,17 @@ class ConvNorm(MlxModule):
             eps=spec.norm_eps,
             affine=spec.norm_affine,
         )
+        self._leaky_slope = spec.leaky_slope
 
     def __call__(self, values: array) -> array:
         """Apply convolution and instance normalization to channels-last features."""
-        return self._conv_norm(values, negative_slope=None)
+        return self._conv_norm(values)
 
     def concatenated(self, parts: tuple[array, array]) -> array:
         """Apply ``self`` to the channel concatenation of ``parts``."""
-        return self._conv_norm(parts, negative_slope=None)
+        return self._conv_norm(parts)
 
-    def _conv_norm(
-        self, values: array | tuple[array, array], *, negative_slope: float | None
-    ) -> array:
+    def _conv_norm(self, values: array | tuple[array, array]) -> array:
         """Convolve ``values`` (or a concatenated pair), normalize and optionally activate.
 
         Native 3-D layers pass the convolution bias and LeakyReLU to the
@@ -246,6 +224,7 @@ class ConvNorm(MlxModule):
         arithmetic) run each operation separately.
         """
         conv, norm = self.conv, self.norm
+        negative_slope = self._leaky_slope if self._activates else None
         # Ordered arithmetic swaps in a SpatialInstanceNorm subclass, hence the exact type.
         if (
             isinstance(conv, _nn.Conv3d)
@@ -368,34 +347,7 @@ def _split_concatenated_input(conv: Conv3d, parts: tuple[array, array]) -> bool:
 class ConvNormAct(ConvNorm):
     """``ConvNorm`` followed by LeakyReLU with the spec's negative slope."""
 
-    def __init__(
-        self,
-        in_channels: int,
-        out_channels: int,
-        *,
-        kernel_size: SpatialShape,
-        stride: SpatialShape,
-        spec: NetworkSpec,
-        bias: bool | None = None,
-    ) -> None:
-        """Configure convolution, normalization and the plans negative slope."""
-        super().__init__(
-            in_channels,
-            out_channels,
-            kernel_size=kernel_size,
-            stride=stride,
-            spec=spec,
-            bias=bias,
-        )
-        self._leaky_slope = spec.leaky_slope
-
-    def __call__(self, values: array) -> array:
-        """Apply convolution and normalization followed by LeakyReLU."""
-        return self._conv_norm(values, negative_slope=self._leaky_slope)
-
-    def concatenated(self, parts: tuple[array, array]) -> array:
-        """Apply ``self`` to the channel concatenation of ``parts``."""
-        return self._conv_norm(parts, negative_slope=self._leaky_slope)
+    _activates = True
 
 
 class StackedConvs(MlxModule):
@@ -508,13 +460,11 @@ class PlainConvUNet(MlxModule):
 
 
 class ResidualBlock(MlxModule):
-    """MLX ``BasicBlockD``: conv-norm-act, conv-norm, plus a skip path, then LeakyReLU.
+    """MLX ``BasicBlockD`` and ``BottleneckD`` with a shared shortcut.
 
     The skip path average-pools when ``stride`` is not 1 and applies a bias-free
     1x1 conv-norm projection when the channel count changes.
-    The convolution and pooled skip must have compatible spatial shapes; this
-    block does not crop or pad them before addition. For example, an odd spatial
-    size with stride 2 and a 3-wide kernel produces incompatible shapes.
+    The convolution and pooled skip must have compatible spatial shapes.
     """
 
     def __init__(
@@ -525,24 +475,32 @@ class ResidualBlock(MlxModule):
         kernel_size: SpatialShape,
         stride: SpatialShape,
         spec: ResidualEncoderUNetSpec,
+        bottleneck_channels: int | None = None,
     ) -> None:
-        """Build the basic residual branch and optional downsample or projection."""
+        """Build the residual convolutions in checkpoint order before the shortcut."""
         super().__init__()
         unit_stride = (1,) * spec.spatial_dims
-        self.conv1 = ConvNormAct(
-            in_channels,
-            out_channels,
-            kernel_size=kernel_size,
-            stride=stride,
-            spec=spec,
-        )
-        self.conv2 = ConvNorm(
-            out_channels,
-            out_channels,
-            kernel_size=kernel_size,
-            stride=unit_stride,
-            spec=spec,
-        )
+        self.conv3: ConvNorm | None = None
+        if bottleneck_channels is None:
+            self.conv1 = ConvNormAct(
+                in_channels, out_channels, kernel_size=kernel_size, stride=stride, spec=spec,
+            )
+            self.conv2 = ConvNorm(
+                out_channels, out_channels, kernel_size=kernel_size, stride=unit_stride, spec=spec,
+            )
+        else:
+            self.conv1 = ConvNormAct(
+                in_channels, bottleneck_channels,
+                kernel_size=unit_stride, stride=unit_stride, spec=spec,
+            )
+            self.conv2 = ConvNormAct(
+                bottleneck_channels, bottleneck_channels,
+                kernel_size=kernel_size, stride=stride, spec=spec,
+            )
+            self.conv3 = ConvNorm(
+                bottleneck_channels, out_channels,
+                kernel_size=unit_stride, stride=unit_stride, spec=spec,
+            )
         self.pool, self.proj = _build_residual_skip(
             in_channels,
             out_channels,
@@ -552,67 +510,14 @@ class ResidualBlock(MlxModule):
         self._leaky_slope = spec.leaky_slope
 
     def __call__(self, values: array) -> array:
-        """Add the residual branch and shortcut, then apply LeakyReLU."""
+        """Apply the residual convolutions and activate their sum with the shortcut."""
         residual = self.pool(values) if self.pool is not None else values
         residual = self.proj(residual) if self.proj is not None else residual
         hidden = self.conv2(self.conv1(values))
-        return _nn.leaky_relu(hidden + residual, negative_slope=self._leaky_slope)
-
-
-class BottleneckResidualBlock(MlxModule):
-    """MLX ``BottleneckD``: 1x1, kxk (strided) and 1x1 convolutions plus the same skip path.
-
-    As in ``ResidualBlock``, the caller must supply spatial sizes compatible with
-    both the strided convolution and pooled skip; no alignment is applied before addition.
-    """
-
-    def __init__(
-        self,
-        in_channels: int,
-        bottleneck_channels: int,
-        out_channels: int,
-        *,
-        kernel_size: SpatialShape,
-        stride: SpatialShape,
-        spec: ResidualEncoderUNetSpec,
-    ) -> None:
-        """Build bottleneck convolutions and the optional residual shortcut."""
-        super().__init__()
-        unit_stride = (1,) * spec.spatial_dims
-        self.conv1 = ConvNormAct(
-            in_channels,
-            bottleneck_channels,
-            kernel_size=unit_stride,
-            stride=unit_stride,
-            spec=spec,
-        )
-        self.conv2 = ConvNormAct(
-            bottleneck_channels,
-            bottleneck_channels,
-            kernel_size=kernel_size,
-            stride=stride,
-            spec=spec,
-        )
-        self.conv3 = ConvNorm(
-            bottleneck_channels,
-            out_channels,
-            kernel_size=unit_stride,
-            stride=unit_stride,
-            spec=spec,
-        )
-        self.pool, self.proj = _build_residual_skip(
-            in_channels,
-            out_channels,
-            stride=stride,
-            spec=spec,
-        )
-        self._leaky_slope = spec.leaky_slope
-
-    def __call__(self, values: array) -> array:
-        """Apply bottleneck convolutions and activate their residual sum."""
-        residual = self.pool(values) if self.pool is not None else values
-        residual = self.proj(residual) if self.proj is not None else residual
-        hidden = self.conv3(self.conv2(self.conv1(values)))
+        if self.conv3 is not None:
+            hidden = self.conv3(hidden)
+        if hidden.shape != residual.shape:
+            raise ContractError("residual convolution and shortcut must share a shape")
         return _nn.leaky_relu(hidden + residual, negative_slope=self._leaky_slope)
 
 
@@ -665,28 +570,11 @@ class ResidualStack(MlxModule):
         for index in range(count):
             block_input_channels = in_channels if index == 0 else out_channels
             block_stride = initial_stride if index == 0 else (1,) * spec.spatial_dims
-            if bottleneck_channels is None:
-                block: MlxModule = ResidualBlock(
-                    block_input_channels,
-                    out_channels,
-                    kernel_size=kernel_size,
-                    stride=block_stride,
-                    spec=spec,
-                )
-            else:
-                block = BottleneckResidualBlock(
-                    block_input_channels,
-                    bottleneck_channels,
-                    out_channels,
-                    kernel_size=kernel_size,
-                    stride=block_stride,
-                    spec=spec,
-                )
-            setattr(
-                self,
-                f"block{index}",
-                block,
+            block = ResidualBlock(
+                block_input_channels, out_channels, kernel_size=kernel_size,
+                stride=block_stride, spec=spec, bottleneck_channels=bottleneck_channels,
             )
+            setattr(self, f"block{index}", block)
 
     def __call__(self, values: array) -> array:
         """Apply the residual blocks in order."""

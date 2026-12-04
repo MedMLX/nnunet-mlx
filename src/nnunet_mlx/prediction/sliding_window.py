@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import lru_cache
 from importlib import import_module
 from itertools import combinations, product
+from math import ceil
+from sys import maxsize
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
@@ -43,8 +45,8 @@ def compute_steps(
     offsets are then rounded to integer voxels, so individual gaps can be larger.
 
     Raises:
-        ContractError: If ``step_fraction`` is outside (0, 1], the ranks differ or are
-            not 2/3, or an image axis is smaller than the patch.
+        ContractError: If the shapes or step fraction are invalid, or a requested
+            axis requires more offsets than Python can index.
     """
     if not 0 < step_fraction <= 1:
         raise ContractError(f"step_fraction must be in (0, 1], got {step_fraction}")
@@ -59,10 +61,15 @@ def compute_steps(
 
 def _axis_steps(image: int, patch: int, *, step_fraction: float) -> tuple[int, ...]:
     """Compute sliding-window start positions along one spatial axis."""
+    if patch < 1:
+        raise ContractError("sliding-window patch dimensions must be positive")
     if image < patch:
         raise ContractError(f"padded image dimension {image} is smaller than patch {patch}")
-    count = int(np.ceil((image - patch) / (patch * step_fraction))) + 1
     maximum = image - patch
+    intervals = maximum / (patch * step_fraction)
+    if intervals > maxsize - 1:
+        raise ContractError("step_fraction requires too many sliding-window offsets")
+    count = ceil(intervals) + 1
     actual = maximum / (count - 1) if count > 1 else 0.0
     return tuple(round(actual * index) for index in range(count))
 
@@ -192,13 +199,12 @@ def predict_host_logits(
     def store(start: int, stop: int, normalized: array) -> None:
         # Transpose each finalized slab into the channel-first host volume.
         """Store a completed logits slab on the host."""
-        first = crop[0]
-        lower, upper = max(start, first.start), min(stop, first.stop)
-        if lower >= upper:
+        placement = _cropped_slab(crop, start, stop)
+        if placement is None:
             return
-        host = np.asarray(normalized, dtype=output.dtype)
-        selected = host[(slice(lower - start, upper - start), *crop[1:])]
-        output[:, lower - first.start : upper - first.start] = np.moveaxis(selected, -1, 0)
+        source, destination = placement
+        selected = np.asarray(normalized, dtype=output.dtype)[source]
+        output[:, destination] = np.moveaxis(selected, -1, 0)
 
     # A single worker copies one slab to the host while Metal runs later tiles;
     # each normalized slab is evaluated before submission and owned by its task.
@@ -224,6 +230,44 @@ def predict_host_logits(
     return output
 
 
+def queue_single_tile_slices(
+    model: PredictionModel, data: HostArray, output: LogitArray,
+    patch: tuple[int, ...], step_fraction: float,
+) -> None:
+    """Copy a completed half-precision slice while Metal runs the next independent tile.
+
+    Each slice fits one tile and has no mirrored views. The network sees its
+    original batch-one shape. Weighting before half rounding preserves the
+    same arithmetic as sliding-window accumulation from zero.
+    """
+    compute_steps(patch, patch, step_fraction=step_fraction)
+    mx, _ = import_mlx()
+    num_classes = int(output.shape[0])
+    gaussian = mx.array(nnunet_fp16_gaussian(patch))[..., None]
+    zero = mx.array(0, dtype=mx.float16)
+    weight = mx.compile(_add_weighted_tile, shapeless=True)
+    normalize = _slab_normalizer(mx.float16)
+
+    def queue() -> Iterator[array]:
+        for plane in np.moveaxis(data, 1, 0):
+            _validate_request(plane, patch, num_classes, ())
+            padded, crop = _pad_minimum(plane, patch)
+            tile = mx.array(np.transpose(padded, (1, 2, 0)))[None]
+            score = mirrored_prediction(model, tile, (), mx, num_classes=num_classes)[0]
+            slab = normalize(weight(zero, score, gaussian), gaussian)[crop]
+            mx.async_eval(slab)
+            yield slab
+
+    pending = queue()
+    previous = next(pending)
+    for index, current in enumerate(pending):
+        output[:, index] = np.moveaxis(np.asarray(previous, dtype=np.float16), -1, 0)
+        previous = current
+    output[:, -1] = np.moveaxis(np.asarray(previous, dtype=np.float16), -1, 0)
+    if not np.isfinite(output).all():
+        raise ContractError("sliding-window inference produced non-finite logits")
+
+
 def predict_device_logits(
     model: PredictionModel,
     data_channels_first: InputArray,
@@ -233,90 +277,66 @@ def predict_device_logits(
     mirroring_axes: Sequence[int] = (),
     step_fraction: float = 0.5,
     accumulation: str = "float32",
+    add_to: array | None = None,
 ) -> array:
-    """Return cropped channels-last `(*spatial,C)` normalized logits left on Metal.
+    """Write cropped channels-last ``(*spatial,C)`` normalized logits on Metal.
 
-    Values equal ``predict_logits`` transposed, in float16 for ``nnunet-fp16``
-    accumulation and float32 otherwise. Finiteness is not checked here.
+    A new volume stores the first fold in the requested accumulation dtype.
+    ``add_to`` reuses that volume for subsequent folds. Each cropped fold is
+    rounded before addition. When adding, non-finite logits in the cropped
+    fold raise ``ContractError``. The first fold's caller checks finiteness.
     """
     patch, axes = _validate_request(data_channels_first, patch_size, num_classes, mirroring_axes)
     padded, crop = _pad_minimum(data_channels_first, patch)
     mx, _ = import_mlx()
     dtype = mx.float16 if accumulation == "nnunet-fp16" else mx.float32
-    normalize = _slab_normalizer(dtype)
-    # Each finished slab is written in place, so the volume, the accumulation
-    # window and one slab bound device score memory.
-    volume = mx.zeros((*padded.shape[1:], num_classes), dtype=dtype)
+    volume = (
+        add_to if add_to is not None
+        else mx.zeros((*data_channels_first.shape[1:], num_classes), dtype=dtype)
+    )
+    finite = None if add_to is None else mx.array(True)
+    normalize = _slab_normalizer(volume.dtype)
 
     def finalize(start: int, stop: int, logits: array, normalizer: array) -> None:
-        """Collect a normalized logits slab on the device."""
-        nonlocal volume
-        normalized = normalize(logits, normalizer)
-        mx.eval(normalized)
-        volume[start:stop] = normalized
-        del normalized
+        """Write a completed slab directly into the cropped output grid."""
+        nonlocal finite
+        placement = _cropped_slab(crop, start, stop)
+        if placement is None:
+            return
+        source, destination = placement
+        slab = normalize(logits[source], normalizer[source])
+        # Evaluate before replacing the slice, releasing views of the total so
+        # the update can reuse its storage instead of copying a complete volume.
+        if finite is not None:
+            finite = finite & mx.all(mx.isfinite(slab))
+            slab = volume[destination] + slab
+            mx.eval(slab, finite)
+        else:
+            mx.eval(slab)
+        volume[destination] = slab
+        del slab
         mx.eval(volume)
 
     _accumulate_logits(
         model, padded, patch=patch, axes=axes, num_classes=num_classes,
         step_fraction=step_fraction, accumulation=accumulation, finalize=finalize,
     )
-    if tuple(item.stop - item.start for item in crop) != padded.shape[1:]:
-        volume = mx.contiguous(volume[crop])
-        mx.eval(volume)
+    if finite is not None and not bool(finite.item()):
+        raise ContractError("sliding-window inference produced non-finite logits")
     return volume
 
 
-def add_fold_device_logits(
-    model: PredictionModel,
-    data_channels_first: InputArray,
-    total: array,
-    *,
-    patch_size: Sequence[int],
-    num_classes: int,
-    mirroring_axes: Sequence[int],
-    step_fraction: float,
-    accumulation: str,
-) -> None:
-    """Add one fold's cropped, normalized slabs into an existing device total.
-
-    ``total`` is the first fold's channels-last output in the accumulation dtype.
-    Normalize each later slab in float32 and round before fold addition, retaining
-    the same half-precision rounding as a separately materialized fold volume.
-    Check only the cropped fold logits for finiteness, as ``predict_device_logits``
-    followed by the ensemble's finite check does.
-    """
-    patch, axes = _validate_request(data_channels_first, patch_size, num_classes, mirroring_axes)
-    padded, crop = _pad_minimum(data_channels_first, patch)
-    mx, _ = import_mlx()
-    finite = mx.array(True)
-    normalize = _slab_normalizer(total.dtype)
-
-    def finalize(start: int, stop: int, logits: array, normalizer: array) -> None:
-        """Add a completed fold logits slab to the device accumulator."""
-        nonlocal finite
-        first = crop[0]
-        lower, upper = max(start, first.start), min(stop, first.stop)
-        if lower >= upper:
-            return
-        normalized = normalize(logits, normalizer)
-        selected = normalized[(slice(lower - start, upper - start), *crop[1:])]
-        destination = slice(lower - first.start, upper - first.start)
-        finite = finite & mx.all(mx.isfinite(selected))
-        updated = total[destination] + selected
-        # Evaluate before replacing the slice, releasing views of the total so
-        # the update can reuse its storage instead of copying a complete volume.
-        mx.eval(updated, finite)
-        total[destination] = updated
-        del normalized, selected, updated
-        mx.eval(total)
-
-    _accumulate_logits(
-        model, padded, patch=patch, axes=axes, num_classes=num_classes,
-        step_fraction=step_fraction, accumulation=accumulation, finalize=finalize,
+def _cropped_slab(
+    crop: tuple[slice, ...], start: int, stop: int,
+) -> tuple[tuple[slice, ...], slice] | None:
+    """Map the slab's overlap with the crop to its source and destination slices."""
+    first = crop[0]
+    lower, upper = max(start, first.start), min(stop, first.stop)
+    if lower >= upper:
+        return None
+    return (slice(lower - start, upper - start), *crop[1:]), slice(
+        lower - first.start, upper - first.start,
     )
-    if not bool(finite.item()):
-        raise ContractError("sliding-window inference produced non-finite logits")
 
 
 def predict_labels(
@@ -341,30 +361,26 @@ def predict_labels(
         raise ContractError("label-only inference requires three-dimensional class data")
     patch, axes = _validate_request(data_channels_first, patch_size, num_classes, mirroring_axes)
     padded, crop = _pad_minimum(data_channels_first, patch)
-    mx, _ = import_mlx()
-    slabs: list[array] = []
+    output = np.empty(data_channels_first.shape[1:], dtype=np.uint16)
 
     def finalize(start: int, stop: int, logits: array, normalizer: array) -> None:
-        """Reduce normalized logits to class labels for one completed slab."""
-        del start, stop
+        """Reduce normalized logits and copy the retained labels to the host."""
         labels = normalized_labels(
             logits, normalizer, round_to_float16=accumulation == "nnunet-fp16",
         )
-        mx.eval(labels)
-        slabs.append(labels)
+        placement = _cropped_slab(crop, start, stop)
+        if placement is not None:
+            source, destination = placement
+            output[destination] = np.asarray(labels[source])
 
     _accumulate_logits(
         model, padded, patch=patch, axes=axes, num_classes=num_classes,
         step_fraction=step_fraction, accumulation=accumulation, finalize=finalize,
         finish_update_first=not axes and accumulation == "nnunet-fp16",
     )
-    cropped = mx.concatenate(slabs, axis=0)[crop]
-    # The host-logit path also excludes minimum padding before checking finiteness.
-    finite = mx.all(cropped != INVALID_LABEL)
-    mx.eval(cropped, finite)
-    if not bool(finite.item()):
+    if output.max(initial=0) == INVALID_LABEL:
         raise ContractError("sliding-window inference produced non-finite logits")
-    return np.asarray(cropped, dtype=np.uint16)
+    return output
 
 
 @lru_cache(maxsize=2)
@@ -446,11 +462,10 @@ def _accumulate_logits(
     permutation = (*range(1, padded.ndim), 0)
     volume = (mx.array(np.transpose(padded, permutation))
               if isinstance(padded, np.ndarray) else mx.transpose(padded, permutation))
-    starts = list(product(*steps))
-    tiles = [
+    tiles = (
         tuple(slice(start, start + size) for start, size in zip(offsets, patch, strict=True))
-        for offsets in starts
-    ]
+        for offsets in product(*steps)
+    )
     # Inspect host tiles without synchronizing or copying a device input.
     host_tiles = (
         padded if axes and isinstance(padded, np.ndarray) and _can_share_mirrored_forward(model)
@@ -458,25 +473,21 @@ def _accumulate_logits(
     )
 
     def forward(slices: tuple[slice, ...]) -> array:
-        """Run the model and requested mirroring for one input tile."""
-        return mirrored_prediction(
+        """Submit one input tile and its mirrored views."""
+        prediction = mirrored_prediction(
             model, volume[slices][None], axes, mx, num_classes=num_classes,
             constant_input=host_tiles is not None and _spatially_constant(host_tiles[:, *slices]),
         )
+        mx.async_eval(prediction)
+        return prediction
 
     # Overlap graph construction with accumulation for mirrored or logit output.
     # Unmirrored FP16 label streaming finishes this tile first so its scores
     # do not overlap the next forward's peak.
-    queued = [forward(tiles[0])]
-    mx.async_eval(queued[0])
-
-    def queue_next(index: int) -> None:
-        """Submit the next network tile while the current slab is still open."""
-        if index + 1 < len(tiles):
-            queued.append(forward(tiles[index + 1]))
-            mx.async_eval(queued[0])
-
-    for index, slices in enumerate(tiles):
+    slices = next(tiles)
+    queued = [forward(slices)]
+    while True:
+        upcoming = next(tiles, None)
         prediction = queued.pop()
         local = (slice(slices[0].start - origin, slices[0].stop - origin), *slices[1:])
         updated = None
@@ -488,8 +499,8 @@ def _accumulate_logits(
         # The update retains the operands it needs. Extra Python references
         # can keep tile buffers alive during the next forward.
         del prediction
-        if not finish_update_first:
-            queue_next(index)
+        if upcoming is not None and not finish_update_first:
+            queued.append(forward(upcoming))
         if updated is not None:
             # Finishing the tile first drops its view of the window, letting the
             # slice update reuse the buffer instead of copying the whole window.
@@ -498,14 +509,16 @@ def _accumulate_logits(
             del updated
         normalizer = cast(IndexedUpdates, normalizer.at)[local].add(gaussian)
         mx.async_eval(logits, normalizer)
-        if finish_update_first:
-            queue_next(index)
-        following = starts[index + 1][0] if index + 1 < len(tiles) else spatial[0]
-        if following == starts[index][0]:
+        if upcoming is not None and finish_update_first:
+            queued.append(forward(upcoming))
+        following = spatial[0] if upcoming is None else upcoming[0].start
+        if upcoming is not None:
+            slices = upcoming
+        if following == origin:
             continue
         completed = following - origin
         finalize(origin, following, logits[:completed], normalizer[:completed])
-        if index + 1 == len(tiles):
+        if upcoming is None:
             break
         # Carry the still-open overlap into a fresh window. Releasing the old
         # window before allocating the new one bounds the peak to one window

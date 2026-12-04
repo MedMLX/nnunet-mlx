@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from functools import partial
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import numpy.typing as npt
 
 from nnunet_mlx.errors import ContractError
-from nnunet_mlx.prediction.sliding_window import InputArray, predict_host_logits
+from nnunet_mlx.prediction.sliding_window import (
+    InputArray,
+    predict_host_logits,
+    queue_single_tile_slices,
+)
 from nnunet_mlx.runtime import validate_inference_execution
 
 if TYPE_CHECKING:
@@ -20,6 +25,8 @@ if TYPE_CHECKING:
 type HostArray = npt.NDArray[np.generic]
 type FloatArray = npt.NDArray[np.float32]
 type LogitArray = npt.NDArray[np.float16] | npt.NDArray[np.float32]
+
+_MAX_LABEL = np.iinfo(np.uint16).max
 
 
 def average_fold_logits(
@@ -59,35 +66,35 @@ def average_fold_logits(
     if not models:
         raise ContractError("fold inference requires at least one model")
     patch = tuple(int(value) for value in patch_size)
-    data = data_channels_first
-    upstream_fp16 = accumulation == "nnunet-fp16"
-    total: HostArray | None = None
-    for model in models:
-        current = _predict_model_logits(
+    folds = (
+        _predict_model_logits(
             model,
-            data,
+            data_channels_first,
             patch_size=patch,
             num_outputs=num_outputs,
             mirroring_axes=mirroring_axes,
             step_fraction=step_fraction,
             accumulation=accumulation,
         )
-        # Upstream retains half tensors across fold addition and division. Host
-        # sliding-window folds already arrive in float16, so this copies nothing.
-        values = np.asarray(current, dtype=np.float16) if upstream_fp16 else current
-        if total is None:
-            # Each fold's logits are freshly allocated, so the sum can own them.
-            total = values
-        else:
+        for model in models
+    )
+    if accumulation == "nnunet-fp16":
+        # The source adds already rounded folds, including the first fold.
+        folds = (np.asarray(values, dtype=np.float16) for values in folds)
+    # Each sliding-window fold is finite and owns its storage.
+    total = next(folds)
+    if len(models) == 1:
+        return total
+    for values in folds:
+        # Leave overflow to the finite check, independent of caller NumPy settings.
+        with np.errstate(over="ignore"):
             total += values
-    if total is None:
-        raise AssertionError("fold ensemble unexpectedly produced no logits")
-    total /= np.float32(len(models))
+    # A finite half-precision mean may round below the smallest subnormal.
+    with np.errstate(under="ignore"):
+        total /= np.float32(len(models))
     if not np.isfinite(total).all():
         raise ContractError("fold averaging produced non-finite logits")
-    if upstream_fp16:
-        return np.asarray(total, dtype=np.float16)
-    return np.asarray(total, dtype=np.float32)
+    return total
 
 
 def average_fold_device_logits(
@@ -107,10 +114,7 @@ def average_fold_device_logits(
     float16 for ``nnunet-fp16``. Later folds update the first fold's volume slab by slab.
     Non-finite fold or averaged logits raise ``ContractError``.
     """
-    from nnunet_mlx.prediction.sliding_window import (
-        add_fold_device_logits,
-        predict_device_logits,
-    )
+    from nnunet_mlx.prediction.sliding_window import predict_device_logits
     from nnunet_mlx.runtime import import_mlx
 
     if not models:
@@ -118,30 +122,24 @@ def average_fold_device_logits(
     if len(patch_size) != 3:
         raise ContractError("device fold averaging requires a three-dimensional patch")
     mx, _ = import_mlx()
-    data = data_channels_first
-    total: array | None = None
-    for model in models:
-        if total is None:
-            total = predict_device_logits(
-                model, data, patch_size=patch_size, num_classes=num_outputs,
-                mirroring_axes=mirroring_axes, step_fraction=step_fraction,
-                accumulation=accumulation,
-            )
-            if not bool(mx.all(mx.isfinite(total)).item()):
-                raise ContractError("sliding-window inference produced non-finite logits")
-        else:
-            add_fold_device_logits(
-                model, data, total, patch_size=patch_size, num_classes=num_outputs,
-                mirroring_axes=mirroring_axes, step_fraction=step_fraction,
-                accumulation=accumulation,
-            )
-    if total is None:
-        raise AssertionError("fold ensemble unexpectedly produced no logits")
-    result = total
-    if len(models) > 1:
-        result = (total.astype(mx.float32) / mx.array(len(models), dtype=mx.float32)).astype(
-            total.dtype
+    first, *remaining = models
+    total = predict_device_logits(
+        first, data_channels_first, patch_size=patch_size, num_classes=num_outputs,
+        mirroring_axes=mirroring_axes, step_fraction=step_fraction, accumulation=accumulation,
+    )
+    if not bool(mx.all(mx.isfinite(total)).item()):
+        raise ContractError("sliding-window inference produced non-finite logits")
+    if not remaining:
+        return total
+    for model in remaining:
+        predict_device_logits(
+            model, data_channels_first, patch_size=patch_size, num_classes=num_outputs,
+            mirroring_axes=mirroring_axes, step_fraction=step_fraction,
+            accumulation=accumulation, add_to=total,
         )
+    result = (total.astype(mx.float32) / mx.array(len(models), dtype=mx.float32)).astype(
+        total.dtype
+    )
     finite = mx.all(mx.isfinite(result))
     mx.eval(result, finite)
     if not bool(finite.item()):
@@ -174,6 +172,10 @@ def _predict_model_logits(
 ) -> LogitArray:
     # A 2-D network on (C, S, H, W) data runs on each slice along axis 1 independently.
     """Run sliding-window logits for one model, in the accumulation dtype."""
+    predict = partial(
+        predict_host_logits, model, patch_size=patch_size, num_classes=num_outputs,
+        mirroring_axes=mirroring_axes, step_fraction=step_fraction, accumulation=accumulation,
+    )
     if len(patch_size) == 2 and data.ndim == 4:
         if data.shape[1] == 0:
             raise ContractError("2-D volume inference requires at least one slice")
@@ -185,26 +187,22 @@ def _predict_model_logits(
             if accumulation == "nnunet-fp16"
             else np.empty(shape, dtype=np.float32)
         )
+        if (
+            isinstance(data, np.ndarray) and data.shape[1] > 1
+            and accumulation == "nnunet-fp16" and not mirroring_axes
+            and all(0 < size <= tile <= 256 for size, tile in zip(
+                data.shape[2:], patch_size, strict=True,
+            ))
+        ):
+            from nnunet_mlx.model.network import PlainConvUNet
+
+            if type(model) is PlainConvUNet and not cast(PlainConvUNet, model).training:
+                queue_single_tile_slices(model, data, output, patch_size, step_fraction)
+                return output
         for slice_index in range(int(data.shape[1])):
-            output[:, slice_index] = predict_host_logits(
-                model,
-                data[:, slice_index],
-                patch_size=patch_size,
-                num_classes=num_outputs,
-                mirroring_axes=mirroring_axes,
-                step_fraction=step_fraction,
-                accumulation=accumulation,
-            )
+            output[:, slice_index] = predict(data[:, slice_index])
         return output
-    return predict_host_logits(
-        model,
-        data,
-        patch_size=patch_size,
-        num_classes=num_outputs,
-        mirroring_axes=mirroring_axes,
-        step_fraction=step_fraction,
-        accumulation=accumulation,
-    )
+    return predict(data)
 
 
 def logits_to_probabilities(logits: HostArray, *, has_regions: bool) -> FloatArray:
@@ -235,12 +233,13 @@ def logits_to_probabilities(logits: HostArray, *, has_regions: bool) -> FloatArr
 
 def _stable_sigmoid(values: FloatArray) -> FloatArray:
     """Compute sigmoid probabilities without overflowing large-magnitude logits."""
-    probabilities = np.empty_like(values)
-    nonnegative = values >= 0
-    probabilities[nonnegative] = 1 / (1 + np.exp(-values[nonnegative]))
-    exponent = np.exp(values[~nonnegative])
-    probabilities[~nonnegative] = exponent / (1 + exponent)
-    return probabilities
+    numerator = np.abs(values)
+    np.negative(numerator, out=numerator)
+    np.exp(numerator, out=numerator)
+    denominator = numerator + np.float32(1)
+    # Both branches use exp(-abs(x)). Only their numerators differ.
+    np.copyto(numerator, np.float32(1), where=values >= 0)
+    return np.divide(numerator, denominator, out=numerator)
 
 
 def probabilities_to_segmentation(
@@ -253,7 +252,7 @@ def probabilities_to_segmentation(
     With no region order, labels are axis-0 argmax indices. Otherwise, each
     channel exceeding 0.5 writes its corresponding positive label; later
     channels overwrite earlier labels on overlap. Unselected voxels stay zero.
-    Finiteness and rank are checked; a [0, 1] value range is not enforced here.
+    Scores must be finite, and every class or region label must fit in uint16.
     """
     values = np.asarray(probabilities, dtype=np.float32)
     if values.ndim not in (3, 4) or not np.isfinite(values).all():
@@ -261,6 +260,8 @@ def probabilities_to_segmentation(
             f"expected finite channel-first 2-D/3-D probabilities, got {values.shape}"
         )
     if regions_class_order is None:
+        if not 1 <= int(values.shape[0]) <= _MAX_LABEL + 1:
+            raise ContractError("probability class indices must fit in uint16")
         return np.asarray(np.argmax(values, axis=0), dtype=np.uint16)
     order = _validated_region_order(regions_class_order, int(values.shape[0]))
     segmentation = np.zeros(values.shape[1:], dtype=np.uint16)
@@ -272,8 +273,10 @@ def probabilities_to_segmentation(
 def _validated_region_order(regions_class_order: Sequence[int], channels: int) -> tuple[int, ...]:
     """Validate the class order used to map region predictions to labels."""
     order = tuple(int(label) for label in regions_class_order)
-    if len(order) != channels or any(label < 1 for label in order):
-        raise ContractError("regions_class_order does not match output channels")
+    if len(order) != channels or any(not 1 <= label <= _MAX_LABEL for label in order):
+        raise ContractError(
+            "regions_class_order must match the channels and use positive uint16 labels"
+        )
     return order
 
 

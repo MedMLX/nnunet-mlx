@@ -6,8 +6,9 @@ import json
 import warnings
 from collections.abc import Mapping, Sequence
 from importlib import import_module
+from math import prod
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 import numpy as np
 import numpy.typing as npt
@@ -16,7 +17,31 @@ from nnunet_mlx.contracts import parse_mapping as _mapping
 from nnunet_mlx.contracts import parse_number
 from nnunet_mlx.errors import ContractError
 
+if TYPE_CHECKING:
+    from nibabel.nifti1 import Nifti1Image
+    from nibabel.nifti2 import Nifti2Image
+
 type HostArray = npt.NDArray[np.generic]
+type StoredLabels = npt.NDArray[np.uint8 | np.uint16]
+
+_MIN_BLOCK_GZIP_BYTES = 8 << 20
+_MAX_BLOCK_GZIP_BYTES = 64 << 20
+
+
+class _NiftiArrayProxy(Protocol):
+    """The stored dtype, scaling, and array access exposed by NiBabel's proxy."""
+
+    @property
+    def dtype(self) -> np.dtype[np.generic]: ...
+
+    @property
+    def slope(self) -> float: ...
+
+    @property
+    def inter(self) -> float: ...
+
+    def __array__(self, dtype: np.dtype[np.generic] | None = None, /) -> HostArray: ...
+
 
 _SUPPORTED_ENDINGS = {
     "NaturalImage2DIO": (".png", ".bmp", ".tif", ".tiff"),
@@ -74,6 +99,8 @@ def segmentation_reader_input_sidecar(
 def read_images(
     reader_name: str,
     image_files: Sequence[str | Path],
+    *,
+    strict_geometry: bool = False,
 ) -> tuple[npt.NDArray[np.float32], dict[str, object]]:
     """Read modalities through the reader named in an nnU-Net plans file.
 
@@ -82,20 +109,13 @@ def read_images(
     Complex input images are rejected before any real-valued conversion.
     Two-dimensional images use a singleton depth. For TIFF modalities, spacing
     comes from the first modality's case JSON sidecar, defaulting to unit spacing
-    with a warning if absent.
+    with a warning if absent. With ``strict_geometry``, NIfTI modalities must
+    have matching source affines and, when reoriented, matching active affines.
     """
-
     reader = resolve_image_reader(reader_name)
-    if reader == "Tiff3DIO":
-        return _read_tiff_images(image_files)
-    if reader == "SimpleITKIO":
-        data, properties = _read_sitk_images(image_files, label_data=False)
-    elif reader == "NaturalImage2DIO":
-        data, properties = _read_natural_images(image_files)
-    else:
-        data, properties = _read_nibabel_images(
-            image_files, reorient=reader == "NibabelIOWithReorient",
-        )
+    data, properties = _read_voxels(
+        reader, image_files, label_data=False, strict_geometry=strict_geometry,
+    )
     return cast(npt.NDArray[np.float32], data), properties
 
 
@@ -113,7 +133,7 @@ def read_segmentation(
     """
 
     reader = resolve_image_reader(reader_name)
-    data, properties = _read_label_image(reader, segmentation_file)
+    data, properties = _read_voxels(reader, (segmentation_file,), label_data=True)
     labels = _validated_labels(data, name="previous-stage segmentation")
     require_matching_geometry(reader, properties, expected_properties)
     return labels
@@ -133,34 +153,50 @@ def read_exported_segmentation(
     """
 
     reader = resolve_image_reader(reader_name)
-    data, properties = _read_label_image(reader, segmentation_file)
+    data, properties = _read_voxels(reader, (segmentation_file,), label_data=True)
     return _validated_labels(data, name="segmentation"), properties
 
 
-def _read_label_image(reader: str, path: str | Path) -> tuple[HostArray, dict[str, object]]:
-    """Read one label image without the intensity readers' float32 conversion."""
+def require_segmentation_matches(
+    reader_name: str, path: Path, labels: StoredLabels, properties: Mapping[str, object],
+) -> None:
+    """Verify staged geometry and compare native voxels against checked export labels."""
+    reader = resolve_image_reader(reader_name)
+    data, actual = _read_voxels(reader, (path,), label_data=True)
+    require_matching_geometry(reader, actual, properties)
+    if data.dtype.kind not in "biuf" or not np.array_equal(data, labels[None]):
+        raise ContractError("staged segmentation does not match prediction")
+
+
+def _read_voxels(
+    reader: str, paths: Sequence[str | Path], *, label_data: bool, strict_geometry: bool = False,
+) -> tuple[HostArray, dict[str, object]]:
+    """Read modalities or one label file, preserving the label precision."""
     if reader == "SimpleITKIO":
-        return _read_sitk_images((path,), label_data=True)
+        return _read_sitk_images(paths, label_data=label_data)
     if reader == "Tiff3DIO":
-        return _read_tiff_segmentation(path)
+        return _read_tiff_images(paths, label_data=label_data)
     if reader == "NaturalImage2DIO":
-        return _read_natural_images((path,), label_data=True)
+        return _read_natural_images(paths, label_data=label_data)
     return _read_nibabel_images(
-        (path,), reorient=reader == "NibabelIOWithReorient", label_data=True,
+        paths, reorient=reader == "NibabelIOWithReorient", label_data=label_data,
+        strict_geometry=strict_geometry,
     )
 
 
 def _validated_labels(data: HostArray, *, name: str) -> npt.NDArray[np.int32]:
     """Require a single channel of finite, nonnegative int32-range integer labels."""
-    if (data.shape[0] != 1 or data.dtype.kind not in "biuf"
-            or not np.isfinite(data).all() or not np.equal(data, np.rint(data)).all()):
+    kind = data.dtype.kind
+    if data.shape[0] != 1 or kind not in "biuf" or (
+        kind == "f" and (not np.isfinite(data).all() or not np.equal(data, np.rint(data)).all())
+    ):
         raise ContractError(f"{name} must contain integer labels")
     values = cast(npt.NDArray[np.bool_ | np.integer | np.floating], data)
-    if np.any(values < 0):
+    if kind in "if" and values.min(initial=0) < 0:
         raise ContractError(f"{name} labels must be non-negative")
-    if np.any(values > np.iinfo(np.int32).max):
+    if int(values.max(initial=0)) > np.iinfo(np.int32).max:
         raise ContractError(f"{name} labels must fit in int32")
-    return np.ascontiguousarray(data, dtype=np.int32)
+    return data.astype(np.int32, order="C", subok=False, copy=True)
 
 
 def write_segmentation(
@@ -261,7 +297,7 @@ def _read_sitk_images(
         ("nnU-Net spacing", nnunet_spacings),
     ):
         _require_same_values(values, name=name)
-    data = np.vstack(arrays) if label_data else _stack_finite(arrays)
+    data = arrays[0] if label_data else _stack_finite(arrays)
     properties: dict[str, object] = {
         "sitk_stuff": {
             "spacing": spacings[0],
@@ -291,7 +327,7 @@ def _write_sitk_segmentation(
             raise ContractError("2-D segmentation export requires singleton depth")
         labels = labels[0]
     sitk = import_module("SimpleITK")
-    image = sitk.GetImageFromArray(labels.astype(label_dtype(labels), copy=False))
+    image = sitk.GetImageFromArray(labels)
     image.SetSpacing(spacing)
     image.SetOrigin(origin)
     image.SetDirection(direction)
@@ -324,7 +360,7 @@ def _read_natural_images(
                 f"natural image {path.name} must be 2-D grayscale, RGB, or RGBA"
             )
     _require_same_shapes(arrays)
-    return (np.vstack(arrays) if label_data else _stack_finite(arrays)), {
+    return (arrays[0] if label_data else _stack_finite(arrays)), {
         "spacing": (999.0, 1.0, 1.0)
     }
 
@@ -335,7 +371,7 @@ def _write_natural_segmentation(segmentation: HostArray, target: Path) -> None:
     if labels.shape[0] != 1:
         raise ContractError("2-D segmentation export requires singleton depth")
     target.parent.mkdir(parents=True, exist_ok=True)
-    output = labels[0].astype(label_dtype(labels), copy=False)
+    output = labels[0]
     if target.suffix.casefold() in (".tif", ".tiff"):
         tifffile = import_module("tifffile")
         tifffile.imwrite(str(target), output, compression="packbits")
@@ -345,24 +381,16 @@ def _write_natural_segmentation(segmentation: HostArray, target: Path) -> None:
 
 
 def _read_tiff_images(
-    image_files: Sequence[str | Path],
-) -> tuple[npt.NDArray[np.float32], dict[str, object]]:
-    """Read 3D TIFF modalities and their shared spacing sidecar."""
+    image_files: Sequence[str | Path], *, label_data: bool,
+) -> tuple[HostArray, dict[str, object]]:
+    """Read TIFF voxels and the modality or segmentation spacing sidecar."""
     paths = _input_paths(image_files)
     arrays = [_read_tiff_array(path)[None] for path in paths]
     _require_same_shapes(arrays)
-    spacing = _read_tiff_spacing(_tiff_image_spacing_path(paths[0]))
-    return _stack_finite(arrays), {"spacing": spacing}
-
-
-def _read_tiff_segmentation(
-    segmentation_file: str | Path,
-) -> tuple[HostArray, dict[str, object]]:
-    """Read one 3D TIFF segmentation and its spacing sidecar."""
-    path = _input_paths((segmentation_file,))[0]
-    array = _read_tiff_array(path)[None]
-    spacing = _read_tiff_spacing(path.with_suffix(".json"))
-    return array, {"spacing": spacing}
+    sidecar = paths[0].with_suffix(".json") if label_data else _tiff_image_spacing_path(paths[0])
+    spacing = _read_tiff_spacing(sidecar)
+    data = arrays[0] if label_data else _stack_finite(arrays)
+    return data, {"spacing": spacing}
 
 
 def _read_tiff_array(path: Path) -> HostArray:
@@ -420,7 +448,7 @@ def _write_tiff_segmentation(
     target.parent.mkdir(parents=True, exist_ok=True)
     tifffile.imwrite(
         str(target),
-        data=labels.astype(label_dtype(labels), copy=False),
+        data=labels,
         compression="zlib",
         photometric="minisblack",
     )
@@ -435,6 +463,7 @@ def _read_nibabel_images(
     *,
     reorient: bool,
     label_data: bool = False,
+    strict_geometry: bool = False,
 ) -> tuple[HostArray, dict[str, object]]:
     """Read 3-D NIfTI files as ``(C, Z, Y, X)`` (nibabel's x, y, z transposed).
 
@@ -444,24 +473,50 @@ def _read_nibabel_images(
     header zooms reversed to (z, y, x). Shape and spacing must match across files.
     """
     paths = _input_paths(image_files)
+    narrow_wide = not label_data and len(paths) > 1
+    arrays, original_affines, active_affines, spacings = zip(
+        *(_read_nifti_channel(path, reorient=reorient, narrow_wide=narrow_wide)
+          for path in paths),
+        strict=True,
+    )
+    _require_same_shapes(arrays)
+    if strict_geometry:
+        geometry_fields = (
+            ("spacing", spacings),
+            ("original affine", original_affines),
+            ("reoriented affine", active_affines if reorient else ()),
+        )
+        for name, values in geometry_fields:
+            if values and any(not np.allclose(item, values[0]) for item in values[1:]):
+                raise ContractError(f"segmentation has different {name}")
+    else:
+        _require_same_values(spacings, name="spacing")
+        _warn_different_affines(active_affines, paths)
+    geometry: dict[str, object] = {"original_affine": original_affines[0]}
+    if reorient:
+        geometry["reoriented_affine"] = active_affines[0]
+    return (arrays[0] if label_data else _stack_finite(arrays)), {
+        "nibabel_stuff": geometry,
+        "spacing": spacings[0],
+    }
+
+
+def _read_nifti_channel(
+    path: Path, *, reorient: bool, narrow_wide: bool,
+) -> tuple[HostArray, npt.NDArray[np.float64], npt.NDArray[np.float64], tuple[float, float, float]]:
+    """Read a channel while its compressed stream and original header are available."""
     nibabel = import_module("nibabel")
-    orientations = import_module("nibabel.orientations")
-    arrays: list[HostArray] = []
-    original_affines: list[npt.NDArray[np.float64]] = []
-    active_affines: list[npt.NDArray[np.float64]] = []
-    spacings: list[tuple[float, float, float]] = []
-    for path in paths:
-        image = nibabel.load(str(path))
+
+    def read(
+        image: Nifti1Image | Nifti2Image,
+    ) -> tuple[HostArray, npt.NDArray[np.float64],
+               npt.NDArray[np.float64], tuple[float, float, float]]:
         if int(image.ndim) != 3:
             raise ContractError(f"Nibabel input {path.name} must be 3-D")
         if np.dtype(image.get_data_dtype()).kind == "c":
             raise ContractError("input images must contain real values")
         original_affine = _affine(image.affine, name=f"{path.name} affine")
-        active_image = (
-            image.as_reoriented(orientations.io_orientation(original_affine))
-            if reorient
-            else image
-        )
+        active_image = nibabel.as_closest_canonical(image) if reorient else image
         active_affine = _affine(
             active_image.affine, name=f"{path.name} reoriented affine"
         )
@@ -469,20 +524,69 @@ def _read_nibabel_images(
         spacing = _three_positive_floats(
             zooms[::-1], name=f"{path.name} spacing"
         )
-        arrays.append(np.asarray(active_image.get_fdata()).transpose(2, 1, 0)[None])
-        original_affines.append(original_affine)
-        active_affines.append(active_affine)
-        spacings.append(spacing)
-    _require_same_shapes(arrays)
-    _require_same_values(spacings, name="spacing")
-    _warn_different_affines(active_affines, paths)
-    geometry: dict[str, object] = {"original_affine": original_affines[0]}
-    if reorient:
-        geometry["reoriented_affine"] = active_affines[0]
-    return (np.vstack(arrays) if label_data else _stack_finite(arrays)), {
-        "nibabel_stuff": geometry,
-        "spacing": spacings[0],
-    }
+        source: object = active_image.dataobj
+        unscaled: HostArray | _NiftiArrayProxy | None = None
+        if isinstance(source, np.ndarray):
+            unscaled = cast(HostArray, source)
+        elif isinstance(source, nibabel.arrayproxy.ArrayProxy):
+            proxy = cast(_NiftiArrayProxy, source)
+            if proxy.slope == 1 and proxy.inter == 0:
+                unscaled = proxy
+        # Binary64 can represent these inputs exactly. Keep their native size
+        # until stacking or checking label range, including unscaled int32 labels.
+        if unscaled is not None and (
+            (unscaled.dtype.kind == "f" and unscaled.dtype.itemsize <= 8)
+            or (unscaled.dtype.kind in "iu" and unscaled.dtype.itemsize <= 4)
+        ):
+            values = np.asanyarray(unscaled)
+        else:
+            values = np.asarray(cast(HostArray, active_image.get_fdata(caching="unchanged")))
+        # Release binary64 intermediates before reading the next modality.
+        if narrow_wide and values.dtype.itemsize > 4:
+            values = values.astype(np.float32)
+        return values.transpose(2, 1, 0)[None], original_affine, active_affine, spacing
+
+    image = nibabel.load(str(path))
+    if (type(image) in (nibabel.Nifti1Image, nibabel.Nifti2Image)
+            and path.name.casefold().endswith(".nii.gz")):
+        compressed_bytes = path.stat().st_size
+        voxel_bytes = prod(map(int, image.shape)) * image.get_data_dtype().itemsize
+        payload_bytes = int(image.dataobj.offset) + voxel_bytes
+        if (_MIN_BLOCK_GZIP_BYTES <= compressed_bytes <= _MAX_BLOCK_GZIP_BYTES
+                and 0 < payload_bytes <= _MAX_BLOCK_GZIP_BYTES):
+            codecs = import_module("imagecodecs")
+            if codecs.GZIP.available:
+                try:
+                    with path.open("rb") as stream:
+                        payload = codecs.gzip_decode(
+                            stream.read(compressed_bytes), out=payload_bytes,
+                        )
+                except codecs.DeflateError:
+                    # The block codec reads one member. NiBabel handles concatenated streams.
+                    pass
+                else:
+                    if len(payload) == payload_bytes:
+                        return read(image.from_bytes(payload))
+    return read(image)
+
+
+def nifti_label_image(
+    segmentation: HostArray, original_affine: npt.NDArray[np.float64], *,
+    reoriented_affine: npt.NDArray[np.float64] | None = None,
+) -> Nifti1Image:
+    """Store ZYX labels in a NIfTI image on the source voxel grid."""
+    nibabel = import_module("nibabel")
+    labels = _output_labels(segmentation).transpose(2, 1, 0)
+    image = nibabel.Nifti1Image(
+        labels, reoriented_affine if reoriented_affine is not None else original_affine,
+    )
+    if reoriented_affine is not None:
+        orientation = import_module("nibabel.orientations")
+        transform = orientation.ornt_transform(
+            orientation.axcodes2ornt("RAS"), orientation.io_orientation(original_affine),
+        )
+        image = image.as_reoriented(transform)
+    return cast("Nifti1Image", image)
 
 
 def _write_nibabel_segmentation(
@@ -498,40 +602,23 @@ def _write_nibabel_segmentation(
     back to the source axis order; a warning is issued if the resulting affine
     differs from the stored original.
     """
-    labels = _output_labels(segmentation).transpose(2, 1, 0)
     geometry = _mapping(properties.get("nibabel_stuff"), name="nibabel_stuff")
     original_affine = _affine(
         geometry.get("original_affine"), name="Nibabel original affine"
     )
-    nibabel = import_module("nibabel")
-    if reorient:
-        reoriented_affine = _affine(
-            geometry.get("reoriented_affine"), name="Nibabel reoriented affine"
-        )
-        image = nibabel.Nifti1Image(
-            labels.astype(label_dtype(labels), copy=False),
-            affine=reoriented_affine,
-        )
-        orientations = import_module("nibabel.orientations")
-        image_orientation = orientations.io_orientation(original_affine)
-        ras_orientation = orientations.axcodes2ornt("RAS")
-        from_canonical = orientations.ornt_transform(
-            ras_orientation, image_orientation
-        )
-        image = image.as_reoriented(from_canonical)
-        if not np.allclose(original_affine, image.affine):
-            warnings.warn(
-                f"restored Nibabel affine does not match the source for {target.name}",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-    else:
-        image = nibabel.Nifti1Image(
-            labels.astype(label_dtype(labels), copy=False),
-            affine=original_affine,
+    reoriented_affine = (
+        _affine(geometry.get("reoriented_affine"), name="Nibabel reoriented affine")
+        if reorient else None
+    )
+    image = nifti_label_image(segmentation, original_affine, reoriented_affine=reoriented_affine)
+    output_affine = image.affine
+    if reorient and (output_affine is None or not np.allclose(original_affine, output_affine)):
+        warnings.warn(
+            f"restored Nibabel affine does not match the source for {target.name}",
+            RuntimeWarning, stacklevel=2,
         )
     target.parent.mkdir(parents=True, exist_ok=True)
-    nibabel.save(image, str(target))
+    import_module("nibabel").save(image, str(target))
 
 
 def _input_paths(image_files: Sequence[str | Path]) -> tuple[Path, ...]:
@@ -550,7 +637,9 @@ def _stack_finite(arrays: Sequence[HostArray]) -> npt.NDArray[np.float32]:
     if any(array.dtype.kind == "c" for array in arrays):
         raise ContractError("input images must contain real values")
     data = np.vstack(arrays, dtype=np.float32, casting="unsafe")
-    if not np.isfinite(data).all():
+    # Every integer through uint64 converts to a finite float32.
+    integral = all(array.dtype.kind in "biu" and array.dtype.itemsize <= 8 for array in arrays)
+    if not integral and any(not np.isfinite(channel).all() for channel in data):
         raise ContractError("input images contain non-finite values")
     return data
 
@@ -591,7 +680,12 @@ def require_matching_geometry(
 
     reader = resolve_image_reader(reader)
     if reader == "SimpleITKIO":
-        _require_matching_properties(actual, expected)
+        for name, observed, reference in zip(
+            ("spacing", "origin", "direction"),
+            _sitk_spatial_geometry(actual), _sitk_spatial_geometry(expected), strict=True,
+        ):
+            if not np.allclose(observed, reference):
+                raise ContractError(f"segmentation has different {name}")
         return
     actual_spacing = _positive_float_tuple(actual.get("spacing"), name="spacing")
     expected_spacing = _positive_float_tuple(expected.get("spacing"), name="spacing")
@@ -624,25 +718,30 @@ def _affine(value: object, *, name: str) -> npt.NDArray[np.float64]:
     return affine
 
 
-def _output_labels(segmentation: HostArray) -> npt.NDArray[np.int64]:
-    """Require a 3D integer label map with values in the uint16 range."""
+def _output_labels(segmentation: HostArray) -> StoredLabels:
+    """Validate a 3D label map and narrow directly to the writer's label dtype."""
     raw_labels = np.asarray(segmentation)
     if raw_labels.ndim != 3 or not np.issubdtype(raw_labels.dtype, np.integer):
         raise ContractError("export segmentation must be an integer XYZ array")
-    integer_labels = cast(npt.NDArray[np.integer], raw_labels)
-    if np.any(integer_labels > np.iinfo(np.uint16).max):
+    labels = cast(npt.NDArray[np.integer], raw_labels)
+    maximum = int(labels.max(initial=0))
+    if maximum > np.iinfo(np.uint16).max:
         raise ContractError("export segmentation labels must fit in uint16")
-    labels = np.asarray(raw_labels, dtype=np.int64)
-    if np.any(labels < 0):
+    if labels.dtype.kind == "i" and labels.min(initial=0) < 0:
         raise ContractError("export segmentation labels must be non-negative")
-    return labels
+    return labels.astype(_label_storage_type(maximum), copy=False)
 
 
 def label_dtype(
     labels: npt.NDArray[np.int64] | npt.NDArray[np.uint16],
 ) -> type[np.uint8] | type[np.uint16]:
     """Select uint8 when the maximum label is below 255, otherwise uint16."""
-    return np.uint8 if int(labels.max(initial=0)) < 255 else np.uint16
+    return _label_storage_type(int(labels.max(initial=0)))
+
+
+def _label_storage_type(maximum: int) -> type[np.uint8] | type[np.uint16]:
+    """Use the pinned nnU-Net writer's cutoff at label 255."""
+    return np.uint8 if maximum < 255 else np.uint16
 
 
 def _positive_float_tuple(value: object, *, name: str) -> tuple[float, ...]:
@@ -661,22 +760,6 @@ def _three_positive_floats(
     if len(values) != 3:
         raise ContractError(f"{name} must contain three values")
     return values[0], values[1], values[2]
-
-
-def _require_matching_properties(
-    actual: Mapping[str, object], expected: Mapping[str, object]
-) -> None:
-    """Require matching SimpleITK spacing, origin and direction."""
-    actual_values = _sitk_spatial_geometry(actual)
-    expected_values = _sitk_spatial_geometry(expected)
-    for name, actual_value, expected_value in zip(
-        ("spacing", "origin", "direction"),
-        actual_values,
-        expected_values,
-        strict=True,
-    ):
-        if not np.allclose(actual_value, expected_value):
-            raise ContractError(f"segmentation has different {name}")
 
 
 def _sitk_spatial_geometry(

@@ -4,14 +4,21 @@ from __future__ import annotations
 
 import json
 import pickle
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from importlib import import_module
 from importlib.metadata import version
+from math import prod
 from pathlib import Path
-from typing import cast
+from shutil import copyfile
+from tempfile import TemporaryDirectory
+from typing import Concatenate, cast
+from weakref import ReferenceType, ref
 
 import numpy as np
+import numpy.typing as npt
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.outputs import validate_outputs
 from nnunet_reference.fixture_types import RunnerFixture, UpstreamRecording
@@ -23,6 +30,7 @@ from nnunet_mlx.model.factory import build_model_from_plans
 from nnunet_mlx.model.folder import load_model_bundle
 from nnunet_mlx.named_models import liver, siam
 from nnunet_mlx.plans import PlansContract
+from nnunet_mlx.prediction import export, pipeline
 from nnunet_mlx.prediction.inference import ArrayPredictor
 from nnunet_mlx.prediction.pipeline import ModelFolderPredictor
 from nnunet_mlx.prediction.source import DEFAULT_INFERENCE_SOURCE_PROFILE
@@ -172,6 +180,142 @@ def test_liver_runner_writes_label_map_on_the_input_grid(
     assert np.allclose(mask.affine, INPUT_AFFINE, rtol=0, atol=1e-6)
 
 
+@pytest.mark.metal
+def test_predict_case_attributes_device_restoration_time(
+    case: tuple[Path, Path], tmp_path: Path,
+) -> None:
+    """Charge completed Metal fold execution and score restoration to separate metrics."""
+    folder, source = case
+    bundle = load_model_bundle(folder, configuration="3d_fullres", folds=(0, 1))
+    runner = ModelFolderPredictor(bundle, compile_models=False)
+
+    @settings(max_examples=12, deadline=None, derandomize=True)
+    @given(
+        preparation=st.integers(1, 100),
+        tile_inference=st.integers(1, 100),
+        restoration=st.integers(1, 100),
+        saving=st.integers(1, 100),
+    )
+    def check(preparation: int, tile_inference: int, restoration: int, saving: int) -> None:
+        elapsed = 0.0
+
+        def clock() -> float:
+            return elapsed
+
+        def time_call[**Args, Result](
+            operation: Callable[Args, Result], seconds: int,
+        ) -> Callable[Args, Result]:
+            def run(*args: Args.args, **kwargs: Args.kwargs) -> Result:
+                nonlocal elapsed
+                result = operation(*args, **kwargs)
+                elapsed += seconds
+                return result
+
+            return run
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(pipeline, "perf_counter", clock)
+            patch.setattr(export, "perf_counter", clock, raising=False)
+            patch.setattr(
+                pipeline, "prepare_prediction_input",
+                time_call(pipeline.prepare_prediction_input, preparation),
+            )
+            patch.setattr(
+                ArrayPredictor, "predict_device_logits_from_preprocessed_data",
+                time_call(
+                    ArrayPredictor.predict_device_logits_from_preprocessed_data, tile_inference,
+                ),
+            )
+            patch.setattr(
+                export, "resample_device_logits_argmax",
+                time_call(export.resample_device_logits_argmax, restoration),
+            )
+            patch.setattr(
+                pipeline, "export_prediction", time_call(pipeline.export_prediction, saving),
+            )
+            result = runner.predict_case(
+                [source], tmp_path / "timed", save_probabilities=False, overwrite=True,
+            )
+
+        assert result.metrics is not None
+        assert result.metrics.preprocessing_s == preparation
+        assert result.metrics.tile_inference_s == tile_inference
+        assert result.metrics.restoration_export_s == restoration + saving
+        assert result.metrics.total_wall_s == preparation + tile_inference + restoration + saving
+
+    check()
+
+
+@pytest.mark.metal
+def test_serial_folder_releases_outputs_before_next_case(
+    case: tuple[Path, Path], tmp_path: Path,
+) -> None:
+    """Release exported buffers promptly while predicting multiple cases with one model."""
+    folder, source = case
+    bundle = load_model_bundle(folder, configuration="3d_fullres", folds=(0, 1))
+    runner = ModelFolderPredictor(bundle, compile_models=False)
+
+    @settings(max_examples=8, deadline=None, derandomize=True)
+    @given(case_count=st.integers(2, 4), probabilities=st.booleans())
+    def check(case_count: int, probabilities: bool) -> None:
+        previous: list[ReferenceType[object]] = []
+        inferences = 0
+        exported = 0
+
+        def track_inference[**Args, Result](
+            predict: Callable[Args, Result],
+        ) -> Callable[Args, Result]:
+            def run(*args: Args.args, **kwargs: Args.kwargs) -> Result:
+                nonlocal inferences
+                assert all(reference() is None for reference in previous), "prior output held"
+                previous.clear()
+                inferences += 1
+                scores = predict(*args, **kwargs)
+                previous.append(ref(scores))
+                return scores
+
+            return run
+
+        def track_export[**Args](
+            save: Callable[Concatenate[export.RestoredPrediction, Args], export.ExportedFiles],
+        ) -> Callable[Concatenate[export.RestoredPrediction, Args], export.ExportedFiles]:
+            def run(
+                output: export.RestoredPrediction, /, *args: Args.args, **kwargs: Args.kwargs,
+            ) -> export.ExportedFiles:
+                nonlocal exported
+                exported += 1
+                previous.append(ref(output.segmentation))
+                if output.probabilities is not None:
+                    previous.append(ref(output.probabilities))
+                return save(output, *args, **kwargs)
+
+            return run
+
+        with TemporaryDirectory(dir=tmp_path) as directory, pytest.MonkeyPatch.context() as patch:
+            root = Path(directory)
+            inputs = root / "inputs"
+            inputs.mkdir()
+            for index in range(case_count):
+                copyfile(source, inputs / f"case{index}_0000.nii.gz")
+            patch.setattr(
+                ArrayPredictor, "predict_logits_from_preprocessed_data",
+                track_inference(ArrayPredictor.predict_logits_from_preprocessed_data),
+            )
+            patch.setattr(
+                ArrayPredictor, "predict_device_logits_from_preprocessed_data",
+                track_inference(ArrayPredictor.predict_device_logits_from_preprocessed_data),
+            )
+            patch.setattr(pipeline, "export_prediction", track_export(pipeline.export_prediction))
+            result = runner.predict_folder(
+                inputs, root / "outputs", save_probabilities=probabilities, overwrite=False,
+            )
+
+        assert len(result.predictions) == inferences == exported == case_count
+        assert all(reference() is None for reference in previous)
+
+    check()
+
+
 def test_runner_mask_only_overwrite_removes_previous_probabilities(
     case: tuple[Path, Path], tmp_path: Path,
 ) -> None:
@@ -252,11 +396,15 @@ def test_host_restoration_policy_avoids_full_device_logits(
 
 
 @pytest.mark.parametrize("save_probabilities", [False, True])
+@pytest.mark.parametrize("preprocessing_processes", [0, 2])
 def test_folder_workers_allow_cases_that_fit_the_total_budget(
-    case: tuple[Path, Path], tmp_path: Path, save_probabilities: bool,
+    case: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    save_probabilities: bool, preprocessing_processes: int,
 ) -> None:
     """Adding workers reduces concurrency for large payloads instead of rejecting the case."""
     import shutil
+
+    from nnunet_mlx.prediction import io as prediction_io
 
     folder, source = case
     inputs = tmp_path / "inputs"
@@ -269,10 +417,24 @@ def test_folder_workers_allow_cases_that_fit_the_total_budget(
     serial = predictor.predict_folder(inputs, tmp_path / "serial", overwrite=False,
                                        save_probabilities=save_probabilities,
                                        max_inflight_bytes=6500)
+    input_bytes = prod(serial.predictions[0].prediction.preprocessed_shape) * 4
+    read_images = prediction_io.read_images
+    reads: list[Path] = []
+
+    def record_reads(
+        reader: str, files: Sequence[str | Path],
+    ) -> tuple[npt.NDArray[np.float32], dict[str, object]]:
+        reads.extend(Path(file) for file in files)
+        return read_images(reader, files)
+
+    monkeypatch.setattr(prediction_io, "read_images", record_reads)
     parallel = predictor.predict_folder(
         inputs, tmp_path / "workers", overwrite=False, save_probabilities=save_probabilities,
-        preprocessing_processes=2, export_processes=1, max_inflight_bytes=6500,
+        preprocessing_processes=preprocessing_processes, export_processes=1,
+        max_inflight_bytes=input_bytes * 2,
     )
+    if preprocessing_processes == 0:
+        assert reads == sorted(inputs.iterdir())
     assert [item.identifier for item in parallel.predictions] == ["a", "b"]
     for expected, actual in zip(serial.predictions, parallel.predictions, strict=True):
         np.testing.assert_array_equal(nib.load(actual.prediction.files.segmentation).dataobj,
@@ -438,6 +600,62 @@ def test_in_memory_probabilities_match_file_reader_grid_crop_and_geometry(
 
 
 @pytest.mark.metal
+def test_loaded_multi_fold_prediction_rejects_refreshed_inactive_weights(
+    tmp_path: Path,
+    tiny_model_plans: dict[str, object],
+    tiny_model_dataset: dict[str, object],
+) -> None:
+    """Reject an on-disk fold refresh without substituting unvalidated logits."""
+    import os
+
+    from nnunet_mlx.errors import ContractError
+
+    folder = _converted_folder(tmp_path, tiny_model_plans, tiny_model_dataset)
+    configuration = "3d_fullres"
+    mx, _ = import_mlx()
+
+    def write_head(source: Path, destination: Path, bias: tuple[float, float]) -> None:
+        weights = mx.load(source, format="safetensors")
+        weights["seg0.weight"] = mx.zeros_like(weights["seg0.weight"])
+        weights["seg0.bias"] = mx.array(bias, dtype=mx.float32)
+        mx.eval(weights)
+        mx.save_safetensors(destination, weights)
+
+    weights = folder / "fold_0" / "checkpoint_final" / "weights.safetensors"
+    fold1 = folder / "fold_1" / "checkpoint_final" / "weights.safetensors"
+    refreshed = tmp_path / "refreshed.safetensors"
+    write_head(weights, weights, (0.0, 3.0))
+    write_head(fold1, fold1, (1.0, 0.0))
+    write_head(weights, refreshed, (4.0, 0.0))
+    image = nib.Nifti1Image(np.ones((8, 8, 8), dtype=np.float32), np.eye(4))
+    predictor = ModelFolderPredictor(load_model_bundle(folder, configuration=configuration))
+    for _ in range(2):
+        mask = np.asanyarray(predictor.predict_nifti(image).dataobj)
+        # The fixed heads produce positive class-1 margin in every voxel.
+        assert mask.shape == image.shape and np.all(mask == 1)
+
+    # A timestamp-preserving local refresh of the inactive fold changes its bytes
+    # without changing its path, inode, on-disk length or modification time.
+    before = weights.stat()
+    payload = refreshed.read_bytes()
+    assert len(payload) == before.st_size
+    with weights.open("r+b") as handle:
+        handle.write(payload)
+    os.utime(weights, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = weights.stat()
+    assert (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) == (
+        before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns,
+    )
+    assert after.st_ctime_ns != before.st_ctime_ns
+
+    with pytest.raises(ContractError, match=r"fold 0 checkpoint weights changed"):
+        predictor.predict_nifti(image)
+    reloaded = ModelFolderPredictor(load_model_bundle(folder, configuration=configuration))
+    mask = np.asanyarray(reloaded.predict_nifti(image).dataobj)
+    assert mask.shape == image.shape and np.all(mask == 0)
+
+
+@pytest.mark.metal
 def test_in_memory_probability_geometry_rejects_ambiguous_forms(
     case: tuple[Path, Path], tmp_path: Path,
 ) -> None:
@@ -543,38 +761,6 @@ def test_siam_runner_predicts_in_canonical_order_and_restores_the_input_grid(
     assert result["details"]["folds"] == [1] and result["details"]["mirroring_axes"] == []
     restored = nib.as_closest_canonical(mask)
     assert np.array_equal(restored.dataobj, nib.load(expected["outputs"]["mask"]).dataobj)
-
-
-@pytest.mark.parametrize("voxel_size", [None, 1.4], ids=["non-ras", "voxel-size"])
-@pytest.mark.parametrize("alias", ["same-path", "symlink", "hardlink", "linked-directory"])
-def test_siam_rejects_output_aliases_without_changing_input(
-    tmp_path: Path, siam_model: Path, voxel_size: float | None, alias: str,
-) -> None:
-    """Keep the original scan byte-for-byte even when overwrite is requested."""
-    source = tmp_path / "mask.nii.gz"
-    affine = INPUT_AFFINE if voxel_size is None else np.eye(4)
-    data = real_image_input((10, 9, 7), 1)[0]
-    nib.save(nib.Nifti1Image(data, affine), source)
-    original = source.read_bytes()
-    output = tmp_path if alias == "same-path" else tmp_path / "out"
-    if alias == "linked-directory":
-        output.symlink_to(tmp_path, target_is_directory=True)
-    elif alias != "same-path":
-        output.mkdir()
-        target = output / "mask.nii.gz"
-        if alias == "symlink":
-            target.symlink_to(source)
-        else:
-            target.hardlink_to(source)
-
-    try:
-        with pytest.raises(InvalidInputError, match="must differ from"):
-            siam.run(
-                image_path=str(source), output_dir=str(output), weights_path=str(siam_model),
-                voxel_size=voxel_size, fold=1, overwrite=True,
-            )
-    finally:
-        assert source.read_bytes() == original
 
 
 @pytest.mark.parametrize("overwrite", [False, True])

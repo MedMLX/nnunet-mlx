@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, cast
+from zipfile import ZipFile
 
 import numpy as np
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from nnunet_mlx.data.labels import parse_dataset_label_semantics
 from nnunet_mlx.plans import PlansContract
@@ -216,3 +220,117 @@ def test_staged_probability_check_streams_exact_comparison(
         changed.flat[changed.size // 2] += np.float32(1e-6)
         for candidate in (changed, written.astype(np.float64), written[:, :-1]):
             assert not export.npz_array_equals(path, "probabilities", candidate)
+
+
+@pytest.mark.host
+@given(
+    position=st.integers(0, 59), fortran=st.booleans(), negative_on_disk=st.booleans(),
+    read_bytes=st.integers(5, 71),
+)
+def test_staged_probability_check_distinguishes_signed_zero(
+    position: int, fortran: bool, negative_on_disk: bool, read_bytes: int,
+) -> None:
+    """An IEEE sign-bit change must fail staged verification even at zero."""
+    from nnunet_mlx.prediction import export
+
+    order = "F" if fortran else "C"
+    written = np.zeros((3, 4, 5), dtype=np.float32, order=order)
+    written.view(np.uint32).flat[position] = 0x80000000 if negative_on_disk else 0
+    changed = written.copy(order=order)
+    changed.view(np.uint32).flat[position] ^= np.uint32(0x80000000)
+    with TemporaryDirectory() as temp, pytest.MonkeyPatch.context() as patch:
+        patch.setattr(export, "_COMPARE_BYTES", read_bytes)
+        path = Path(temp) / "probabilities.npz"
+        np.savez_compressed(path, probabilities=written)
+        assert export.npz_array_equals(path, "probabilities", written)
+        assert not export.npz_array_equals(path, "probabilities", changed)
+
+
+@pytest.mark.host
+@given(
+    values=st.lists(
+        st.floats(width=32, allow_nan=False, allow_infinity=False),
+        min_size=4, max_size=40,
+    ),
+    fortran=st.booleans(),
+    block_bytes=st.integers(5, 103),
+    workers=st.integers(2, 6),
+)
+def test_parallel_probability_archive_round_trips_numpy_bits(
+    values: list[float], fortran: bool, block_bytes: int, workers: int,
+) -> None:
+    """Preserve finite binary32 bits through ZIP64, including a partial final block."""
+    from nnunet_mlx.storage import probability_archive
+
+    array = np.array([values, values[::-1]], dtype=np.float32, order="F" if fortran else "C")
+    array[0, 0] = np.float32(-0.0)
+    with TemporaryDirectory() as temp, pytest.MonkeyPatch.context() as patch:
+        patch.setattr(probability_archive, "_MIN_PARALLEL_BYTES", 0)
+        patch.setattr(probability_archive, "_BLOCK_BYTES", block_bytes)
+        patch.setattr(probability_archive.os, "process_cpu_count", lambda: workers)
+        path = Path(temp) / "probabilities.npz"
+        probability_archive.write_probability_archive(path, array)
+        with ZipFile(path) as archive:
+            assert archive.namelist() == ["probabilities.npy"]
+            assert archive.getinfo("probabilities.npy").extract_version == 45
+            assert archive.getinfo("probabilities.npy").flag_bits & 8
+            assert archive.testzip() is None
+        with np.load(path, allow_pickle=False) as archive:
+            actual = archive["probabilities"]
+            assert actual.dtype == array.dtype
+            assert actual.flags.f_contiguous == fortran
+            np.testing.assert_array_equal(actual.view(np.uint32), array.view(np.uint32))
+
+
+@pytest.mark.host
+@pytest.mark.parametrize(
+    ("forward", "logit_dtype"),
+    [
+        ((0, 1, 2), "float32"), ((0, 2, 1), "float16"), ((1, 0, 2), "float64"),
+        ((1, 2, 0), "float16"), ((2, 0, 1), "float32"), ((2, 1, 0), "float64"),
+    ],
+)
+@pytest.mark.parametrize("partial", [False, True])
+def test_region_labels_restore_reader_axes_and_background(
+    tiny_model_plans: dict[str, object],
+    forward: tuple[int, int, int],
+    logit_dtype: str,
+    partial: bool,
+) -> None:
+    """Restore offset regions and full label volumes without changing reader order."""
+    backward = tuple(forward.index(axis) for axis in range(3))
+    tiny_model_plans["transpose_forward"] = list(forward)
+    tiny_model_plans["transpose_backward"] = list(backward)
+    plans = PlansContract.from_payload(tiny_model_plans, configuration="3d_fullres")
+    semantics = parse_dataset_label_semantics({
+        "labels": {"background": 0, "liver": [1, 2], "tumor": 2},
+        "regions_class_order": [1, 2],
+    })
+    reader_shape = (7, 9, 13)
+    reader_bounds = ((1, 6), (0, 9), (4, 11)) if partial else ((0, 7), (0, 9), (0, 13))
+    reader_crop = tuple(slice(*pair) for pair in reader_bounds)
+    coords = np.indices(reader_shape)
+    labels = np.asarray(1 + (coords[0] + 3 * coords[1] + coords[2]) % 2, dtype=np.uint16)
+    wanted = np.zeros(reader_shape, dtype=np.uint16)
+    wanted[reader_crop] = labels[reader_crop]
+    planned = labels[reader_crop].transpose(forward)
+
+    # Use negative-stride logits so restoration cannot assume host input layout.
+    data = np.empty((2, *planned.shape[:-1], 2 * planned.shape[-1]),
+                    dtype=np.dtype(logit_dtype))
+    logits = data[..., ::-2]
+    logits[0] = 1
+    logits[1] = np.where(planned == 2, 1, -1)
+    restored = restore_prediction(
+        logits,
+        {
+            "spacing": (1.0, 1.0, 1.0),
+            "shape_after_cropping_and_before_resampling": planned.shape,
+            "shape_before_cropping": [reader_shape[axis] for axis in forward],
+            "bbox_used_for_cropping": [reader_bounds[axis] for axis in forward],
+        },
+        plans, semantics, return_probabilities=False,
+    )
+    np.testing.assert_array_equal(restored.segmentation, wanted, strict=True)
+    assert restored.segmentation.flags.c_contiguous and restored.segmentation.flags.writeable
+    assert restored.probabilities is None

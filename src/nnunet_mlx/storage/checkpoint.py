@@ -178,20 +178,6 @@ def read_inference_checkpoint_state(directory: str | Path) -> InferenceCheckpoin
     raise ContractError(f"unsupported inference checkpoint schema {schema!r}")
 
 
-def checkpoint_weights_signature(directory: str | Path) -> list[int]:
-    """Return ``[size_bytes, mtime_ns]`` of the weights file, for prediction provenance.
-
-    This is a change detector for the file on disk, not a content digest.
-    """
-
-    weights = Path(directory) / "weights.safetensors"
-    try:
-        metadata = weights.stat()
-    except OSError as error:
-        raise ContractError(f"checkpoint weights are unavailable: {weights}") from error
-    return [metadata.st_size, metadata.st_mtime_ns]
-
-
 def _write_inference_checkpoint(
     directory: Path,
     model: Module,

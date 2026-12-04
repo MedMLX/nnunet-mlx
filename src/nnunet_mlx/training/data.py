@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Generator, Sequence
+from collections.abc import Generator, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache
@@ -11,9 +11,12 @@ from math import cos, radians, sin
 from pathlib import Path
 from typing import cast
 from uuid import uuid4
+from zipfile import BadZipFile, ZipFile, ZipInfo
 
 import numpy as np
 import numpy.typing as npt
+from numpy.lib import format as npy_format
+from numpy.lib.npyio import NpzFile
 from scipy.ndimage import affine_transform
 
 from nnunet_mlx.contracts import parse_integer, parse_mapping, parse_sequence, parse_string
@@ -28,7 +31,6 @@ from nnunet_mlx.storage.filesystem import write_new_directory
 from nnunet_mlx.storage.imageio import (
     read_images,
     read_segmentation,
-    require_matching_geometry,
     resolve_image_reader,
 )
 from nnunet_mlx.training.planning import native_plans, select_reader
@@ -39,6 +41,8 @@ type Batch = tuple[FloatArray, npt.NDArray[np.int32]]
 
 _DATA_SCHEMA = "nnunet-mlx.training-data.v1"
 _SAMPLE_LIMIT = 1024
+_FOREGROUND_HEADER_LIMIT = 10_000
+_FOREGROUND_ROW_BYTES = 3 * np.dtype(np.int32).itemsize
 _CT_SAMPLES_PER_CASE = 10_000
 _CT_SAMPLES_TOTAL = 1_000_000
 _VOXEL_BLOCK = 1 << 20
@@ -107,18 +111,52 @@ class PreparedDataset:
     def arrays(self, case: str) -> tuple[FloatArray, Labels]:
         """Map an image in DHWC order and its spatial label map without loading a volume."""
         folder = self.folder / "cases" / case
-        try:
-            image = cast(
-                FloatArray, np.load(folder / "image.npy", mmap_mode="r", allow_pickle=False)
-            )
-            labels = cast(Labels, np.load(folder / "labels.npy", mmap_mode="r", allow_pickle=False))
-        except FileNotFoundError as error:
-            raise ContractError(f"prepared files are missing for {case!r}") from error
+        image = _load_prepared_npy(folder / "image.npy", case=case)
+        labels = _load_prepared_npy(folder / "labels.npy", case=case)
         if image.dtype != np.float32 or image.shape != (*labels.shape, self.channels):
             raise ContractError(f"prepared image and label shapes disagree for {case!r}")
-        if labels.ndim != 3 or labels.dtype.kind not in "iu":
-            raise ContractError(f"prepared labels for {case!r} must be a 3-D integer array")
-        return image, labels
+        if labels.ndim != 3 or labels.dtype.kind not in "iu" or not labels.size:
+            raise ContractError(
+                f"prepared labels for {case!r} must be a non-empty 3-D integer array"
+            )
+        return cast(FloatArray, image), cast(Labels, labels)
+
+
+def _load_prepared_npy(path: Path, *, case: str) -> npt.NDArray[np.generic]:
+    """Memory-map a cache array without permitting serialized objects."""
+    try:
+        payload: object = np.load(path, mmap_mode="r", allow_pickle=False)
+    except FileNotFoundError as error:
+        raise ContractError(f"prepared files are missing for {case!r}") from error
+    except (BadZipFile, EOFError, OSError, ValueError) as error:
+        raise ContractError(
+            f"cannot read prepared {path.name} for {case!r} as a NumPy array"
+        ) from error
+    if isinstance(payload, NpzFile):
+        payload.close()
+    if not isinstance(payload, np.ndarray):
+        raise ContractError(f"prepared {path.name} for {case!r} is not a NumPy array")
+    return cast(npt.NDArray[np.generic], payload)
+
+
+def cached_label_limit(semantics: LabelSemantics) -> int:
+    """Derive the upper bound of the declared, consecutive cache label IDs."""
+    allowed = semantics.all_labels
+    if semantics.ignore_label is not None:
+        allowed = (*allowed, semantics.ignore_label)
+    if not allowed or any(index != label for index, label in enumerate(allowed)):
+        raise ContractError("prepared labels require consecutive IDs starting at zero")
+    return allowed[-1]
+
+
+def validate_cached_labels(labels: Labels, *, case: str, maximum: int) -> None:
+    """Reject unknown cache labels before introducing the internal -1 sentinel."""
+    # The checked dataset interval makes reductions sufficient, with no voxel mask.
+    if (
+        (labels.dtype.kind == "i" and int(labels.min(initial=0)) < 0)
+        or int(labels.max(initial=0)) > maximum
+    ):
+        raise ContractError(f"prepared labels for {case!r} contain values absent from dataset.json")
 
 
 def prepare_training_data(
@@ -233,17 +271,7 @@ def _read_training_case(
     channels: int,
 ) -> tuple[FloatArray, npt.NDArray[np.int32], dict[str, object]]:
     """Read channels-first images and one aligned label map in raw voxel order."""
-    if reader.startswith("NibabelIO") and len(case.image_files) > 1:
-        modalities = [read_images(reader, (path,)) for path in case.image_files]
-        properties = modalities[0][1]
-        for modality, geometry in modalities[1:]:
-            require_matching_geometry(reader, geometry, properties)
-            if modality.shape != modalities[0][0].shape:
-                raise ContractError("input modalities have different shapes")
-        image = np.concatenate([values for values, _ in modalities], axis=0)
-        del modalities
-    else:
-        image, properties = read_images(reader, case.image_files)
+    image, properties = read_images(reader, case.image_files, strict_geometry=True)
     target = read_segmentation(reader, label_file, properties)
     if target.shape != (1, *image.shape[1:]) or image.shape[0] != channels:
         raise ContractError("image channels or label shape do not match the dataset")
@@ -273,7 +301,7 @@ def _ct_intensity_statistics(
             )
         except ContractError as error:
             raise ContractError(f"case {case.identifier!r}: {error}") from error
-        indices = _ct_sample_indices(target, semantics.all_labels[-1], samples_per_case)
+        indices = _ct_sample_indices(target, semantics.ignore_label, samples_per_case)
         end = used + indices.size
         for index, channel in enumerate(ct_channels):
             samples[index, used:end] = image[channel].reshape(-1)[indices]
@@ -294,12 +322,14 @@ def _ct_intensity_statistics(
     return statistics
 
 
-def _ct_sample_indices(labels: Labels, maximum: int, count: int) -> npt.NDArray[np.intp]:
+def _ct_sample_indices(
+    labels: Labels, ignore_label: int | None, count: int,
+) -> npt.NDArray[np.intp]:
     """Draw foreground with replacement without materializing all voxel indices."""
     values = labels.reshape(-1)
     starts = range(0, len(values), _VOXEL_BLOCK)
     counts = [
-        _foreground_count(values[start : start + _VOXEL_BLOCK], maximum) for start in starts
+        _foreground_count(values[start : start + _VOXEL_BLOCK], ignore_label) for start in starts
     ]
     total = sum(counts)
     if not total:
@@ -312,7 +342,10 @@ def _ct_sample_indices(labels: Labels, maximum: int, count: int) -> npt.NDArray[
         selected = (ranks >= offset) & (ranks < end)
         if np.any(selected):
             block = values[start : start + _VOXEL_BLOCK]
-            positions = np.flatnonzero((block > 0) & (block <= maximum))
+            matching = block != 0
+            if ignore_label is not None:
+                matching &= block != ignore_label
+            positions = np.flatnonzero(matching)
             indices[selected] = start + positions[ranks[selected] - offset]
         offset = end
     return indices
@@ -337,8 +370,7 @@ def _prepare_case(
     transposed = target.transpose(0, *(axis + 1 for axis in plans.transpose_forward))
     slices = (slice(None), *(slice(start, stop) for start, stop in geometry.bounding_box))
     cropped = transposed[slices]
-    foreground_max = semantics.all_labels[-1]
-    if _foreground_count(cropped, foreground_max) != _foreground_count(target, foreground_max):
+    if _crop_excludes_foreground(transposed[0], geometry.bounding_box, semantics.ignore_label):
         raise ContractError("the image crop excludes a foreground label")
     labels = cast(
         Labels,
@@ -364,23 +396,83 @@ def _prepare_case(
     if sample_foreground:
         np.savez(
             folder / "foreground.npz",
-            *(_sample_points(labels, label, rng) for label in semantics.all_labels[1:]),
+            *_foreground_tables(labels, semantics.all_labels[1:], rng),
             allow_pickle=False,
         )
 
 
-def _foreground_count(labels: Labels, maximum: int) -> int:
-    return int(np.count_nonzero(labels) - np.count_nonzero(labels > maximum))
+def _crop_excludes_foreground(
+    labels: Labels, bounds: Sequence[tuple[int, int]], ignore_label: int | None,
+) -> bool:
+    """Check disjoint exterior slabs of the validated label map."""
+    for axis, (start, stop) in enumerate(bounds):
+        if (start, stop) == (0, labels.shape[axis]):
+            continue
+        planes = np.moveaxis(labels, axis, 0)
+        if _foreground_count(planes[:start], ignore_label) or _foreground_count(
+            planes[stop:], ignore_label,
+        ):
+            return True
+        labels = np.moveaxis(planes[start:stop], 0, axis)
+    return False
+
+
+def _foreground_count(labels: Labels, ignore_label: int | None) -> int:
+    """Count validated labels other than background and the optional ignore label."""
+    total = np.count_nonzero(labels)
+    return int(total if ignore_label is None else total - np.count_nonzero(labels == ignore_label))
+
+
+def _foreground_tables(
+    labels: Labels, classes: tuple[int, ...], rng: np.random.Generator
+) -> Generator[npt.NDArray[np.int32]]:
+    """Publish prepared foreground samples in class order, skipping provably empty blocks."""
+    starts = range(0, labels.size, _VOXEL_BLOCK)
+    occupied = None
+    class_count = len(classes)
+    # Prepared labels are contiguous nonnegative IDs, with at most one trailing ignore ID.
+    # Bound the presence matrix and avoid an index for small label sets or small volumes.
+    if (
+        labels.flags.c_contiguous
+        and class_count >= 32
+        and len(starts) >= 2
+        and len(starts) * (class_count + 2) <= _VOXEL_BLOCK
+    ):
+        values = labels.reshape(-1)
+        occupied = np.zeros((len(starts), class_count + 2), dtype=bool)
+        for row, start in enumerate(starts):
+            occupied[row, values[start : start + _VOXEL_BLOCK]] = True
+            if np.count_nonzero(occupied[row, 1:-1]) * 4 >= class_count * 3:
+                # Retain exact empty-block skips for the sparse prefix only.
+                # The dense block and unindexed tail use the original scans.
+                if row:
+                    occupied[row:] = True
+                else:
+                    occupied = None
+                break
+    for label in classes:
+        # The skipped blocks made no draw in the original loop. Retain increasing order.
+        block_starts = (
+            None if occupied is None
+            else (int(row) * _VOXEL_BLOCK for row in np.flatnonzero(occupied[:, label]))
+        )
+        yield _sample_points(labels, label, rng, block_starts=block_starts)
 
 
 def _sample_points(
-    labels: Labels, label: int, rng: np.random.Generator, *, exclude: bool = False
+    labels: Labels,
+    label: int,
+    rng: np.random.Generator,
+    *,
+    exclude: bool = False,
+    block_starts: Iterable[int] | None = None,
 ) -> npt.NDArray[np.int32]:
     """Sample coordinates matching or excluding a label with bounded temporary storage."""
     values = labels.reshape(-1)
     sampled = np.empty(0, np.intp)
     seen = 0
-    for start in range(0, len(values), _VOXEL_BLOCK):
+    starts = range(0, len(values), _VOXEL_BLOCK) if block_starts is None else block_starts
+    for start in starts:
         block = values[start : start + _VOXEL_BLOCK]
         matches = np.flatnonzero(block != label if exclude else block == label)
         count = len(matches)
@@ -408,6 +500,7 @@ class PatchSampler:
         spatial_augment: bool = False,
     ) -> None:
         self._data = data
+        self._maximum_label = cached_label_limit(data.semantics)
         self._patch = data.plans.configuration.patch_size
         self._batch_size = batch_size
         self._augment = augment
@@ -425,9 +518,11 @@ class PatchSampler:
         @lru_cache(maxsize=8)
         def load_case(identifier: str) -> tuple[FloatArray, Labels, tuple[Labels, ...]]:
             image, labels = data.arrays(identifier)
-            path = data.folder / "cases" / identifier / "foreground.npz"
-            with np.load(path, allow_pickle=False) as foreground:
-                points = tuple(cast(Labels, foreground[key]) for key in foreground.files)
+            points = _read_foreground(data, identifier)
+            for label, coordinates in zip(data.semantics.all_labels[1:], points, strict=True):
+                _validate_foreground(
+                    coordinates, labels, case=identifier, label=label, maximum=self._maximum_label,
+                )
             return image, labels, points
 
         self._load_case = load_case
@@ -453,12 +548,14 @@ class PatchSampler:
         for index in range(self._batch_size):
             case = cases[int(rng.integers(len(cases)))]
             image, labels, class_locations = self._load_case(case)
+            target_case = case
             foreground = tuple(points for points in class_locations if points.size)
             center: tuple[int, ...] | None = None
             if (foreground or self._focus_cases) and rng.random() < 1 / 3:
                 if self._focus_cases and self._focus_index is not None and rng.random() < 2 / 3:
                     focused = self._focus_cases[int(rng.integers(len(self._focus_cases)))]
                     image, labels, class_locations = self._load_case(focused)
+                    target_case = focused
                     center = _sample_location(class_locations[self._focus_index], rng)
                 elif foreground:
                     center = _sample_location(foreground[int(rng.integers(len(foreground)))], rng)
@@ -469,6 +566,7 @@ class PatchSampler:
                 image, labels = image[plane], labels[plane]
             source, dest = _patch_slices(labels.shape, self._patch, center, rng)
             values, target = image[source], labels[source]
+            validate_cached_labels(target, case=target_case, maximum=self._maximum_label)
             if self._augment and not self._spatial_augment:
                 axes = tuple(axis for axis in range(rank) if rng.random() < 0.5)
                 values, target = np.flip(values, axis=axes), np.flip(target, axis=axes)
@@ -502,14 +600,82 @@ def _training_annotations(data: PreparedDataset, ignore: int) -> dict[str, Label
     return annotated
 
 
+def _read_foreground(
+    data: PreparedDataset, case: str, *, index: int | None = None,
+) -> tuple[npt.NDArray[np.int32], ...]:
+    """Load bounded native coordinate tables by class index, never ZIP entry order."""
+    path = data.folder / "cases" / case / "foreground.npz"
+    classes = len(data.semantics.all_labels) - 1
+    names = tuple(f"arr_{position}.npy" for position in range(classes))
+    selected = range(classes) if index is None else (index,)
+    try:
+        with ZipFile(path) as archive:
+            entries = archive.namelist()
+            if len(entries) != len(names) or set(entries) != set(names):
+                raise ContractError("expected one foreground table for each declared class")
+            return tuple(
+                _read_foreground_table(archive, archive.getinfo(names[position]))
+                for position in selected
+            )
+    except (BadZipFile, EOFError, OSError, ValueError) as error:
+        raise ContractError(f"invalid prepared foreground for {case!r}: {error}") from error
+
+
+def _read_foreground_table(archive: ZipFile, entry: ZipInfo) -> npt.NDArray[np.int32]:
+    """Check the native NPY header before allocating or reading coordinate data."""
+    maximum = _FOREGROUND_HEADER_LIMIT + 12 + _SAMPLE_LIMIT * _FOREGROUND_ROW_BYTES
+    if entry.file_size > maximum:
+        raise ContractError(f"{entry.filename} exceeds the coordinate cache size limit")
+    with archive.open(entry) as stream:
+        version = npy_format.read_magic(stream)
+        if version == (1, 0):
+            read_header = npy_format.read_array_header_1_0
+        elif version == (2, 0):
+            read_header = npy_format.read_array_header_2_0
+        else:
+            raise ContractError(f"{entry.filename} has an unsupported NPY header")
+        shape, fortran, dtype = read_header(stream, max_header_size=_FOREGROUND_HEADER_LIMIT)
+        if (
+            len(shape) != 2 or shape[1] != 3 or not 0 <= shape[0] <= _SAMPLE_LIMIT
+            or dtype != np.int32
+        ):
+            raise ContractError(
+                f"{entry.filename} must hold up to {_SAMPLE_LIMIT} int32 coordinates"
+            )
+        size = shape[0] * _FOREGROUND_ROW_BYTES
+        if entry.file_size != stream.tell() + size:
+            raise ContractError(
+                f"{entry.filename} coordinate payload length does not match its shape"
+            )
+        payload = stream.read(size)
+        if len(payload) != size:
+            raise ContractError(f"{entry.filename} coordinate payload is truncated")
+    return np.frombuffer(payload, dtype=np.int32).reshape(shape, order="F" if fortran else "C")
+
+
+def _validate_foreground(
+    points: npt.NDArray[np.int32], labels: Labels, *, case: str, label: int, maximum: int,
+) -> None:
+    """Distinguish invalid stored labels from stale or out-of-bounds coordinates."""
+    if not points.size:
+        return
+    if np.any(points < 0) or np.any(points >= labels.shape):
+        raise ContractError(f"invalid prepared foreground for {case!r}: coordinates out of bounds")
+    observed = labels[points[:, 0], points[:, 1], points[:, 2]]
+    if np.any(observed != label):
+        validate_cached_labels(observed, case=case, maximum=maximum)
+        raise ContractError(
+            f"invalid prepared foreground for {case!r}: coordinates do not match label {label}"
+        )
+
+
 def _cases_with_foreground(data: PreparedDataset, index: int) -> tuple[str, ...]:
-    """Find training cases whose cached foreground coordinates contain the selected class."""
+    """Index cases with cached samples; validate their coordinates when loading each case."""
     cases: list[str] = []
     for identifier in data.split.train:
-        path = data.folder / "cases" / identifier / "foreground.npz"
-        with np.load(path, allow_pickle=False) as foreground:
-            if cast(Labels, foreground[f"arr_{index}"]).size:
-                cases.append(identifier)
+        (points,) = _read_foreground(data, identifier, index=index)
+        if points.size:
+            cases.append(identifier)
     if not cases:
         raise ContractError("the focus label is absent from the prepared training cases")
     return tuple(cases)

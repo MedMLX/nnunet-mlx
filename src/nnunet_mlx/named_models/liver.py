@@ -40,13 +40,9 @@ def run(
         use_mirroring: Average the checkpoint's test-time flips.
         step_fraction: Sliding-window step as a fraction of the patch, in (0, 1].
     """
-    images, _ = medmlx.check_request(
-        [image_path], output_dir=output_dir, overwrite=overwrite,
-        use_mirroring=use_mirroring, step_fraction=step_fraction,
-    )
-    folder = model_folder("nnunet-liver", weights_path)
     return medmlx.segment_case(
-        weights_path=folder, image_paths=images, output_dir=output_dir,
+        weights_path=lambda: model_folder("nnunet-liver", weights_path),
+        image_paths=[image_path], output_dir=output_dir,
         configuration="3d_fullres", overwrite=overwrite,
         grid_of="image_path", use_mirroring=use_mirroring, step_fraction=step_fraction,
     )

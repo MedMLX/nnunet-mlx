@@ -8,7 +8,7 @@ else raises ``ContractError`` rather than being approximated.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 
 from nnunet_mlx.contracts import (
     parse_boolean as _boolean,
@@ -129,6 +129,26 @@ def _validate_architecture_semantics(kwargs: Mapping[str, object]) -> None:
     _boolean(nonlin.get("inplace", False), name="activation inplace")
 
 
+def _architecture_kwargs(
+    plans: Mapping[str, object], configuration: str, class_suffix: str,
+) -> tuple[dict[str, object], tuple[SpatialShape, ...]]:
+    """Read the resolved configuration and validate its shared layer operations."""
+    configurations = _mapping(plans.get("configurations"), name="configurations")
+    raw = configurations.get(configuration)
+    if raw is None:
+        raise ContractError(f"nnU-Net plans lack configuration {configuration!r}")
+    config = _mapping(raw, name=configuration)
+    architecture = _mapping(config.get("architecture"), name="architecture")
+    class_name = architecture.get("network_class_name")
+    if not isinstance(class_name, str) or not class_name.endswith(class_suffix):
+        raise ContractError(f"unsupported nnU-Net architecture {class_name!r}")
+    kwargs = _mapping(architecture.get("arch_kwargs"), name="arch_kwargs")
+    _validate_architecture_semantics(kwargs)
+    kernels = _spatial_rows(kwargs.get("kernel_sizes"), name="kernel_sizes")
+    _validate_architecture_ops(kwargs, spatial_dims=len(kernels[0]))
+    return kwargs, kernels
+
+
 @dataclass(frozen=True, slots=True)
 class PlainConvUNetSpec:
     """Topology of upstream's ``PlainConvUNet`` (2-D or 3-D), read from nnU-Net plans.
@@ -148,39 +168,13 @@ class PlainConvUNetSpec:
     decoder_convs: tuple[int, ...]
     conv_bias: bool = True
     norm_eps: float = 1e-5
-    # True matches nnU-Net v2's default_experiment_planner, which always writes
-    # norm_op_kwargs={"eps": 1e-5, "affine": True} explicitly for every admitted norm
-    # op (InstanceNorm); this is the value a hand-built spec should use. It is not the
-    # same thing as torch.nn.InstanceNorm{2,3}d's own class default (affine=False),
-    # which ``from_plans`` falls back to only for the edge case of plans that omit the
-    # key outright.
+    # nnU-Net's planner writes affine=True. Omitted plan keys use PyTorch's default.
     norm_affine: bool = True
     leaky_slope: float = 0.01
 
     def __post_init__(self) -> None:
         """Validate stage lengths, spatial dimensions and normalization parameters."""
-        stages = len(self.features)
-        if self.input_channels < 1 or self.num_classes < 1:
-            raise ContractError("PlainConvUNet needs input channels and at least one output")
-        if stages < 2:
-            raise ContractError("PlainConvUNet needs at least two stages")
-        lengths = (len(self.kernel_sizes), len(self.strides), len(self.encoder_convs))
-        if any(length != stages for length in lengths):
-            raise ContractError("encoder topology lengths do not match")
-        if len(self.decoder_convs) != stages - 1:
-            raise ContractError("decoder topology must have one entry per skip connection")
-        dimensions = {len(row) for row in (*self.kernel_sizes, *self.strides)}
-        if len(dimensions) != 1 or next(iter(dimensions)) not in (2, 3):
-            raise ContractError("PlainConvUNet requires consistent 2-D or 3-D spatial rows")
-        _number(self.norm_eps, name="norm eps")
-        _number(self.leaky_slope, name="leaky slope")
-        if any(value < 1 or value % 2 == 0 for row in self.kernel_sizes for value in row):
-            raise ContractError("only positive odd convolution kernels are supported")
-        if self.norm_eps <= 0:
-            raise ContractError("normalization epsilon must be positive")
-        # The fused maximum expression equals piecewise LeakyReLU only in this range.
-        if not 0 <= self.leaky_slope <= 1:
-            raise ContractError("LeakyReLU negative_slope must be in [0, 1]")
+        _validate_topology(self, self.encoder_convs, "PlainConvUNet", "encoder")
 
     @property
     def spatial_dims(self) -> int:
@@ -206,19 +200,7 @@ class PlainConvUNetSpec:
         Raises:
             ContractError: If the architecture class, ops or options are unsupported.
         """
-        configurations = _mapping(plans.get("configurations"), name="configurations")
-        raw = configurations.get(configuration)
-        if raw is None:
-            raise ContractError(f"nnU-Net plans lack configuration {configuration!r}")
-        config = _mapping(raw, name=configuration)
-        architecture = _mapping(config.get("architecture"), name="architecture")
-        class_name = architecture.get("network_class_name")
-        if not isinstance(class_name, str) or not class_name.endswith(".PlainConvUNet"):
-            raise ContractError(f"unsupported nnU-Net architecture {class_name!r}")
-        kwargs = _mapping(architecture.get("arch_kwargs"), name="arch_kwargs")
-        _validate_architecture_semantics(kwargs)
-        kernel_sizes = _spatial_rows(kwargs.get("kernel_sizes"), name="kernel_sizes")
-        _validate_architecture_ops(kwargs, spatial_dims=len(kernel_sizes[0]))
+        kwargs, kernel_sizes = _architecture_kwargs(plans, configuration, ".PlainConvUNet")
         norm = _mapping(kwargs.get("norm_op_kwargs", {}), name="norm_op_kwargs")
         nonlin = _mapping(kwargs.get("nonlin_kwargs", {}), name="nonlin_kwargs")
         return cls(
@@ -239,19 +221,7 @@ class PlainConvUNetSpec:
 
     def to_payload(self) -> dict[str, object]:
         """Serialize the validated plain-convolution topology."""
-        return {
-            "input_channels": self.input_channels,
-            "num_classes": self.num_classes,
-            "features": self.features,
-            "kernel_sizes": self.kernel_sizes,
-            "strides": self.strides,
-            "encoder_convs": self.encoder_convs,
-            "decoder_convs": self.decoder_convs,
-            "conv_bias": self.conv_bias,
-            "norm_eps": self.norm_eps,
-            "norm_affine": self.norm_affine,
-            "leaky_slope": self.leaky_slope,
-        }
+        return asdict(self)
 
 
 @dataclass(frozen=True, slots=True)
@@ -274,12 +244,6 @@ class ResidualEncoderUNetSpec:
     decoder_convs: tuple[int, ...]
     conv_bias: bool = True
     norm_eps: float = 1e-5
-    # True matches nnU-Net v2's default_experiment_planner, which always writes
-    # norm_op_kwargs={"eps": 1e-5, "affine": True} explicitly for every admitted norm
-    # op (InstanceNorm); this is the value a hand-built spec should use. It is not the
-    # same thing as torch.nn.InstanceNorm{2,3}d's own class default (affine=False),
-    # which ``from_plans`` falls back to only for the edge case of plans that omit the
-    # key outright.
     norm_affine: bool = True
     leaky_slope: float = 0.01
     stem_channels: int | None = None
@@ -287,35 +251,11 @@ class ResidualEncoderUNetSpec:
 
     def __post_init__(self) -> None:
         """Validate residual stage lengths, spatial dimensions and parameters."""
-        stages = len(self.features)
-        if self.input_channels < 1 or self.num_classes < 1:
-            raise ContractError(
-                "ResidualEncoderUNet needs input channels and at least one output"
-            )
-        if stages < 2:
-            raise ContractError("ResidualEncoderUNet needs at least two stages")
-        lengths = (len(self.kernel_sizes), len(self.strides), len(self.encoder_blocks))
-        if any(length != stages for length in lengths):
-            raise ContractError("residual encoder topology lengths do not match")
-        if len(self.decoder_convs) != stages - 1:
-            raise ContractError("decoder topology must have one entry per skip connection")
-        dimensions = {len(row) for row in (*self.kernel_sizes, *self.strides)}
-        if len(dimensions) != 1 or next(iter(dimensions)) not in (2, 3):
-            raise ContractError(
-                "ResidualEncoderUNet requires consistent 2-D or 3-D spatial rows"
-            )
-        _number(self.norm_eps, name="norm eps")
-        _number(self.leaky_slope, name="leaky slope")
-        if any(value < 1 or value % 2 == 0 for row in self.kernel_sizes for value in row):
-            raise ContractError("only positive odd convolution kernels are supported")
-        if self.norm_eps <= 0:
-            raise ContractError("normalization epsilon must be positive")
-        if not 0 <= self.leaky_slope <= 1:
-            raise ContractError("LeakyReLU negative_slope must be in [0, 1]")
+        _validate_topology(self, self.encoder_blocks, "ResidualEncoderUNet", "residual encoder")
         if self.stem_channels is not None and self.stem_channels < 1:
             raise ContractError("stem channels must be positive")
         if self.bottleneck_channels is not None:
-            if len(self.bottleneck_channels) != stages:
+            if len(self.bottleneck_channels) != len(self.features):
                 raise ContractError(
                     "bottleneck channels must have one entry per encoder stage"
                 )
@@ -349,21 +289,7 @@ class ResidualEncoderUNetSpec:
             ContractError: If the architecture class, block type, ops or options are
                 unsupported.
         """
-        configurations = _mapping(plans.get("configurations"), name="configurations")
-        raw = configurations.get(configuration)
-        if raw is None:
-            raise ContractError(f"nnU-Net plans lack configuration {configuration!r}")
-        config = _mapping(raw, name=configuration)
-        architecture = _mapping(config.get("architecture"), name="architecture")
-        class_name = architecture.get("network_class_name")
-        if not isinstance(class_name, str) or not class_name.endswith(
-            ".ResidualEncoderUNet"
-        ):
-            raise ContractError(f"unsupported nnU-Net architecture {class_name!r}")
-        kwargs = _mapping(architecture.get("arch_kwargs"), name="arch_kwargs")
-        _validate_architecture_semantics(kwargs)
-        kernel_sizes = _spatial_rows(kwargs.get("kernel_sizes"), name="kernel_sizes")
-        _validate_architecture_ops(kwargs, spatial_dims=len(kernel_sizes[0]))
+        kwargs, kernel_sizes = _architecture_kwargs(plans, configuration, ".ResidualEncoderUNet")
         features = _positive_ints(kwargs.get("features_per_stage"), name="features")
         block = kwargs.get("block")
         raw_bottlenecks = kwargs.get("bottleneck_channels")
@@ -413,18 +339,34 @@ class ResidualEncoderUNetSpec:
 
     def to_payload(self) -> dict[str, object]:
         """Serialize the validated residual-encoder topology."""
-        return {
-            "input_channels": self.input_channels,
-            "num_classes": self.num_classes,
-            "features": self.features,
-            "kernel_sizes": self.kernel_sizes,
-            "strides": self.strides,
-            "encoder_blocks": self.encoder_blocks,
-            "decoder_convs": self.decoder_convs,
-            "conv_bias": self.conv_bias,
-            "norm_eps": self.norm_eps,
-            "norm_affine": self.norm_affine,
-            "leaky_slope": self.leaky_slope,
-            "stem_channels": self.stem_channels,
-            "bottleneck_channels": self.bottleneck_channels,
-        }
+        return asdict(self)
+
+
+def _validate_topology(
+    spec: PlainConvUNetSpec | ResidualEncoderUNetSpec,
+    encoder_counts: tuple[int, ...],
+    class_name: str,
+    encoder_name: str,
+) -> None:
+    """Validate the shared spatial, stage-count and arithmetic contracts."""
+    stages = len(spec.features)
+    if spec.input_channels < 1 or spec.num_classes < 1:
+        raise ContractError(f"{class_name} needs input channels and at least one output")
+    if stages < 2:
+        raise ContractError(f"{class_name} needs at least two stages")
+    if any(len(rows) != stages for rows in (spec.kernel_sizes, spec.strides, encoder_counts)):
+        raise ContractError(f"{encoder_name} topology lengths do not match")
+    if len(spec.decoder_convs) != stages - 1:
+        raise ContractError("decoder topology must have one entry per skip connection")
+    dimensions = {len(row) for row in (*spec.kernel_sizes, *spec.strides)}
+    if len(dimensions) != 1 or next(iter(dimensions)) not in (2, 3):
+        raise ContractError(f"{class_name} requires consistent 2-D or 3-D spatial rows")
+    _number(spec.norm_eps, name="norm eps")
+    _number(spec.leaky_slope, name="leaky slope")
+    if any(value < 1 or value % 2 == 0 for row in spec.kernel_sizes for value in row):
+        raise ContractError("only positive odd convolution kernels are supported")
+    if spec.norm_eps <= 0:
+        raise ContractError("normalization epsilon must be positive")
+    # The fused maximum equals piecewise LeakyReLU on this range of slopes.
+    if not 0 <= spec.leaky_slope <= 1:
+        raise ContractError("LeakyReLU negative_slope must be in [0, 1]")

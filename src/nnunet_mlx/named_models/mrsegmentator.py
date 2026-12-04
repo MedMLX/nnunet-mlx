@@ -42,14 +42,10 @@ def run(
         raise InvalidInputError("MRSegmentator fold must be between 0 and 4")
     if not isinstance(cast(object, fast), bool):
         raise InvalidInputError("fast must be boolean; pass fast=true or fast=false")
-    images, _ = medmlx.check_request(
-        [image_path], output_dir=output_dir, overwrite=overwrite,
-        folds=None if fold is None else [fold],
-    )
-    folder = model_folder("mrsegmentator", weights_path)
     folds = [fold] if fold is not None else [0] if fast else list(range(5))
     return medmlx.segment_case(
-        weights_path=folder, image_paths=images, output_dir=output_dir,
+        weights_path=lambda: model_folder("mrsegmentator", weights_path),
+        image_paths=[image_path], output_dir=output_dir,
         configuration="3d_fullres_bs8", folds=folds, overwrite=overwrite,
         grid_of="image_path", source_profile="mrsegmentator-1.2-base",
         precision="source-fp32", use_mirroring=False,

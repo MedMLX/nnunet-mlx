@@ -29,3 +29,14 @@ inline DoubleSingle ds_multiply(DoubleSingle left, DoubleSingle right) {
     return {high, error - (high - product)};
 }
 """
+
+ORDERED_AFFINE_HEADER = r"""
+inline float ordered_affine(float value, float mean, float inverse,
+                            float weight, float bias, bool output_fma) {
+    float alpha = inverse * weight;
+    float beta = metal::fma(-mean, alpha, bias);
+    if (output_fma) return metal::fma(value, alpha, beta);
+    volatile float product = value * alpha;
+    return product + beta;
+}
+"""

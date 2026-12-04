@@ -120,14 +120,17 @@ def preprocess_raw_case(
     transpose = (0, *(axis + 1 for axis in plans.transpose_forward))
     with np.errstate(over="ignore"):
         transposed = np.asarray(values.transpose(transpose), dtype=np.float32)
-    if not np.isfinite(transposed).all():
+    if values.dtype != np.float32 and not np.isfinite(transposed).all():
         raise ContractError("raw nnU-Net cases must remain finite after float32 conversion")
     transposed_previous = None if previous is None else np.asarray(previous.transpose(transpose))
     original_spacing = tuple(spacing[axis] for axis in plans.transpose_forward)
     result_properties["shape_before_cropping"] = tuple(transposed.shape[1:])
-    # CT ignores the mask; filling enclosed holes cannot alter the crop bounds.
+    # Only masked z-score normalization and cascade labels consume the filled mask.
     mask_required = transposed_previous is not None or any(
-        scheme != "CTNormalization" for scheme in configuration.normalization_schemes
+        scheme == "ZScoreNormalization" and use_mask
+        for scheme, use_mask in zip(
+            configuration.normalization_schemes, configuration.use_mask_for_norm, strict=True,
+        )
     )
     cropped, mask, cropped_previous, bounding_box = crop_to_nonzero(
         transposed, transposed_previous, mask_required=mask_required,
@@ -135,15 +138,7 @@ def preprocess_raw_case(
     result_properties["bbox_used_for_cropping"] = [list(pair) for pair in bounding_box]
     result_properties["shape_after_cropping_and_before_resampling"] = tuple(cropped.shape[1:])
     normalized = _normalize(cropped, mask if cropped_previous is None else cropped_previous, plans)
-    configured_spacing = (
-        configuration.spacing
-        if len(configuration.spacing) == 3
-        else (original_spacing[0], *configuration.spacing)
-    )
-    target_spacing = tuple(
-        original if configured is None else configured
-        for configured, original in zip(configured_spacing, original_spacing, strict=True)
-    )
+    target_spacing = configuration.resolve_spacing(original_spacing)
     new_shape = compute_new_shape(normalized.shape[1:], original_spacing, target_spacing)
     resampled = resample_probabilities_or_data(
         normalized,
@@ -171,6 +166,18 @@ def preprocess_raw_case(
     )
 
 
+def mask_bounds(mask: npt.NDArray[np.bool_]) -> tuple[tuple[int, int], ...] | None:
+    """Return half-open bounds of the selected voxels, or None for an empty mask."""
+    bounds: list[tuple[int, int]] = []
+    for axis in range(mask.ndim):
+        others = tuple(other for other in range(mask.ndim) if other != axis)
+        occupied = np.flatnonzero(np.any(mask, axis=others))
+        if not occupied.size:
+            return None
+        bounds.append((int(occupied[0]), int(occupied[-1]) + 1))
+    return tuple(bounds) if bounds or bool(mask) else None
+
+
 def crop_to_nonzero(
     data: FloatArray,
     previous_stage: HostArray | None,
@@ -186,8 +193,8 @@ def crop_to_nonzero(
 
     The nonzero mask is true where any channel of ``data`` (C, X, Y, Z) is nonzero,
     with enclosed holes filled, as in upstream's ``crop_to_nonzero``.
-    ``mask_required=False`` returns an unused zero mask for CT normalization
-    without previous-stage labels. Enclosed holes do not affect crop bounds.
+    ``mask_required=False`` returns an unused zero mask. Enclosed holes do not
+    affect crop bounds.
 
     Returns:
         The cropped float32 data; an int8 mask (1, X, Y, Z) that is 0 inside the
@@ -198,21 +205,27 @@ def crop_to_nonzero(
     Raises:
         ContractError: If ``data`` has no nonzero voxel.
     """
-    mask = np.any(data != 0, axis=0)
-    if mask_required:
-        mask = np.asarray(_binary_fill_holes()(mask), dtype=bool)
-    projections = tuple(
-        np.flatnonzero(
-            np.any(mask, axis=tuple(other for other in range(mask.ndim) if other != axis))
-        )
-        for axis in range(mask.ndim)
-    )
-    if not projections[0].size:
+    if not mask_required and previous_stage is None and data.size:
+        spatial = data.shape[1:]
+        first = (slice(None),) + (0,) * len(spatial)
+        last = (slice(None),) + (-1,) * len(spatial)
+        # Two opposite supported corners certify the full bounding box.
+        if np.any(data[first]) and np.any(data[last]):
+            return (
+                np.ascontiguousarray(data[:], dtype=np.float32),
+                np.zeros((1, *spatial), dtype=np.int8), None,
+                tuple((0, length) for length in spatial),
+            )
+    mask = np.any(data, axis=0)
+    bounding_box = mask_bounds(mask)
+    if bounding_box is None:
         raise ContractError("raw nnU-Net case has no nonzero voxels")
-    bounding_box = tuple((int(indices[0]), int(indices[-1]) + 1) for indices in projections)
     slices = tuple(slice(start, stop) for start, stop in bounding_box)
     cropped = np.ascontiguousarray(data[(slice(None), *slices)], dtype=np.float32)
     cropped_mask = mask[slices]
+    if mask_required:
+        # Every background voxel on a crop face connects to the grid boundary.
+        cropped_mask = np.asarray(_binary_fill_holes()(cropped_mask), dtype=bool)
     segmentation_mask = (
         np.where(cropped_mask, np.int8(0), np.int8(-1))[None]
         if mask_required else np.zeros((1, *cropped.shape[1:]), dtype=np.int8)
@@ -254,77 +267,52 @@ def _normalize(
     segmentation_mask: HostArray,
     plans: PlansContract,
 ) -> FloatArray:
-    """Apply each channel's plans normalization scheme to a copy of ``data``.
+    """Apply each channel's normalization scheme in owned crop storage.
 
     ``data`` is ``(C, *spatial)``; the mask is the ``(1, *spatial)`` non-zero crop
     segmentation used by schemes with ``use_mask_for_norm`` (labels >= 0).
     Previous-stage foreground remains eligible even outside image support.
     Non-finite output raises.
     """
-    result = data.copy()
+    # Basic crop slicing borrows the input until contiguity requires a copy.
+    result = data if data.flags.owndata else data.copy()
     configuration = plans.configuration
     for channel, scheme in enumerate(configuration.normalization_schemes):
-        intensity = plans.intensity_properties.get(str(channel), {})
-        result[channel] = _normalize_channel(
-            result[channel],
-            segmentation_mask[0],
-            scheme=scheme,
-            use_mask=configuration.use_mask_for_norm[channel],
-            intensity=intensity,
-        )
+        image = result[channel]
+        if scheme == "CTNormalization":
+            intensity = plans.intensity_properties.get(str(channel), {})
+            mean = _number(intensity.get("mean"), name="CT mean")
+            deviation = _positive_number(intensity.get("std"), name="CT std")
+            lower = _number(intensity.get("percentile_00_5"), name="CT lower percentile")
+            upper = _number(intensity.get("percentile_99_5"), name="CT upper percentile")
+            if lower > upper:
+                raise ContractError("CT intensity percentiles are reversed")
+            np.clip(image, lower, upper, out=image)
+            image -= mean
+            image /= max(deviation, 1e-8)
+        elif scheme == "ZScoreNormalization":
+            labels = cast(npt.NDArray[np.signedinteger], segmentation_mask[0])
+            mask = labels >= 0 if configuration.use_mask_for_norm[channel] else None
+            selected = image.reshape(-1) if mask is None else image[mask]
+            if not len(selected):
+                raise ContractError("z-score normalization mask is empty")
+            mean, deviation = float(selected.mean()), float(selected.std())
+            selected -= mean
+            selected /= max(deviation, 1e-8)
+            if mask is not None:
+                image[mask] = selected
+        elif scheme == "RescaleTo01Normalization":
+            image -= float(image.min())
+            image /= max(float(image.max()), 1e-8)
+        elif scheme == "RGBTo01Normalization":
+            if float(image.min()) < 0 or float(image.max()) > 255:
+                raise ContractError("RGB normalization requires values in [0, 255]")
+            image /= 255
+        elif scheme != "NoNormalization":
+            raise ContractError(f"unsupported nnU-Net normalization scheme {scheme!r}")
     if not np.isfinite(result).all():
         raise ContractError("normalization produced non-finite values")
     return result
-
-
-def _normalize_channel(
-    image: FloatArray,
-    segmentation_mask: HostArray,
-    *,
-    scheme: str,
-    use_mask: bool,
-    intensity: Mapping[str, object],
-) -> FloatArray:
-    """Normalize one cropped channel according to the selected plans scheme.
-
-    CT uses stored percentile clipping and mean/std. Z-score uses the crop mask
-    when requested and leaves values outside that mask unchanged. RescaleTo01
-    uses the channel's extrema; RGBTo01 divides values in [0, 255] by 255.
-    """
-    result = np.asarray(image, dtype=np.float32).copy()
-    if scheme == "CTNormalization":
-        mean = _number(intensity.get("mean"), name="CT mean")
-        standard_deviation = _positive_number(intensity.get("std"), name="CT std")
-        lower = _number(intensity.get("percentile_00_5"), name="CT lower percentile")
-        upper = _number(intensity.get("percentile_99_5"), name="CT upper percentile")
-        if lower > upper:
-            raise ContractError("CT intensity percentiles are reversed")
-        np.clip(result, lower, upper, out=result)
-        result -= mean
-        result /= max(standard_deviation, 1e-8)
-        return result
-    if scheme == "ZScoreNormalization":
-        mask = (cast(npt.NDArray[np.signedinteger], segmentation_mask) >= 0
-                if use_mask else np.ones(result.shape, dtype=bool))
-        selected = result[mask]
-        if not len(selected):
-            raise ContractError("z-score normalization mask is empty")
-        mean = float(selected.mean())
-        standard_deviation = float(selected.std())
-        result[mask] = (result[mask] - mean) / max(standard_deviation, 1e-8)
-        return result
-    if scheme == "NoNormalization":
-        return result
-    if scheme == "RescaleTo01Normalization":
-        result -= float(result.min())
-        result /= max(float(result.max()), 1e-8)
-        return result
-    if scheme == "RGBTo01Normalization":
-        if float(result.min()) < 0 or float(result.max()) > 255:
-            raise ContractError("RGB normalization requires values in [0, 255]")
-        result /= 255
-        return result
-    raise ContractError(f"unsupported nnU-Net normalization scheme {scheme!r}")
 
 
 def _float_tuple(value: object, *, name: str) -> tuple[float, ...]:

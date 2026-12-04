@@ -30,6 +30,7 @@ import numpy.typing as npt
 from scipy import ndimage
 
 from nnunet_mlx.contracts import parse_string
+from nnunet_mlx.data.preprocessing import mask_bounds
 from nnunet_mlx.errors import ContractError
 from nnunet_mlx.storage.imageio import (
     read_exported_segmentation,
@@ -241,15 +242,23 @@ def remove_all_but_largest_component(binary_image: BoolArray) -> BoolArray:
     returns an all-``False`` result.
     """
 
-    structure = ndimage.generate_binary_structure(binary_image.ndim, binary_image.ndim)
-    labels, count = ndimage.label(binary_image, structure=structure)
-    if count == 0:
+    bounds = mask_bounds(binary_image)
+    if bounds is None:
         return np.zeros_like(binary_image, dtype=np.bool_)
+    # All selected voxels lie inside the box, so cropping preserves every adjacency.
+    slices = tuple(slice(start, stop) for start, stop in bounds)
+    structure = ndimage.generate_binary_structure(binary_image.ndim, binary_image.ndim)
+    labels, count = ndimage.label(binary_image[slices], structure=structure)
     sizes = np.bincount(labels.reshape(-1), minlength=count + 1)
     sizes[0] = 0
     keep = sizes == sizes.max()
     keep[0] = False
-    return keep[labels]
+    retained = keep[labels]
+    if retained.shape == binary_image.shape:
+        return retained
+    output = np.zeros(binary_image.shape, dtype=np.bool_)
+    output[slices] = retained
+    return output
 
 
 def remove_all_but_largest_component_from_segmentation(
@@ -266,9 +275,10 @@ def remove_all_but_largest_component_from_segmentation(
     ``background_label``.
     """
 
-    mask = np.zeros(segmentation.shape, dtype=np.bool_)
-    for item in items:
-        mask |= region_or_label_to_mask(segmentation, item)
+    labels = tuple({
+        label for item in items for label in ((item,) if isinstance(item, int) else item)
+    })
+    mask = region_or_label_to_mask(segmentation, labels)
     mask_keep = remove_all_but_largest_component(mask)
     result = segmentation.copy()
     result[mask & ~mask_keep] = background_label

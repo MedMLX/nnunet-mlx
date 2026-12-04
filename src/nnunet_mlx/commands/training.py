@@ -91,6 +91,9 @@ def train_command(
     focus_label: Annotated[
         int | None, typer.Option(min=1, help="Prioritize this label in foreground sampling.")
     ] = None,
+    best_label: Annotated[
+        int | None, typer.Option(min=1, help="Select the best checkpoint by this class's Dice.")
+    ] = None,
     cosine_lr: Annotated[
         bool | None, typer.Option("--cosine-lr", help="Warm up and decay the learning rate.")
     ] = None,
@@ -124,6 +127,7 @@ def train_command(
                 "augment": augment,
                 "spatial_augment": spatial_augment,
                 "focus_label": focus_label,
+                "best_label": best_label,
                 "cosine_lr": cosine_lr,
                 "compile_step": compile_step,
             }.items()

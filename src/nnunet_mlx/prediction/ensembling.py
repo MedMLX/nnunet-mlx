@@ -51,31 +51,22 @@ def average_probability_files(
     paths = tuple(Path(file) for file in files)
     if not paths:
         raise ContractError("probability ensembling requires at least one file")
-    total: FloatArray | None = None
-    for path in paths:
-        probabilities = _load_probabilities(path)
-        if semantics is not None:
-            if probabilities.shape[0] != semantics.output_channels:
-                raise ContractError("ensemble probabilities do not match dataset output channels")
-            if not semantics.has_regions and not np.allclose(
-                probabilities.sum(axis=0), 1, rtol=0, atol=1e-6
-            ):
-                raise ContractError("class probabilities must sum to one")
-        if total is None:
-            total = np.array(probabilities, dtype=np.float32)
-            continue
+    remaining = iter(paths)
+    # Reading a ZIP member allocates private storage, which can hold the running sum.
+    total = _load_probabilities(next(remaining), semantics)
+    for path in remaining:
+        probabilities = _load_probabilities(path, semantics)
         if total.shape != probabilities.shape:
             raise ContractError(
                 f"probability files disagree on shape: {total.shape} vs "
                 f"{probabilities.shape} in {path}"
             )
         total += probabilities
-    if total is None:
-        raise AssertionError("probability averaging unexpectedly produced no total")
+        del probabilities
     total /= np.float32(len(paths))
-    if not np.isfinite(total).all():
+    if not np.isfinite(total.max(initial=0.0)):
         raise ContractError("probability averaging produced non-finite probabilities")
-    return np.ascontiguousarray(total, dtype=np.float32)
+    return total
 
 
 def merge_probability_files(
@@ -111,8 +102,6 @@ def merge_probability_files(
     validate_ensemble_properties(properties)
     _validate_requested_semantics(properties, semantics)
     probabilities = average_probability_files(paths, semantics=semantics)
-    if probabilities.ndim not in (3, 4) or probabilities.shape[0] != semantics.output_channels:
-        raise ContractError("ensemble probabilities do not match dataset output channels")
     for item in properties:
         if "probability_grid" in item:
             grid = parse_mapping(item["probability_grid"], name="probability_grid")
@@ -206,8 +195,8 @@ def ensemble_folders(
     )
 
 
-def _load_probabilities(path: Path) -> FloatArray:
-    """Load a channel-first float32 ``probabilities`` array, requiring finite values in [0, 1]."""
+def _load_probabilities(path: Path, semantics: LabelSemantics | None) -> FloatArray:
+    """Load a channel-first float32 probability array and validate the file's values."""
     if not path.is_file():
         raise ContractError(f"probability file does not exist: {path}")
     with np.load(path) as payload:
@@ -216,10 +205,16 @@ def _load_probabilities(path: Path) -> FloatArray:
         values = np.ascontiguousarray(payload["probabilities"], dtype=np.float32)
     if values.ndim not in (3, 4) or values.shape[0] < 1:
         raise ContractError("probability files require channel-first 2-D/3-D arrays")
-    if not np.isfinite(values).all():
+    minimum, maximum = values.min(initial=0.0), values.max(initial=1.0)
+    if not (np.isfinite(minimum) and np.isfinite(maximum)):
         raise ContractError("probability file contains non-finite values")
-    if np.any(values < 0) or np.any(values > 1):
+    if minimum < 0 or maximum > 1:
         raise ContractError("probabilities must be in [0, 1]")
+    if semantics is not None:
+        if values.shape[0] != semantics.output_channels:
+            raise ContractError("ensemble probabilities do not match dataset output channels")
+        if not semantics.has_regions and not np.allclose(values.sum(axis=0), 1, rtol=0, atol=1e-6):
+            raise ContractError("class probabilities must sum to one")
     return values
 
 

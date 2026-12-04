@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import NamedTuple, Protocol
 
 from medmlx_core.typing import ArrayTree
 
@@ -50,12 +50,30 @@ class FoldActivation:
     fold: int | str | None = None
 
 
+class CheckpointFileStamp(NamedTuple):
+    """Portable size and mtime followed by local device, inode and change time."""
+
+    size: int
+    mtime_ns: int
+    device: int
+    inode: int
+    ctime_ns: int
+
+
+def checkpoint_file_stamp(weights_file: Path) -> CheckpointFileStamp:
+    """Read the file-change indicators used by validation and fold activation."""
+    info = weights_file.stat()
+    return CheckpointFileStamp(
+        info.st_size, info.st_mtime_ns, info.st_dev, info.st_ino, info.st_ctime_ns,
+    )
+
+
 class CheckpointBackedFoldModel[I, O, S]:
     """Activate one verified fold into a shared resident MLX network on demand.
 
-    On a switch, the weights file's device, inode, size and modification time
-    must still match its construction-time signature. This detects ordinary file
-    changes, not content identity, and is not repeated while the fold stays active.
+    The weights stamp must match bundle validation before and after each reload.
+    This detects ordinary file changes, not content identity. A fold that stays
+    active uses its resident parameters without checking the file.
     Calls and lazy output materialization require the serialization described above.
     """
 
@@ -64,14 +82,15 @@ class CheckpointBackedFoldModel[I, O, S]:
         model: ResidentModel[I, O, S],
         *,
         fold: int | str,
-        checkpoint: Path,
+        weights_file: Path,
+        validated_stamp: CheckpointFileStamp,
         activation: FoldActivation,
     ) -> None:
         """Bind a fold and its file metadata to the shared resident network."""
         self._model = model
         self.fold = fold
-        self._weights_file = checkpoint / "weights.safetensors"
-        self._weights_signature = _file_signature(self._weights_file)
+        self._weights_file = weights_file
+        self._validated_stamp = validated_stamp
         self._activation = activation
 
     @property
@@ -93,15 +112,26 @@ class CheckpointBackedFoldModel[I, O, S]:
         """Verify file metadata and load this fold when it is not already active."""
         if self._activation.fold == self.fold:
             return
-        if _file_signature(self._weights_file) != self._weights_signature:
-            raise ContractError(
-                f"fold {self.fold} checkpoint weights changed after bundle validation"
-            )
-        # Loading or evaluating weights can fail after mutating the network.
+        self._require_unchanged_weights()
+        # Loading, evaluating or checking weights can fail after mutating the network.
         # Never let the previous fold take the fast path after a failed switch.
         self._activation.fold = None
         load_fold_weights(self._model, self._weights_file)
+        self._require_unchanged_weights()
         self._activation.fold = self.fold
+
+    def _require_unchanged_weights(self) -> None:
+        """Refuse to make a different file instance resident under a validated fold."""
+        try:
+            stamp = checkpoint_file_stamp(self._weights_file)
+        except OSError as error:
+            raise ContractError(
+                f"checkpoint weights are unavailable: {self._weights_file}"
+            ) from error
+        if stamp != self._validated_stamp:
+            raise ContractError(
+                f"fold {self.fold} checkpoint weights changed after bundle validation"
+            )
 
 
 def load_fold_weights[I, O, S](model: ResidentModel[I, O, S], weights_file: Path) -> None:
@@ -109,12 +139,3 @@ def load_fold_weights[I, O, S](model: ResidentModel[I, O, S], weights_file: Path
     mx, _ = import_mlx()
     model.load_weights(str(weights_file), strict=True)
     mx.eval(model.parameters())
-
-
-def _file_signature(path: Path) -> tuple[int, int, int, int]:
-    """Read device, inode, size and modification time for fold change detection."""
-    try:
-        metadata = path.stat()
-    except OSError as error:
-        raise ContractError(f"checkpoint weights are unavailable: {path}") from error
-    return metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns

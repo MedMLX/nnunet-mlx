@@ -10,6 +10,8 @@ from typing import TypedDict, cast
 import numpy as np
 import numpy.typing as npt
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from nnunet_mlx.data.labels import parse_dataset_label_semantics
 from nnunet_mlx.data.preprocessing import preprocess_raw_case
@@ -183,19 +185,29 @@ def test_torch_parallel_restoration_does_not_use_spline_plane_shortcut(
 
 
 @pytest.mark.metal
-@pytest.mark.parametrize("magnitude", [1.0, float(np.finfo(np.float32).max), 1e-40])
-def test_torch_linear_metal_preserves_float32_range(magnitude: float) -> None:
+@settings(max_examples=12, deadline=None, derandomize=True)
+@given(
+    magnitude=st.sampled_from((1.0, float(np.finfo(np.float32).max), 1e-40)),
+    shape=st.tuples(st.integers(2, 8), st.integers(2, 8), st.integers(2, 8)),
+    target=st.tuples(st.integers(29, 39), st.integers(29, 39), st.integers(29, 39)),
+    seed=st.integers(0, 65535),
+)
+@example(magnitude=1.0, shape=(7, 5, 3), target=(33, 35, 37), seed=7)
+@example(magnitude=float(np.finfo(np.float32).max), shape=(7, 5, 3), target=(33, 35, 37), seed=7)
+@example(magnitude=1e-40, shape=(7, 5, 3), target=(33, 35, 37), seed=7)
+def test_torch_linear_metal_preserves_float32_range(
+    magnitude: float, shape: tuple[int, int, int], target: tuple[int, int, int], seed: int,
+) -> None:
     """Protect finite extremes, subnormals and irregular half-pixel rounding."""
     import mlx.core as mx
     from scipy.ndimage import map_coordinates
 
     # A strided input exercises packing; opposite signs also exercise cancellation.
-    values = np.random.default_rng(7).uniform(-1, 1, (2, 7, 5, 3)).astype(np.float32)
+    values = np.random.default_rng(seed).uniform(-1, 1, (2, *shape)).astype(np.float32)
     values[0] = 1
     values *= np.float32(magnitude)
     values = values.transpose(0, 3, 2, 1)
-    # Cross dispatch rows and leave a partial final row.
-    target = (33, 35, 37)
+    # The explicit target crosses dispatch rows and leaves a partial final row.
     coordinates = np.asarray(np.meshgrid(*(
         np.maximum(np.float32(old / new) * (np.arange(new, dtype=np.float32) + 0.5) - 0.5, 0)
         for old, new in zip(values.shape[1:], target, strict=True)

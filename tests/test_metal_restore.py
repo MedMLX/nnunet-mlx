@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from nnunet_mlx.data.resampling import resample_probabilities_or_data
+from nnunet_mlx.errors import ContractError
 from nnunet_mlx.kernels.metal_restore import (
+    device_class_restore_supported,
     resample_class_logits_argmax_metal,
     resample_device_logits_argmax,
 )
@@ -14,6 +18,22 @@ from nnunet_mlx.plans import ResamplingContract
 
 CONTRACT = ResamplingContract("resample_data_or_seg_to_shape", 1, 0, False)
 SPACING = (1.0, 1.0, 1.0)
+
+
+@pytest.mark.host
+@given(axis=st.integers(0, 2), slack=st.integers(0, 8))
+def test_resize_checks_coordinate_count_independently_of_volume(axis: int, slack: int) -> None:
+    """Admit a representable identity grid and check table length for the same resize target."""
+    limit = np.iinfo(np.int32).max
+    target = tuple(limit - slack if index == axis else 1 for index in range(3))
+    assert device_class_restore_supported(target, target, SPACING, SPACING, CONTRACT, classes=2)
+    if sum(target) > limit:
+        with pytest.raises(ContractError, match="coordinate table exceeds"):
+            device_class_restore_supported((1, 1, 1), target, SPACING, SPACING, CONTRACT, classes=2)
+    else:
+        assert device_class_restore_supported(
+            (1, 1, 1), target, SPACING, SPACING, CONTRACT, classes=2,
+        )
 
 
 def _device_channels_last(
@@ -74,3 +94,105 @@ def test_fused_restore_matches_materialized_reference_across_shapes(
     expected = _reference(logits, target_shape)
     assert np.array_equal(result, expected)
     assert device is not None and np.array_equal(device, expected)
+
+
+@pytest.mark.metal
+@settings(max_examples=16, deadline=None, derandomize=True)
+@given(
+    heads=st.sampled_from((2, 3, 33, 118)),
+    depth=st.integers(1, 5),
+    half=st.booleans(),
+    seed=st.integers(0, 1000),
+)
+def test_same_grid_preserves_subnormals_and_first_ties(
+    heads: int, depth: int, half: bool, seed: int,
+) -> None:
+    """Compare same-grid class selection across IEEE scores and both memory layouts."""
+    dtype = np.float16 if half else np.float32
+    smallest = np.nextafter(dtype(0), dtype(1))
+    maximum = np.finfo(dtype).max if half else np.float32(1e30)
+    scores = np.array([-maximum, -2, -smallest, -0.0, 0.0, smallest, 2, maximum], dtype=dtype)
+    logits = np.random.default_rng(seed).choice(scores, size=(heads, depth, 3, 7))
+    logits[:, 0, 0, 0] = 0
+    logits[-1, 0, 0, 0] = smallest
+    logits[:, 0, 0, 1] = -smallest
+    logits[:2, 0, 0, 1] = (-0.0, 0.0)
+    logits = logits[:, :, ::-1, :]
+    shape = (depth, 3, 7)
+    expected = np.asarray(np.argmax(logits, axis=0), dtype=np.uint16)
+    output = resample_class_logits_argmax_metal(logits, shape)
+    device = _device_channels_last(np.ascontiguousarray(logits), shape)
+    np.testing.assert_array_equal(output, expected, strict=True)
+    np.testing.assert_array_equal(device, expected, strict=True)
+
+
+@pytest.mark.host
+@settings(max_examples=10, deadline=None, derandomize=True)
+@given(bits=st.sampled_from((0x7c00, 0x7c01, 0x7e00, 0xfc00, 0xffff)), reverse=st.booleans())
+def test_fused_restore_rejects_nonfinite_half_scores(bits: int, reverse: bool) -> None:
+    """Reject either sign of infinity and varied NaNs near the end of a large score grid."""
+    words = np.zeros((2, 33, 65, 67), dtype=np.uint16)
+    words[-1, -1, -1, -1] = bits
+    values = words.view(np.float16)
+    if reverse:
+        values = values[:, :, ::-1, :]
+    with pytest.raises(ContractError, match="requires finite"):
+        resample_class_logits_argmax_metal(values, (33, 65, 67))
+
+
+@pytest.mark.metal
+@settings(max_examples=20, deadline=None, derandomize=True)
+@given(
+    axis=st.integers(0, 2),
+    width=st.integers(1, 3),
+    exponent=st.integers(0, 14),
+    earlier=st.integers(0, 7),
+    later=st.integers(8, 31),
+)
+def test_device_restoration_preserves_ties_between_shared_source_winners(
+    axis: int, width: int, exponent: int, earlier: int, later: int,
+) -> None:
+    """Expand both high-margin and near-tie regions of the same source volume."""
+    source_shape = tuple(4 if i == axis else width for i in range(3))
+    target_shape = (
+        20 if axis == 0 else width, 20 if axis == 1 else width, 20 if axis == 2 else width,
+    )
+    peak = np.float16(2**exponent)
+    minimum = np.nextafter(np.float16(0), np.float16(1))
+    logits = np.full((32, *source_shape), -peak, dtype=np.float16)
+    planes = np.moveaxis(logits, axis + 1, 1)
+    planes[later, :2] = peak
+    planes[earlier, 2:] = (np.array([0, np.nextafter(peak, np.float16(0))], dtype=np.float16)
+                           .reshape(2, 1, 1))
+    planes[later, 2:] = np.array([minimum, peak], dtype=np.float16).reshape(2, 1, 1)
+    assert np.all(np.argmax(logits, axis=0) == later)
+
+    # The stencil at index 16 gives the last plane weight 0.8.
+    expected = _reference(logits, target_shape)
+    assert np.all(np.take(expected, 16, axis=axis) == earlier)
+    restored = _device_channels_last(logits, target_shape)
+    np.testing.assert_array_equal(restored, expected, strict=True)
+
+
+@pytest.mark.metal
+@settings(max_examples=10, deadline=None, derandomize=True)
+@given(
+    bits=st.sampled_from((0x7c00, 0xfc00, 0x7c01, 0xfe00, 0xffff)),
+    expanded=st.booleans(),
+)
+def test_device_restoration_declines_nonfinite_half_scores(bits: int, expanded: bool) -> None:
+    """Reject infinities and NaNs before either half-precision device dispatch."""
+    words = np.zeros((16, 2, 3, 4), dtype=np.uint16)
+    words[-1, -1, -1, -1] = bits
+    target = (4, 6, 8) if expanded else (2, 3, 4)
+    assert _device_channels_last(words.view(np.float16), target) is None
+
+
+@pytest.mark.metal
+def test_device_restoration_retains_the_largest_uint16_label() -> None:
+    """A source winner with the same ID as the ambiguity marker still wins after resizing."""
+    logits = np.zeros((65536, 2, 1, 1), dtype=np.float16)
+    logits[-1] = 16.0
+    target = (10, 1, 1)
+    expected = np.full(target, 65535, dtype=np.uint16)
+    np.testing.assert_array_equal(_device_channels_last(logits, target), expected, strict=True)

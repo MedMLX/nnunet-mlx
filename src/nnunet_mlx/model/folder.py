@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -13,7 +13,12 @@ from nnunet_mlx.data.labels import LabelSemantics, parse_dataset_label_semantics
 from nnunet_mlx.errors import ContractError
 from nnunet_mlx.model import factory as model_factory
 from nnunet_mlx.model import metadata as model_metadata
-from nnunet_mlx.model.residency import CheckpointBackedFoldModel, FoldActivation
+from nnunet_mlx.model.residency import (
+    CheckpointBackedFoldModel,
+    CheckpointFileStamp,
+    FoldActivation,
+    checkpoint_file_stamp,
+)
 from nnunet_mlx.model.source_plans import normalize_inference_plans
 from nnunet_mlx.plans import PlansContract, read_json_object
 from nnunet_mlx.prediction.source import (
@@ -26,7 +31,6 @@ from nnunet_mlx.prediction.source import (
 )
 from nnunet_mlx.storage.checkpoint import (
     InferenceCheckpointState,
-    checkpoint_weights_signature,
     load_inference_checkpoint,
 )
 from nnunet_mlx.storage.imageio import resolve_image_reader
@@ -74,6 +78,10 @@ class CheckpointProvenance:
     fold: int | str
     checkpoint: str
     weights_signature: list[int]
+    # The file-instance stamp is deliberately omitted from to_payload().
+    local_weights_identity: tuple[int, int, int] | None = field(
+        default=None, repr=False, compare=False,
+    )
 
     def to_payload(self) -> dict[str, object]:
         """Serialize checkpoint fold, identity and file-change metadata."""
@@ -164,6 +172,8 @@ def load_model_bundle(
                 "checkpoint must be a native nnunet-mlx safetensors directory"
             )
         checkpoint = checkpoint.resolve()
+        weights_file = checkpoint / "weights.safetensors"
+        weights_before = _optional_weights_stamp(weights_file)
         state = load_inference_checkpoint(checkpoint, model=model)
         _validate_checkpoint_identity(
             state,
@@ -173,13 +183,17 @@ def load_model_bundle(
             source_profile=profile,
             precision=precision,
         )
+        if weights_before is None or _optional_weights_stamp(weights_file) != weights_before:
+            raise ContractError(f"fold {fold} checkpoint weights changed during validation")
+        size, mtime, device, inode, ctime = weights_before
         models.append(
             model
             if len(selected_folds) == 1
             else CheckpointBackedFoldModel(
                 model,
                 fold=fold,
-                checkpoint=checkpoint,
+                weights_file=weights_file,
+                validated_stamp=weights_before,
                 activation=activation,
             )
         )
@@ -188,7 +202,8 @@ def load_model_bundle(
             CheckpointProvenance(
                 fold=fold,
                 checkpoint=checkpoint_name,
-                weights_signature=checkpoint_weights_signature(checkpoint),
+                weights_signature=[size, mtime],
+                local_weights_identity=(device, inode, ctime),
             )
         )
         activation.fold = fold
@@ -226,6 +241,15 @@ def load_model_bundle(
         image_reader_writer=image_reader_writer,
         precision=precision,
     )
+
+
+def _optional_weights_stamp(weights_file: Path) -> CheckpointFileStamp | None:
+    """Collect a checkpoint stamp without replacing loader diagnostics."""
+    try:
+        return checkpoint_file_stamp(weights_file)
+    except OSError:
+        # Let load_inference_checkpoint retain its missing/malformed-file diagnostics.
+        return None
 
 
 def auto_detect_folds(model_folder: str | Path, *, checkpoint_name: str) -> tuple[int, ...]:

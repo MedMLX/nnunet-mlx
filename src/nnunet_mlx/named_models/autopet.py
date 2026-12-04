@@ -45,13 +45,9 @@ def run(
         step_fraction: Sliding-window step as a fraction of the patch, in (0, 1].
     """
     channels = input_channels(image_paths, CHANNELS)
-    images, _ = medmlx.check_request(
-        list(channels.values()), output_dir=output_dir, overwrite=overwrite,
-        use_mirroring=use_mirroring, step_fraction=step_fraction,
-    )
-    folder = model_folder("nnunet-autopet", weights_path)
     return medmlx.segment_case(
-        weights_path=folder, image_paths=images, output_dir=output_dir,
+        weights_path=lambda: model_folder("nnunet-autopet", weights_path),
+        image_paths=list(channels.values()), output_dir=output_dir,
         configuration="3d_fullres_resenc_bs80", overwrite=overwrite,
         grid_of="image_paths", use_mirroring=use_mirroring, step_fraction=step_fraction,
     )

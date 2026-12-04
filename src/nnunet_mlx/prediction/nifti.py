@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
-from importlib import import_module
 from typing import TYPE_CHECKING, cast
 
 import nibabel as nib
@@ -14,14 +13,8 @@ import numpy.typing as npt
 
 from nnunet_mlx.data.preprocessing import preprocess_raw_case
 from nnunet_mlx.errors import ContractError
-from nnunet_mlx.prediction.export import (
-    predict_same_grid_segmentation,
-    restore_device_segmentation,
-    restore_prediction,
-)
-from nnunet_mlx.prediction.inference import device_logits_to_host
-from nnunet_mlx.prediction.sliding_window import InputArray
-from nnunet_mlx.storage.imageio import label_dtype, resolve_image_reader
+from nnunet_mlx.prediction.export import infer_prediction, restore_inference
+from nnunet_mlx.storage.imageio import nifti_label_image, resolve_image_reader
 
 if TYPE_CHECKING:
     from nnunet_mlx.prediction.pipeline import ModelFolderPredictor
@@ -89,12 +82,10 @@ def _predict_nifti(
     # NibabelIOWithReorient canonicalizes voxel axes first. Both readers then feed
     # preprocessing a (C, Z, Y, X) array with spacing reversed to match, as imageio does.
     reorient = reader == "NibabelIOWithReorient"
-    orientations = vars(import_module("nibabel.orientations"))
-    orientation = cast(
-        "Callable[[object], npt.NDArray[np.float64]]", orientations["io_orientation"],
+    canonical = cast(
+        "Callable[[nib.Nifti1Image], nib.Nifti1Image]", vars(nib)["as_closest_canonical"],
     )
-    active = (image.as_reoriented(cast("Sequence[Sequence[int]]", orientation(affine)))
-              if reorient else image)
+    active = canonical(image) if reorient else image
     values = np.asanyarray(active.dataobj)
     if values.dtype.kind not in "iuf" or not np.isfinite(values).all():
         raise ContractError("in-memory NIfTI voxels must be finite real values in float32 range")
@@ -111,61 +102,33 @@ def _predict_nifti(
     properties: dict[str, object] = {"spacing": spacing}
     if return_probabilities:
         properties.update(_reader_geometry(image, active, reader))
+    reoriented_affine = active.affine if reorient else None
     prepared = preprocess_raw_case(data, properties, bundle.plans, prefer_mlx=True)
-    probabilities = None
-    if return_probabilities:
-        logits = runner.predict_logits_from_preprocessed_data(prepared.data)
-        restored = restore_prediction(
-            logits, prepared.properties, bundle.plans, bundle.semantics, return_probabilities=True,
-        )
-        segmentation, probabilities = restored.segmentation, restored.probabilities
-    else:
-        streamed = predict_same_grid_segmentation(
-            runner, prepared.data, prepared.properties, bundle.plans, bundle.semantics,
-        )
-        if streamed is not None:
-            segmentation = streamed.segmentation
-        else:
-            segmentation = _restored_ensemble_labels(predictor, prepared.data, prepared.properties)
-    labels = segmentation.transpose(2, 1, 0)
-    result = nib.Nifti1Image(labels.astype(label_dtype(labels), copy=False), active.affine)
-    if reorient:
-        ras = cast("Callable[[str], npt.NDArray[np.float64]]", orientations["axcodes2ornt"])
-        transform = cast(
-            "Callable[[npt.NDArray[np.float64], npt.NDArray[np.float64]], npt.NDArray[np.float64]]",
-            orientations["ornt_transform"],
-        )(ras("RAS"), orientation(affine))
-        result = result.as_reoriented(cast("Sequence[Sequence[int]]", transform))
+    del values, data, active
+    inference, _ = infer_prediction(
+        runner, prepared.data, prepared.properties, bundle.plans, bundle.semantics,
+        host_logits=return_probabilities,
+    )
+    properties = prepared.properties
+    del prepared
+    restored = restore_inference(
+        inference, properties, bundle.plans, bundle.semantics,
+        return_probabilities=return_probabilities,
+    )
+    del inference
+    result = nifti_label_image(restored.segmentation, affine, reoriented_affine=reoriented_affine)
     result_affine = result.affine
     if (result.shape != image.shape or result_affine is None
             or not np.allclose(result_affine, affine, rtol=0, atol=1e-5)):
         raise ContractError("in-memory prediction geometry differs from its NIfTI input")
     restored_labels = np.asanyarray(result.dataobj)
     result = nib.Nifti1Image(
-        restored_labels, affine, image.header.copy(), dtype=label_dtype(restored_labels),
+        restored_labels, affine, image.header.copy(), dtype=result.get_data_dtype(),
     )
     if return_probabilities:
-        prepared.properties.update(inputs=[], labels=deepcopy(bundle.dataset_json["labels"]),
-                                   regions_class_order=None)
-    return result, probabilities, prepared.properties
-
-
-def _restored_ensemble_labels(
-    predictor: ModelFolderPredictor,
-    data: InputArray,
-    properties: dict[str, object],
-) -> npt.NDArray[np.uint16]:
-    """Average folds and restore labels on Metal, or on the host when the kernel declines."""
-    bundle = predictor.bundle
-    logits = predictor.predictor.predict_device_logits_from_preprocessed_data(data)
-    restored = restore_device_segmentation(logits, properties, bundle.plans, bundle.semantics)
-    if restored is None:
-        host = device_logits_to_host(logits)
-        del logits
-        restored = restore_prediction(
-            host, properties, bundle.plans, bundle.semantics, return_probabilities=False,
-        )
-    return restored.segmentation
+        properties.update(inputs=[], labels=deepcopy(bundle.dataset_json["labels"]),
+                          regions_class_order=None)
+    return result, restored.probabilities, properties
 
 
 def _reader_geometry(

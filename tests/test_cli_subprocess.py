@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -130,6 +132,76 @@ def test_model_predict_subprocess_preserves_geometry_and_rejects_overwrite(
     assert rejected.returncode == 1
     assert rejected.stdout == ""
     assert json.loads(rejected.stderr)["error"]["message"]
+
+
+@pytest.mark.metal
+@pytest.mark.parametrize("refreshed", ["image", "weights"])
+def test_model_predict_folder_resumes_after_timestamp_preserving_refresh(
+    inference_model_folder: InferenceFolder, tmp_path: Path, refreshed: str,
+) -> None:
+    """Refresh a synthetic source without changing its size or mtime."""
+    from nnunet_mlx.runtime import import_mlx
+
+    nib = pytest.importorskip("nibabel")
+    mx, _ = import_mlx()
+    model = tmp_path / "model"
+    shutil.copytree(inference_model_folder["model_folder"], model)
+    plans_path, dataset_path = model / "plans.json", model / "dataset.json"
+    plans = json.loads(plans_path.read_text(encoding="utf-8"))
+    dataset = json.loads(dataset_path.read_text(encoding="utf-8"))
+    plans["image_reader_writer"], dataset["file_ending"] = "NibabelIO", ".nii"
+    plans_path.write_text(json.dumps(plans), encoding="utf-8")
+    dataset_path.write_text(json.dumps(dataset), encoding="utf-8")
+    checkpoint = model / "fold_0" / "checkpoint_final" / "weights.safetensors"
+    weights = mx.load(checkpoint, format="safetensors")
+    weights["seg0.weight"] = mx.zeros_like(weights["seg0.weight"])
+    weights["seg0.bias"] = mx.array([0.0, 1.0], dtype=mx.float32)
+    mx.save_safetensors(checkpoint, weights)
+
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    source = inputs / "case_0000.nii"
+    output = tmp_path / "outputs"
+    values = np.ones((8, 8, 8), dtype=np.float32)
+    affine = np.eye(4)
+    nib.save(nib.Nifti1Image(values, affine), source)
+    arguments = (
+        "model", "predict-folder", "--model-folder", str(model),
+        "--input-folder", str(inputs), "--output-folder", str(output),
+        "--disable-mirroring", "--continue-existing", "--json",
+    )
+
+    def check_prediction(*, generated: bool) -> None:
+        result = _run_cli(*arguments)
+        assert result.returncode == 0, result.stderr
+        payload = json.loads(result.stdout)
+        assert len(payload["predictions"]) == int(generated)
+        assert payload["skipped"] == ([] if generated else ["case"])
+
+    check_prediction(generated=True)
+    before = nib.load(output / "case.nii")
+    np.testing.assert_array_equal(before.affine, affine)
+    assert np.all(np.asarray(before.dataobj) == 1)
+    label = 1
+    if refreshed == "image":
+        target, replacement = source, tmp_path / "refreshed.nii"
+        affine[0, 3] = 16
+        nib.save(nib.Nifti1Image(values, affine), replacement)
+    else:
+        target, replacement = checkpoint, tmp_path / "refreshed.safetensors"
+        weights["seg0.bias"] = mx.array([1.0, 0.0], dtype=mx.float32)
+        mx.save_safetensors(replacement, weights)
+        label = 0
+    stat = target.stat()
+    os.utime(replacement, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    replacement.replace(target)
+    observed = target.stat()
+    assert (observed.st_size, observed.st_mtime_ns) == (stat.st_size, stat.st_mtime_ns)
+    check_prediction(generated=True)
+    after = nib.load(output / "case.nii")
+    np.testing.assert_array_equal(after.affine, affine)
+    assert np.all(np.asarray(after.dataobj) == label)
+    check_prediction(generated=False)
 
 
 @pytest.mark.oracle

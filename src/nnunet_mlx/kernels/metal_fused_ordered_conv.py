@@ -1,8 +1,9 @@
-"""Register-blocked ordered FP32 convolution for the TotalSegmentator CT profile.
+"""Register-blocked FP32 convolution for the source-order profiles.
 
 Derived from the Apache-2.0 metal_ordered_conv.py implementation at a01d237.
-Each output retains bias-first SIMD8 accumulation in ascending K8 chunks. Packing preserves float32
-values and writes positive-zero halos; logical network axes remain NDHWC.
+Each output retains bias-first accumulation in eight-product fragments, with
+one or eight input channels per block. Halos read as positive zero and logical
+network axes remain NDHWC.
 """
 
 from __future__ import annotations
@@ -80,8 +81,8 @@ _CONV_HEADER = r"""
 # Rows are output positions (b, z, y, x; x fastest) and columns are output
 # channels. Each simdgroup owns TM x TN 8x8 fragments and gathers its own A
 # operands straight from the packed NCDHW input: row r and reduction index
-# k = ch * KT + tap address values[rowbase(r) + offset(k)], so no im2col tile,
-# threadgroup staging or barriers are needed. Fragments stay in float2
+# k address values[rowbase(r) + offset(k)] without staging the input windows.
+# Fragments stay in float2
 # registers (simdgroup_matrix arrays spill) using MLX's 8x8 lane layout.
 # Every output keeps the original arithmetic: bias + 0 first, then one
 # simdgroup MMA per K8 chunk in ascending k, with the same zero-padded chunk
@@ -89,10 +90,11 @@ _CONV_HEADER = r"""
 _CONV_SOURCE = r"""
 constexpr int KT = KD * KH * KW;
 constexpr int K = C * KT;
-constexpr int CS = DP * HP * WP;
+constexpr uint CS = uint(DP) * HP * WP;
 constexpr int ROWS = B * OD * OH * OW;
 constexpr int CHUNKS = ((K + 31) / 32) * 4;
 constexpr int FULL_CHUNKS = K / 8;
+constexpr bool CACHE_OFFSETS = KT <= 64;
 uint lane = thread_index_in_simdgroup;
 uint sg = simdgroup_index_in_threadgroup;
 uint qid = lane / 4;
@@ -102,15 +104,24 @@ uint row0 = threadgroup_position_in_grid.y * (WM * TM * 8) + sg * (TM * 8);
 uint col0 = threadgroup_position_in_grid.z * (TN * 8);
 uint rowbase[TM];
 bool rowok[TM];
+int3 origins[TM];
+bool interior[TM];
 #pragma unroll
 for (int i = 0; i < TM; ++i) {
     uint row = row0 + i * 8 + fm;
     rowok[i] = row < ROWS;
     // Tail rows read a valid position; rows never mix in an MMA and are not stored.
     row = rowok[i] ? row : 0;
-    uint x = row % OW, y = (row / OW) % OH, z = (row / (OW * OH)) % OD;
+    int x = int(row % OW) * SW - PW;
+    int y = int((row / OW) % OH) * SH - PH;
+    int z = int((row / (OW * OH)) % OD) * SD - PD;
     uint b = row / (OW * OH * OD);
-    rowbase[i] = ((b * C * DP + z * SD) * HP + y * SH) * WP + x * SW;
+    rowbase[i] = ((b * C * DP + uint(z)) * HP + uint(y)) * WP + uint(x);
+    if constexpr (VIRTUAL_PADDING) {
+        origins[i] = int3(x, y, z);
+        interior[i] = x >= 0 && y >= 0 && z >= 0
+            && x + KW <= WP && y + KH <= HP && z + KD <= DP;
+    }
 }
 float2 acc[TM][TN];
 #pragma unroll
@@ -122,41 +133,58 @@ for (int j = 0; j < TN; ++j) {
     #pragma unroll
     for (int i = 0; i < TM; ++i) acc[i][j] = init;
 }
-auto offset_of = [](int k) -> uint {
-    uint ch = uint(k) / KT, tap = uint(k) % KT;
-    return ch * CS + (tap / (KH * KW)) * (HP * WP) + ((tap / KW) % KH) * WP + tap % KW;
+auto tap_offset = [](uint tap) -> uint {
+    return (tap / (KH * KW)) * (HP * WP) + ((tap / KW) % KH) * WP + tap % KW;
 };
-// Integer division by KT/KH/KW per chunk dominated the gather cost. Instead each
-// lane advances its two reduction offsets by 8 using per-tap tables: moving from
-// tap t to tap (t + 8) % KT adds the spatial delta plus any channel wraps.
-threadgroup int delta_table[KT];
-threadgroup ushort next_table[KT];
-{
+auto offset_of = [&](uint k) -> uint {
+    uint channel = (k / (CB * KT)) * CB + k % CB;
+    return channel * CS + tap_offset((k / CB) % KT);
+};
+auto sample = [&](uint row, uint offset, uint k) -> float {
+    if constexpr (VIRTUAL_PADDING) {
+        if (!interior[row]) {
+            uint tap = (k / CB) % KT;
+            int3 texel = origins[row] + int3(tap % KW, (tap / KW) % KH, tap / (KH * KW));
+            if (uint(texel.x) >= WP || uint(texel.y) >= HP || uint(texel.z) >= DP) return 0.0f;
+        }
+    }
+    return values[rowbase[row] + offset];
+};
+// Each eight-product fragment advances 8/CB taps without changing the channel
+// within its block. The small table covers all taps with at least 64 threads.
+threadgroup uint delta_table[CACHE_OFFSETS ? KT : 1];
+threadgroup ushort next_table[CACHE_OFFSETS ? KT : 1];
+if constexpr (CACHE_OFFSETS) {
     uint t = thread_position_in_threadgroup.x;
+    constexpr uint TAPS_PER_CHUNK = 8 / CB;
     if (t < uint(KT)) {
-        auto tap_offset = [](uint tap) -> int {
-            return int((tap / (KH * KW)) * (HP * WP) + ((tap / KW) % KH) * WP + tap % KW);
-        };
-        uint next = (t + 8) % KT;
-        delta_table[t] = int(((t + 8) / KT) * CS) + tap_offset(next) - tap_offset(t);
+        uint next = (t + TAPS_PER_CHUNK) % KT;
+        delta_table[t] = ((t + TAPS_PER_CHUNK) / KT) * CB * CS + tap_offset(next) - tap_offset(t);
         next_table[t] = ushort(next);
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 }
-threadgroup_barrier(mem_flags::mem_threadgroup);
 uint offset0 = offset_of(fn), offset1 = offset_of(fn + 1);
-uint tap0 = fn % KT, tap1 = (fn + 1) % KT;
+uint tap0 = (fn / CB) % KT, tap1 = ((fn + 1) / CB) % KT;
 for (int chunk = 0; chunk < CHUNKS; ++chunk) {
     int k0 = chunk * 8;
     float2 a[TM], w[TN];
     if (chunk < FULL_CHUNKS) {
-        uint o0 = offset0, o1 = offset1;
-        offset0 += delta_table[tap0];
-        offset1 += delta_table[tap1];
-        tap0 = next_table[tap0];
-        tap1 = next_table[tap1];
+        uint o0, o1;
+        if constexpr (CACHE_OFFSETS) {
+            o0 = offset0;
+            o1 = offset1;
+            offset0 += delta_table[tap0];
+            offset1 += delta_table[tap1];
+            tap0 = next_table[tap0];
+            tap1 = next_table[tap1];
+        } else {
+            o0 = offset_of(k0 + fn);
+            o1 = offset_of(k0 + fn + 1);
+        }
         #pragma unroll
         for (int i = 0; i < TM; ++i)
-            a[i] = float2(values[rowbase[i] + o0], values[rowbase[i] + o1]);
+            a[i] = float2(sample(i, o0, k0 + fn), sample(i, o1, k0 + fn + 1));
         #pragma unroll
         for (int j = 0; j < TN; ++j) {
             uint oc = col0 + j * 8 + fn;
@@ -170,8 +198,8 @@ for (int chunk = 0; chunk < CHUNKS; ++chunk) {
         uint o0 = offset_of(min(ka, K - 1)), o1 = offset_of(min(kb, K - 1));
         #pragma unroll
         for (int i = 0; i < TM; ++i)
-            a[i] = float2(ka < K ? values[rowbase[i] + o0] : 0.0f,
-                          kb < K ? values[rowbase[i] + o1] : 0.0f);
+            a[i] = float2(ka < K ? sample(i, o0, ka) : 0.0f,
+                          kb < K ? sample(i, o1, kb) : 0.0f);
         #pragma unroll
         for (int j = 0; j < TN; ++j) {
             uint oc = col0 + j * 8 + fn;
@@ -363,6 +391,18 @@ def padded_ordered_conv3d(
     return ordered_conv3d_from_packed(packed_values, weight, bias, stride)
 
 
+def ordered_conv3d(
+    values: array, weight: array, bias: array, stride: tuple[int, ...], padding: tuple[int, ...],
+    *, channel_block: int = 1,
+) -> array:
+    """Convolve NDHWC data with a virtual halo in the source channel-block order."""
+    import mlx.core as mx
+
+    return _ordered_convolution(
+        mx.transpose(values, (0, 4, 1, 2, 3)), weight, bias, stride, padding, channel_block,
+    )
+
+
 def ordered_conv3d_from_packed(
     packed_values: array, weight: array, bias: array, stride: tuple[int, ...],
 ) -> array:
@@ -373,14 +413,30 @@ def ordered_conv3d_from_packed(
     preconditions. A nonpositive output extent or fewer than two output positions
     raises ``ContractError``.
     """
+    return _ordered_convolution(packed_values, weight, bias, stride, (0, 0, 0), 1)
+
+
+def _ordered_convolution(
+    values: array, weight: array, bias: array, stride: tuple[int, ...],
+    padding: tuple[int, ...], channel_block: int,
+) -> array:
+    """Pack weights and dispatch the kernel with stored or virtual padding."""
     import mlx.core as mx
 
     from nnunet_mlx.errors import ContractError
 
-    batch, channels, dp, hp, wp = packed_values.shape
+    batch, channels, dp, hp, wp = values.shape
+    block = min(channels, channel_block)
+    if channel_block not in (1, 8) or channels % block:
+        raise ContractError("ordered convolution requires complete channel blocks of 1 or 8")
     outputs, kd, kh, kw, _ = weight.shape
     sd, sh, sw = stride
-    od, oh, ow = (dp - kd) // sd + 1, (hp - kh) // sh + 1, (wp - kw) // sw + 1
+    pd, ph, pw = padding
+    od, oh, ow = (
+        (dp + 2 * pd - kd) // sd + 1,
+        (hp + 2 * ph - kh) // sh + 1,
+        (wp + 2 * pw - kw) // sw + 1,
+    )
     if min(od, oh, ow) < 1 or batch * min(4, od) * oh * ow < 2:
         raise ContractError("ordered convolution requires at least two output positions")
     positions = batch * od * oh * ow
@@ -393,12 +449,14 @@ def ordered_conv3d_from_packed(
     dimensions = dict(
         FULL_OUTPUT=outputs % block_columns == 0,
         TM=row_fragments, TN=column_fragments, WM=simdgroups,
-        B=batch, DP=dp, HP=hp, WP=wp, C=channels, O=outputs,
+        B=batch, DP=dp, HP=hp, WP=wp, C=channels, O=outputs, CB=block,
+        VIRTUAL_PADDING=any(padding), PD=pd, PH=ph, PW=pw,
         KD=kd, KH=kh, KW=kw, SD=sd, SH=sh, SW=sw, OD=od, OH=oh, OW=ow,
     )
-    packed_weights = mx.reshape(mx.transpose(weight, (4, 1, 2, 3, 0)), (-1, outputs))
+    grouped = mx.reshape(weight, (outputs, kd, kh, kw, channels // block, block))
+    packed_weights = mx.reshape(mx.transpose(grouped, (4, 1, 2, 3, 5, 0)), (-1, outputs))
     return _conv_kernel()(
-        inputs=[packed_values, packed_weights, bias], template=list(dimensions.items()),
+        inputs=[values, packed_weights, bias], template=list(dimensions.items()),
         grid=(
             32 * simdgroups,
             (positions + block_rows - 1) // block_rows,

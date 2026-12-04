@@ -128,15 +128,15 @@ def convert_state_dict(
     *,
     allow_lesiontracer_auxiliary_head: bool = False,
 ) -> ConvertedState:
-    """Convert an upstream torch ``state_dict`` into MLX weights.
+    """Convert a Torch-layout ``state_dict`` into MLX weights.
 
     Source tensors are moved to the host and converted to float32 before the
     finiteness check and layout conversion. This is not a lossless conversion for
     every possible source dtype or value.
 
     Args:
-        state: Upstream parameter name to torch tensor (any object exposing
-            ``detach().cpu().numpy()``).
+        state: Upstream parameter name to a SafeTensors NumPy array or a Torch
+            tensor exposing ``detach().cpu().numpy()``.
         allow_lesiontracer_auxiliary_head: Drop ``decoder.organ_seg_layers.*`` instead
             of rejecting it. Each such head must have 11 output channels and match its
             ``decoder.seg_layers`` companion's remaining dimensions.
@@ -193,7 +193,9 @@ def load_converted_state(model: Module, state: ConvertedState) -> None:
 
 
 def _host_tensor(value: object, *, name: str) -> HostArray:
-    """Detach a source tensor and convert it to a host NumPy array."""
+    """Read an already decoded host tensor, or detach a legacy Torch tensor."""
+    if isinstance(value, np.ndarray):
+        return cast(HostArray, value.astype(np.float32, copy=False))
     detach = getattr(value, "detach", None)
     if not callable(detach):
         raise ContractError(f"nnU-Net parameter {name!r} is not a tensor")

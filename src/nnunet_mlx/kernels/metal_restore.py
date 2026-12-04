@@ -12,14 +12,11 @@ import numpy as np
 import numpy.typing as npt
 from medmlx_core.typing import MetalKernel
 
-from nnunet_mlx.data.resampling import separate_z_axis, validate_spacing
+from nnunet_mlx.data.resampling import plan_separate_axis, validate_spacing
 from nnunet_mlx.errors import ContractError
 from nnunet_mlx.kernels.metal_numeric import DOUBLE_SINGLE_HEADER
 from nnunet_mlx.plans import ResamplingContract
-from nnunet_mlx.prediction.restore import (
-    resample_class_logits_argmax,
-    resample_class_logits_argmax_parallel,
-)
+from nnunet_mlx.prediction.restore import resample_class_logits_argmax_parallel
 from nnunet_mlx.runtime import import_mlx
 
 type HostArray = npt.NDArray[np.generic]
@@ -30,10 +27,13 @@ if TYPE_CHECKING:
 
 _KERNEL_NAME = "nnunet_mlx_fused_restore_half_pixel_ds_v3"
 _MAXIMUM_FUSED_MAGNITUDE = float(np.finfo(np.float32).max) / 16
+_HALF_CHECK_BLOCK = 1 << 18
+_HALF_INFINITY_BITS = 0x7c00
+_CERTIFICATE_MAX_BITS = 0x7400  # 2**14 leaves room for rounding before the half store.
+_CERTIFICATE_MIN_CLASSES = 16
+_CERTIFICATE_MIN_EXPANSION = 4
 # This threshold includes cold compile and the small-workload crossover.
 MINIMUM_FUSED_CLASS_VOXELS = 500_000
-MINIMUM_PARALLEL_SEPARATE_Z_CLASSES = 8
-MINIMUM_PARALLEL_SEPARATE_Z_WORK = 4_000_000
 
 # SciPy uses float64 interpolation products.
 # Match that on Metal with double-single math.
@@ -96,39 +96,50 @@ _FUSED_ARGMAX_SOURCE = r"""
     int z1 = upper_indices[z_index];
     int y1 = upper_indices[y_index];
     int x1 = upper_indices[x_index];
+    long plane = long(source_y) * long(source_x);
+    long i000 = long(z0) * plane + long(y0) * source_x + x0;
+    long i001 = long(z0) * plane + long(y0) * source_x + x1;
+    long i010 = long(z0) * plane + long(y1) * source_x + x0;
+    long i011 = long(z0) * plane + long(y1) * source_x + x1;
+    long i100 = long(z1) * plane + long(y0) * source_x + x0;
+    long i101 = long(z1) * plane + long(y0) * source_x + x1;
+    long i110 = long(z1) * plane + long(y1) * source_x + x0;
+    long i111 = long(z1) * plane + long(y1) * source_x + x1;
+
+    if (CHECK_CERTIFICATES) {
+        ushort known = certificates[i000];
+        if (known != 65535 && certificates[i001] == known && certificates[i010] == known
+                && certificates[i011] == known && certificates[i100] == known
+                && certificates[i101] == known && certificates[i110] == known
+                && certificates[i111] == known) {
+            output[element] = known;
+            return;
+        }
+    }
+
     DoubleSingle wz0 = {lower_weights_high[z_index], lower_weights_low[z_index]};
     DoubleSingle wy0 = {lower_weights_high[y_index], lower_weights_low[y_index]};
     DoubleSingle wx0 = {lower_weights_high[x_index], lower_weights_low[x_index]};
     DoubleSingle wz1 = {upper_weights_high[z_index], upper_weights_low[z_index]};
     DoubleSingle wy1 = {upper_weights_high[y_index], upper_weights_low[y_index]};
     DoubleSingle wx1 = {upper_weights_high[x_index], upper_weights_low[x_index]};
-
-    long plane = long(source_y) * long(source_x);
     // Channel-first CXYZ logits, or channels-last XYZC logits kept on Metal.
     long channel_stride = CHANNELS_LAST ? 1 : long(source_z) * plane;
     long voxel_stride = CHANNELS_LAST ? long(classes) : 1;
-    long i000 = (long(z0) * plane + long(y0) * source_x + x0) * voxel_stride;
-    long i001 = (long(z0) * plane + long(y0) * source_x + x1) * voxel_stride;
-    long i010 = (long(z0) * plane + long(y1) * source_x + x0) * voxel_stride;
-    long i011 = (long(z0) * plane + long(y1) * source_x + x1) * voxel_stride;
-    long i100 = (long(z1) * plane + long(y0) * source_x + x0) * voxel_stride;
-    long i101 = (long(z1) * plane + long(y0) * source_x + x1) * voxel_stride;
-    long i110 = (long(z1) * plane + long(y1) * source_x + x0) * voxel_stride;
-    long i111 = (long(z1) * plane + long(y1) * source_x + x1) * voxel_stride;
 
     float best = -INFINITY;
     ushort label = 0;
     for (int channel = 0; channel < classes; ++channel) {
         long offset = long(channel) * channel_stride;
         DoubleSingle sum = {0.0f, 0.0f};
-        sum = ds_add(sum, weighted_value(logits[offset + i000], wz0, wy0, wx0));
-        sum = ds_add(sum, weighted_value(logits[offset + i001], wz0, wy0, wx1));
-        sum = ds_add(sum, weighted_value(logits[offset + i010], wz0, wy1, wx0));
-        sum = ds_add(sum, weighted_value(logits[offset + i011], wz0, wy1, wx1));
-        sum = ds_add(sum, weighted_value(logits[offset + i100], wz1, wy0, wx0));
-        sum = ds_add(sum, weighted_value(logits[offset + i101], wz1, wy0, wx1));
-        sum = ds_add(sum, weighted_value(logits[offset + i110], wz1, wy1, wx0));
-        sum = ds_add(sum, weighted_value(logits[offset + i111], wz1, wy1, wx1));
+        sum = ds_add(sum, weighted_value(logits[offset + i000 * voxel_stride], wz0, wy0, wx0));
+        sum = ds_add(sum, weighted_value(logits[offset + i001 * voxel_stride], wz0, wy0, wx1));
+        sum = ds_add(sum, weighted_value(logits[offset + i010 * voxel_stride], wz0, wy1, wx0));
+        sum = ds_add(sum, weighted_value(logits[offset + i011 * voxel_stride], wz0, wy1, wx1));
+        sum = ds_add(sum, weighted_value(logits[offset + i100 * voxel_stride], wz1, wy0, wx0));
+        sum = ds_add(sum, weighted_value(logits[offset + i101 * voxel_stride], wz1, wy0, wx1));
+        sum = ds_add(sum, weighted_value(logits[offset + i110 * voxel_stride], wz1, wy1, wx0));
+        sum = ds_add(sum, weighted_value(logits[offset + i111 * voxel_stride], wz1, wy1, wx1));
         float value = ROUND_TO_HALF ? ds_round_to_half(sum) : sum.high + sum.low;
         if (value > best) {
             best = value;
@@ -136,6 +147,43 @@ _FUSED_ARGMAX_SOURCE = r"""
         }
     }
     output[element] = label;
+"""
+
+_VOXEL_ARGMAX_SOURCE = r"""
+    uint voxel = thread_position_in_grid.x;
+    uint classes = uint(parameters[0]);
+    uint count = uint(parameters[1]);
+    if (voxel >= count) return;
+    ulong first = CHANNELS_LAST ? ulong(voxel) * classes : voxel;
+    ulong stride = CHANNELS_LAST ? 1 : count;
+    constexpr uint sign = ROUND_TO_HALF ? 0x8000u : 0x80000000u;
+    uint best = 0;
+    uint second = 0;
+    ushort winner = 0;
+    for (uint channel = 0; channel < classes; ++channel) {
+        ulong offset = first + channel * stride;
+        uint bits = uint(logits[offset]);
+        // Order finite IEEE scores by bits so float32 subnormals survive Metal comparison.
+        uint magnitude = bits & (sign - 1);
+        uint ordered = bits & sign ? sign - magnitude : sign + magnitude;
+        if (ordered > best) {
+            if (CERTIFY) second = best;
+            best = ordered;
+            winner = ushort(channel);
+        } else if (CERTIFY) {
+            second = max(second, ordered);
+        }
+    }
+    if (CERTIFY && half_score(best) - half_score(second) <= margin[0]) winner = 65535;
+    output[voxel] = winner;
+"""
+
+_HALF_SCORE_HEADER = r"""
+inline float half_score(uint ordered) {
+    constexpr uint sign = 0x8000;
+    ushort bits = ushort(ordered < sign ? sign | (sign - ordered) : ordered - sign);
+    return float(as_type<half>(bits));
+}
 """
 
 
@@ -178,18 +226,12 @@ def assess_fused_class_restore(
     if contract.function_name != "resample_data_or_seg_to_shape" or contract.order != 1:
         return FusedRestoreSupport(False, "fused restoration requires pinned order-1 resampling")
     _validate_index_range(values.shape, target_shape)
-    source_spacing = validate_spacing(current_spacing, name="current spacing")
-    target_spacing = validate_spacing(new_spacing, name="new spacing")
-    if tuple(int(value) for value in values.shape[1:]) != target_shape:
-        separate, _ = separate_z_axis(
-            source_spacing,
-            target_spacing,
-            force=contract.force_separate_z,
-            threshold=contract.separate_z_anisotropy_threshold,
-        )
-        if separate:
-            return FusedRestoreSupport(False, "fused restoration does not support separate-Z")
-    if _finite_magnitude(values) > _MAXIMUM_FUSED_MAGNITUDE:
+    if values.shape[1:] == target_shape:
+        validate_spacing(current_spacing, name="current spacing")
+        validate_spacing(new_spacing, name="new spacing")
+    elif plan_separate_axis(current_spacing, new_spacing, contract) is not None:
+        return FusedRestoreSupport(False, "fused restoration does not support separate-Z")
+    if not _within_fused_range(values):
         return FusedRestoreSupport(
             False, "fused restoration logits exceed the stable magnitude range"
         )
@@ -223,45 +265,8 @@ def resample_class_logits_argmax_optimized(
         and int(values.shape[0]) * math.prod(target_shape) >= MINIMUM_FUSED_CLASS_VOXELS
     ):
         return _run_metal_kernel(values, target_shape)
-    # The fused and plane-streaming kernels reproduce the spline resampler's
-    # coordinates. Torch-style plans require their own host interpolation grid.
-    if contract.function_name == "resample_torch_fornnunet":
-        return resample_class_logits_argmax(
-            logits, new_shape, current_spacing, new_spacing, contract,
-        )
-    separate_z, separate_axis = separate_z_axis(
-        validate_spacing(current_spacing, name="current spacing"),
-        validate_spacing(new_spacing, name="new spacing"),
-        force=contract.force_separate_z,
-            threshold=contract.separate_z_anisotropy_threshold,
-    )
-    parallel_work = (
-        0
-        if separate_axis is None
-        else (
-            int(values.shape[0])
-            * int(values.shape[separate_axis + 1])
-            * math.prod(target_shape[index] for index in range(3) if index != separate_axis)
-        )
-    )
-    if (
-        separate_z
-        and int(values.shape[0]) >= MINIMUM_PARALLEL_SEPARATE_Z_CLASSES
-        and parallel_work >= MINIMUM_PARALLEL_SEPARATE_Z_WORK
-    ):
-        return resample_class_logits_argmax_parallel(
-            values,
-            target_shape,
-            current_spacing,
-            new_spacing,
-            contract,
-        )
-    return resample_class_logits_argmax(
-        logits,
-        new_shape,
-        current_spacing,
-        new_spacing,
-        contract,
+    return resample_class_logits_argmax_parallel(
+        values, target_shape, current_spacing, new_spacing, contract, automatic=True,
     )
 
 
@@ -290,7 +295,7 @@ def resample_class_logits_argmax_metal(
         raise ContractError("fused restoration requires non-empty float32 or float16 CXYZ logits")
     if int(values.shape[0]) > np.iinfo(np.uint16).max + 1:
         raise ContractError("fused restoration exceeds the uint16 label range")
-    if _finite_magnitude(values) > _MAXIMUM_FUSED_MAGNITUDE:
+    if not _within_fused_range(values):
         raise ContractError("fused restoration logits exceed the stable magnitude range")
     _validate_index_range(values.shape, target_shape)
 
@@ -304,6 +309,9 @@ def _run_metal_kernel(
     """Launch after the caller has validated the fused-path contract."""
 
     mx, _ = import_mlx()
+    if any(stride < 0 for stride in values.strides):
+        # MLX's NumPy bridge rejects negative strides, including flipped NIfTI views.
+        values = np.ascontiguousarray(values)
     output = _launch(mx.array(values), int(values.shape[0]), target_shape, channels_last=False)
     mx.eval(output)
     return np.ascontiguousarray(np.asarray(output, dtype=np.uint16))
@@ -320,20 +328,17 @@ def device_class_restore_supported(
     spatial shapes need only argmax, regardless of the interpolation policy.
     """
     target = _target_shape(new_shape)
-    if len(source_shape) != 3 or classes < 1 or classes > np.iinfo(np.uint16).max + 1:
+    if (
+        len(source_shape) != 3 or any(width < 1 for width in source_shape)
+        or not 1 <= classes <= np.iinfo(np.uint16).max + 1
+    ):
         return False
     _validate_index_range((classes, *source_shape), target)
     if tuple(source_shape) == target:
         return True
     if contract.function_name != "resample_data_or_seg_to_shape" or contract.order != 1:
         return False
-    separate, _ = separate_z_axis(
-        validate_spacing(current_spacing, name="current spacing"),
-        validate_spacing(new_spacing, name="new spacing"),
-        force=contract.force_separate_z,
-        threshold=contract.separate_z_anisotropy_threshold,
-    )
-    return not separate
+    return plan_separate_axis(current_spacing, new_spacing, contract) is None
 
 
 def resample_device_logits_argmax(
@@ -345,14 +350,9 @@ def resample_device_logits_argmax(
 ) -> npt.NDArray[np.uint16] | None:
     """Restore labels from Metal-resident channels-last ``(X,Y,Z,C)`` float32/16 logits.
 
-    Returns ``None`` for unsupported dtype, non-scalar rank other than four, class
-    count, magnitude, or resampling policy so the caller can use host restoration.
-    A scalar lacks a channel dimension and is not admitted. It does not apply the host-transfer
-    performance threshold. Equal source and target shapes need
-    no resampling, so identity interpolation reduces to first-maximum argmax
-    without checking the resampling policy or spacing. The caller must supply
-    a nonempty array and has already rejected non-finite logits. Float16 logits
-    are rounded to float16 after interpolation, as on the host.
+    Returns ``None`` when the score type, extent, range, or resampling policy
+    requires host restoration. Equal spatial shapes use first-maximum argmax.
+    Changed-shape FP16 scores are rounded back to FP16 before class selection.
     """
     import mlx.core as core
 
@@ -368,34 +368,59 @@ def resample_device_logits_argmax(
     if not device_class_restore_supported(source_shape, target_shape, current_spacing,
                                           new_spacing, contract, classes=classes):
         return None
-    stable = mx.all(core.abs(logits) <= _MAXIMUM_FUSED_MAGNITUDE)
-    mx.eval(stable)
-    if not bool(stable.item()):
+    certificate_margin = 0.0
+    if logits.dtype == mx.float16:
+        score_words = logits.view(mx.uint16)
+        magnitude = cast("int", mx.max(mx.bitwise_and(score_words, 0x7fff)).item())
+        if magnitude >= _HALF_INFINITY_BITS:
+            return None
+        source_size = math.prod(source_shape)
+        if (
+            magnitude <= _CERTIFICATE_MAX_BITS
+            and classes >= _CERTIFICATE_MIN_CLASSES
+            and math.prod(target_shape) >= _CERTIFICATE_MIN_EXPANSION * source_size
+        ):
+            # A shared winner with this lead survives interpolation and half rounding.
+            # See docs/invariants.md for the error budget.
+            certificate_margin = max(1.0, float(np.uint16(magnitude).view(np.float16))) / 128
+    elif not bool(mx.all(core.abs(logits) <= _MAXIMUM_FUSED_MAGNITUDE).item()):
         return None
-    output = _launch(logits, classes, target_shape, channels_last=True)
+    output = _launch(
+        logits, classes, target_shape, channels_last=True, certificate_margin=certificate_margin,
+    )
     mx.eval(output)
     return np.ascontiguousarray(np.asarray(output, dtype=np.uint16))
 
 
 def _launch(
     logits: array, classes: int, target_shape: tuple[int, int, int], *, channels_last: bool,
+    certificate_margin: float = 0.0,
 ) -> array:
     """Launch fused class-logit resampling and label reduction for the target grid."""
     mx, _ = import_mlx()
-    round_to_half = logits.dtype == mx.float16
     source_shape = cast(
         "tuple[int, int, int]",
         tuple(int(value) for value in (logits.shape[:3] if channels_last else logits.shape[1:])),
     )
-    output_size = int(np.prod(target_shape, dtype=np.int64))
+    if source_shape == target_shape:
+        return _voxel_argmax(logits, source_shape, classes, channels_last=channels_last)
+    output_size = math.prod(target_shape)
     coordinate_arrays, offsets = _coordinate_metadata(source_shape, target_shape)
     parameters = mx.array(
         [classes, *source_shape, *target_shape, output_size, *offsets],
         dtype=mx.int32,
     )
-    return _metal_kernel()(
-        inputs=[logits, parameters, *(mx.array(item) for item in coordinate_arrays)],
-        template=[("CHANNELS_LAST", channels_last), ("ROUND_TO_HALF", round_to_half)],
+    certificates = parameters
+    if certificate_margin:
+        certificates = _voxel_argmax(
+            logits, source_shape, classes, channels_last=channels_last, margin=certificate_margin,
+        )
+    return _fused_kernel()(
+        inputs=[logits, parameters, *(mx.array(item) for item in coordinate_arrays), certificates],
+        template=[
+            ("CHANNELS_LAST", channels_last), ("ROUND_TO_HALF", logits.dtype == mx.float16),
+            ("CHECK_CERTIFICATES", bool(certificate_margin)),
+        ],
         grid=(output_size, 1, 1),
         threadgroup=(min(_THREADGROUP_SIZE, output_size), 1, 1),
         output_shapes=[target_shape],
@@ -403,19 +428,62 @@ def _launch(
     )[0]
 
 
-def _finite_magnitude(values: HostArray) -> float:
-    """Require finite float32 logits and return their maximum absolute magnitude."""
-    float_values = np.asarray(values, dtype=np.float32)
-    minimum = float(float_values.min())
-    maximum = float(float_values.max())
+def _voxel_argmax(
+    logits: array, shape: tuple[int, int, int], classes: int,
+    *, channels_last: bool, margin: float = 0.0,
+) -> array:
+    """Select source labels, marking insufficient leads with the maximum uint16."""
+    mx, _ = import_mlx()
+    half = logits.dtype == mx.float16
+    count = math.prod(shape)
+    return _voxel_argmax_kernel()(
+        inputs=[
+            logits.view(mx.uint16 if half else mx.uint32),
+            mx.array([classes, count], dtype=mx.int32), mx.array([margin], dtype=mx.float32),
+        ],
+        template=[
+            ("CHANNELS_LAST", channels_last), ("ROUND_TO_HALF", half), ("CERTIFY", bool(margin)),
+        ],
+        grid=(count, 1, 1), threadgroup=(min(_THREADGROUP_SIZE, count), 1, 1),
+        output_shapes=[shape], output_dtypes=[mx.uint16],
+    )[0]
+
+
+def _within_fused_range(values: HostArray) -> bool:
+    """Reject nonfinite scores and check the magnitude bound for interpolation."""
+    if values.dtype == np.float16:
+        # Every finite binary16 score fits the bound. Test its exponent without
+        # widening the volume or materializing a volume-sized validity mask.
+        with np.nditer(
+            values.view(np.uint16), flags=("buffered", "external_loop"),
+            op_flags=("readonly",), buffersize=_HALF_CHECK_BLOCK,
+        ) as blocks:
+            if any(
+                np.bitwise_and(block, np.uint16(0x7fff)).max() >= _HALF_INFINITY_BITS
+                for block in blocks
+            ):
+                raise ContractError("fused restoration requires finite float32 logits")
+        return True
+    float_scores = np.asarray(values, dtype=np.float32)
+    minimum, maximum = float(float_scores.min()), float(float_scores.max())
     if not math.isfinite(minimum) or not math.isfinite(maximum):
         raise ContractError("fused restoration requires finite float32 logits")
-    return max(abs(minimum), abs(maximum))
+    return max(abs(minimum), abs(maximum)) <= _MAXIMUM_FUSED_MAGNITUDE
 
 
 @lru_cache(maxsize=1)
-def _metal_kernel() -> MetalKernel:
-    """Build the fused class restoration and argmax Metal kernel."""
+def _voxel_argmax_kernel() -> MetalKernel:
+    """Build the ordered score scan used for same-grid labels and certificates."""
+    mx, _ = import_mlx()
+    return mx.fast.metal_kernel(
+        name="nnunet_mlx_voxel_argmax", input_names=["logits", "parameters", "margin"],
+        output_names=["output"], header=_HALF_SCORE_HEADER, source=_VOXEL_ARGMAX_SOURCE,
+    )
+
+
+@lru_cache(maxsize=1)
+def _fused_kernel() -> MetalKernel:
+    """Build the fused class interpolation and argmax Metal kernel."""
     mx, _ = import_mlx()
     return mx.fast.metal_kernel(
         name=_KERNEL_NAME,
@@ -428,6 +496,7 @@ def _metal_kernel() -> MetalKernel:
             "lower_weights_low",
             "upper_weights_high",
             "upper_weights_low",
+            "certificates",
         ],
         output_names=["output"],
         header=_DOUBLE_SINGLE_HEADER,
@@ -492,9 +561,9 @@ def _validate_index_range(source_shape: Sequence[int], target_shape: tuple[int, 
     """Reject restoration dimensions and index products outside int32 limits."""
     limit = np.iinfo(np.int32).max
     dimensions = tuple(int(value) for value in source_shape)
-    target_plane = target_shape[1] * target_shape[2]
-    target_volume = target_shape[0] * target_plane
     if any(value > limit for value in (*dimensions, *target_shape)):
         raise ContractError("fused restoration dimensions exceed the int32 kernel range")
-    if target_plane > limit or target_volume > limit:
+    if math.prod(target_shape) > limit:
         raise ContractError("fused restoration target volume exceeds the int32 kernel range")
+    if dimensions[1:] != target_shape and sum(target_shape) > limit:
+        raise ContractError("fused restoration coordinate table exceeds the int32 kernel range")

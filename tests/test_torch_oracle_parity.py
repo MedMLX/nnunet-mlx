@@ -5,7 +5,10 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 
+import numpy as np
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from nnunet_reference.oracle.fixtures import plan_configuration_fixture
 from nnunet_reference.oracle.inference import (
     run_configuration_ensemble_parity,
@@ -232,15 +235,49 @@ def test_segmentation_resampling_matches_pinned_nnunet_oracle(
 @pytest.mark.parametrize(
     "labels_or_regions", [1, [1, 2, 3], (1, 2), [(1, 2), 3]]
 )
+@settings(max_examples=16, deadline=None, derandomize=True)
+@given(seed=st.integers(0, 4095))
+@example(seed=1702)
 def test_remove_largest_component_matches_pinned_nnunet_oracle(
-    labels_or_regions: int | tuple[int, ...] | list[int | tuple[int, ...]],
+    labels_or_regions: int | tuple[int, ...] | list[int | tuple[int, ...]], seed: int,
 ) -> None:
     """Compare largest-component filtering with the pinned nnU-Net oracle."""
     pytest.importorskip("nnunetv2.postprocessing.remove_connected_components")
     pytest.importorskip("acvl_utils.morphology.morphology_helper")
     assert run_remove_largest_component_parity(
-        seed=1702, labels_or_regions=labels_or_regions
+        seed=seed, labels_or_regions=labels_or_regions
     ).passed
+
+
+@settings(max_examples=18, deadline=None, derandomize=True)
+@given(
+    size=st.integers(2, 8),
+    padding=st.tuples(*(st.integers(0, 5) for _ in range(3))),
+    reverse=st.booleans(),
+)
+def test_component_crop_preserves_ties_and_nonselected_labels(
+    size: int, padding: tuple[int, int, int], reverse: bool,
+) -> None:
+    """Keep tied diagonal components, including groups with repeated label IDs."""
+    from nnunet_mlx.prediction.postprocessing import (
+        remove_all_but_largest_component_from_segmentation,
+    )
+
+    local = np.zeros((size + 1, size + 1, 9), dtype=np.uint16)
+    indices = np.arange(size)
+    local[indices, indices, 0] = 1
+    local[indices, indices, 4] = 1 + indices % 2
+    local[0, 0, 8] = 2
+    local[-1, -1, -1] = 3
+    labels = np.pad(local, tuple((before, before + 2) for before in padding))
+    expected = labels.copy()
+    expected[padding[0], padding[1], padding[2] + 8] = 9
+    if reverse:
+        labels, expected = labels[:, ::-1, :], expected[:, ::-1, :]
+    actual = remove_all_but_largest_component_from_segmentation(
+        labels, ((1, 2), 2, 1, (2, 1)), background_label=9,
+    )
+    np.testing.assert_array_equal(actual, expected, strict=True)
 
 
 def test_postprocessing_pkl_matches_pinned_nnunet_oracle(tmp_path: Path) -> None:
