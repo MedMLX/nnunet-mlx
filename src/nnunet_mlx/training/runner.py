@@ -133,13 +133,16 @@ def train_model(
     resume: bool = False,
     initialize_from: str | Path | None = None,
     progress: Callable[[Mapping[str, object]], None] | None = None,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> Path:
     """Train on Metal and return the final inference checkpoint directory.
 
     Pass a prepared dataset or its folder, and a total epoch target that
     includes completed epochs when resuming.
-    A new run can start from a compatible checkpoint in a model folder.
+    A new run can start from a compatible checkpoint or model folder.
     The progress callback receives the metrics after each epoch is committed.
+    When ``stop_requested`` returns true before or after an epoch, training
+    stops cleanly after the last committed epoch.
     """
     overrides = dict(options or {})
     if unknown := overrides.keys() - TrainingOverrides.__optional_keys__:
@@ -160,7 +163,14 @@ def train_model(
             if not (destination / "training.json").is_file():
                 raise ContractError(f"no training run to resume at {destination}")
             _lock_run(run_lock, destination)
-            return _resume_training(destination, data, epochs, overrides, progress)
+            return _resume_training(
+                destination,
+                data,
+                epochs,
+                overrides,
+                progress,
+                stop_requested=stop_requested,
+            )
 
         if destination.exists():
             raise ContractError(f"training destination exists: {destination}. Use --resume")
@@ -215,8 +225,17 @@ def train_model(
             save_training_state(fold_folder / _CHECKPOINT, model, optimizer, [], run_id=run_id)
 
         return _run_epochs(
-            destination, data, settings, target, model, optimizer, [], progress,
-            run_id=run_id, initialize=initialize,
+            destination,
+            data,
+            settings,
+            target,
+            model,
+            optimizer,
+            [],
+            progress,
+            run_id=run_id,
+            initialize=initialize,
+            stop_requested=stop_requested,
         )
 
 
@@ -301,15 +320,34 @@ def _initialize_weights(checkpoint: Path, model: Network, data: PreparedDataset)
     """Require the source plans and output channel semantics for a warm start."""
     from mlx import core as mx
 
+    from nnunet_mlx.model.folder import auto_detect_folds, resolve_fold_checkpoint
+    from nnunet_mlx.storage.radnn_checkpoint import (
+        read_radnn_checkpoint,
+        read_radnn_checkpoint_metadata,
+    )
+    from nnunet_mlx.storage.weights import convert_state_dict, load_converted_state
+
     checkpoint = checkpoint.resolve()
-    folder = checkpoint.parent.parent
+    if (checkpoint / "plans.json").is_file() and (checkpoint / "dataset.json").is_file():
+        folder = checkpoint
+        candidate_fold = folder / f"fold_{data.fold}"
+        if candidate_fold.is_dir():
+            checkpoint, kind = resolve_fold_checkpoint(candidate_fold, "checkpoint_final")
+        else:
+            first_fold = auto_detect_folds(folder, checkpoint_name="checkpoint_final")[0]
+            checkpoint, kind = resolve_fold_checkpoint(
+                folder / f"fold_{first_fold}", "checkpoint_final"
+            )
+    else:
+        folder = checkpoint.parent.parent
+        kind = "radnn" if checkpoint.is_file() and checkpoint.suffix == ".safetensors" else "mlx"
+
     source_dataset = read_json_object(folder / "dataset.json")
     semantics = parse_dataset_label_semantics(source_dataset)
     if replace(semantics, ignore_label=data.semantics.ignore_label) != data.semantics:
         raise ContractError("initialization checkpoint labels do not match the prepared dataset")
 
-    def validate_topology(state: InferenceCheckpointState) -> None:
-        config = state.identity.configuration
+    def validate_configuration(config: str, spatial_dims: int | None = None) -> None:
         source_plans = PlansContract.from_payload(
             read_json_object(folder / "plans.json"), configuration=config
         )
@@ -319,12 +357,31 @@ def _initialize_weights(checkpoint: Path, model: Network, data: PreparedDataset)
             input_channels=model_input_channel_count(source_dataset, source_plans, semantics),
             output_channels=semantics.output_channels,
         )
-        if spec != model.spec or state.spatial_dims != model.spec.spatial_dims:
+        if spec != model.spec or (
+            spatial_dims is not None and spatial_dims != model.spec.spatial_dims
+        ):
             raise ContractError(
                 "initialization checkpoint topology does not match the prepared plans"
             )
 
-    load_inference_checkpoint(checkpoint, model=model, validate_state=validate_topology)
+    if kind == "radnn":
+        meta = read_radnn_checkpoint_metadata(checkpoint)
+        init_args = parse_mapping(meta.get("init_args"), name="checkpoint init_args")
+        validate_configuration(parse_string(init_args.get("configuration"), name="configuration"))
+        raw = read_radnn_checkpoint(checkpoint)
+        network_weights = parse_mapping(raw.get("network_weights"), name="network_weights")
+        converted = convert_state_dict(network_weights)
+        try:
+            load_converted_state(model, converted)
+        except ValueError as error:
+            raise ContractError(
+                f"initialization checkpoint weights do not match the network: {error}"
+            ) from error
+    else:
+        def validate_topology(state: InferenceCheckpointState) -> None:
+            validate_configuration(state.identity.configuration, state.spatial_dims)
+
+        load_inference_checkpoint(checkpoint, model=model, validate_state=validate_topology)
     # AdamW initializes its moments from the parameter dtype.
     model.set_dtype(mx.float32)
 
@@ -335,6 +392,8 @@ def _resume_training(
     epochs: int | None,
     overrides: Mapping[str, object],
     progress: Callable[[Mapping[str, object]], None] | None,
+    *,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> Path:
     from nnunet_mlx.training.checkpoint import load_training_state, write_training_json
 
@@ -372,7 +431,16 @@ def _resume_training(
     if target != run["target_epochs"]:
         write_training_json(run_path, run | {"target_epochs": target})
     return _run_epochs(
-        destination, data, settings, target, model, optimizer, history, progress, run_id=run_id,
+        destination,
+        data,
+        settings,
+        target,
+        model,
+        optimizer,
+        history,
+        progress,
+        run_id=run_id,
+        stop_requested=stop_requested,
     )
 
 
@@ -388,6 +456,7 @@ def _run_epochs(
     *,
     run_id: str | None,
     initialize: Callable[[Path], None] | None = None,
+    stop_requested: Callable[[], bool] | None = None,
 ) -> Path:
     from nnunet_mlx.training.checkpoint import (
         export_checkpoint,
@@ -463,6 +532,8 @@ def _run_epochs(
         batch_dice=data.plans.configuration.batch_dice,
     )
     for epoch in range(len(history) + 1, target + 1):
+        if stop_requested is not None and stop_requested():
+            break
         metrics = _run_epoch(epoch, target, settings, sampler, step, model, data)
         score = selection_score(metrics)
         if isinstance(score, float) and score > best:
@@ -475,7 +546,11 @@ def _run_epochs(
         write_training_json(metrics_path, history)
         if progress is not None:
             progress(metrics)
-    return publish(target, "checkpoint_final")
+        if stop_requested is not None and stop_requested():
+            break
+    if history:
+        return publish(len(history), "checkpoint_final")
+    return fold / "checkpoint_final"
 
 
 def _run_epoch(

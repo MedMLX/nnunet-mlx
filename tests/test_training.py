@@ -6,7 +6,7 @@ import json
 import math
 from importlib import import_module
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import numpy.typing as npt
@@ -517,3 +517,118 @@ def _write_dataset(folder: Path) -> None:
         signal = (0.2 + rng.normal(0.0, 0.025, shape) + 1.5 * label).astype(np.float32)
         nibabel.save(Nifti1Image(signal, affine), folder / "imagesTr" / f"case{index}_0000.nii.gz")
         nibabel.save(Nifti1Image(label, affine), folder / "labelsTr" / f"case{index}.nii.gz")
+
+
+def test_hosted_folder_train_stop_resume_warm_start_and_predict(tmp_path: Path) -> None:
+    """Train, stop after epoch 1, resume to epoch 2, warm-start, and segment via ``nnunet``."""
+    from medmlx_core.errors import InvalidInputError
+
+    from nnunet_mlx.named_models import folder as nnunet_folder
+
+    raw = tmp_path / "raw"
+    _write_dataset(raw)
+    model_dir = tmp_path / "run" / "model"
+    work_dir = tmp_path / "run" / "work"
+    split: dict[str, object] = {
+        "mode": "explicit",
+        "training_case_ids": ["case0", "case1", "case2"],
+        "validation_case_ids": ["case3"],
+    }
+
+    def noop(**_fields: object) -> None:
+        pass
+
+    with pytest.raises(InvalidInputError, match="device='mlx'"):
+        nnunet_folder.train(
+            dataset_dir=raw,
+            model_dir=model_dir,
+            work_dir=work_dir,
+            device="cpu",
+            split=split,
+            epochs=1,
+            progress=noop,
+            stop_requested=lambda: False,
+        )
+
+    reports: list[dict[str, object]] = []
+    should_stop = False
+
+    def record_progress(**fields: object) -> None:
+        nonlocal should_stop
+        reports.append(dict(fields))
+        if fields.get("epoch") == 1:
+            should_stop = True
+
+    stopped = nnunet_folder.train(
+        dataset_dir=raw,
+        model_dir=model_dir,
+        work_dir=work_dir,
+        device="mlx",
+        split=split,
+        epochs=2,
+        progress=record_progress,
+        stop_requested=lambda: should_stop,
+        configuration="2d",
+        steps_per_epoch=1,
+        validate_every=1,
+    )
+    assert stopped["status"] == "stopped"
+    assert stopped["folds"] == [0]
+    assert stopped["epochs_completed"] == {"0": 1}
+    assert any(row.get("stage") == "training" and row.get("epoch") == 1 for row in reports)
+    # Exported checkpoints must be real directories, not symlinks into work_dir.
+    final_dir = model_dir / "fold_0" / "checkpoint_final"
+    assert final_dir.is_dir() and not final_dir.is_symlink()
+
+    # Resume finishes epoch 2 without re-preparing the dataset.
+    resumed_reports: list[dict[str, object]] = []
+
+    def record_resumed(**fields: object) -> None:
+        resumed_reports.append(dict(fields))
+
+    completed = nnunet_folder.train(
+        dataset_dir=raw,
+        model_dir=model_dir,
+        work_dir=work_dir,
+        device="mlx",
+        split=split,
+        epochs=2,
+        progress=record_resumed,
+        stop_requested=lambda: False,
+        resume=True,
+        configuration="2d",
+        steps_per_epoch=1,
+        validate_every=1,
+    )
+    assert completed["status"] == "completed"
+    assert completed["epochs_completed"] == {"0": 2}
+    assert any(row.get("stage") == "preparing" for row in resumed_reports)
+    assert not any(row.get("stage") == "preprocessing" for row in resumed_reports)
+
+    # Inference works directly on the exported MLX model_dir.
+    prediction = nnunet_folder.run(
+        weights_path=model_dir,
+        image_path=raw / "imagesTr" / "case3_0000.nii.gz",
+        output_dir=tmp_path / "pred",
+        use_mirroring=False,
+    )
+    assert Path(prediction["outputs"]["mask"]).is_file()
+    assert cast(dict[str, object], prediction["details"])["configuration"] == "2d"
+
+    # Warm start accepts the trained model_dir directly.
+    warm = nnunet_folder.train(
+        dataset_dir=raw,
+        model_dir=tmp_path / "warm" / "model",
+        work_dir=tmp_path / "warm" / "work",
+        device="mlx",
+        split=split,
+        epochs=1,
+        progress=noop,
+        stop_requested=lambda: False,
+        initial_model_path=model_dir,
+        configuration="2d",
+        steps_per_epoch=1,
+        validate_every=1,
+    )
+    assert warm["status"] == "completed"
+    assert warm["epochs_completed"] == {"0": 1}

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
+from typing import Literal
 
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.files import PathLike
@@ -18,11 +19,12 @@ MODEL = {
     "readiness": READINESS,
     "run": "nnunet_mlx.named_models.folder:run",
     "cohort": "nnunet_mlx.named_models.folder:load_model",
+    "train": "nnunet_mlx.named_models.folder:train",
     "requires_weights": True,
     "setup_supported": False,
     "summary": (
         "Segment a single- or multi-channel volume using a local native MLX or v1 "
-        "SafeTensors nnU-Net model folder."
+        "SafeTensors nnU-Net model folder, or train a new model on Apple Silicon."
     ),
 }
 
@@ -149,4 +151,64 @@ def load_model(
             step_fraction=step_fraction,
             use_mirroring=use_mirroring,
         )
+    )
+
+
+def train(
+    *,
+    dataset_dir: PathLike,
+    model_dir: PathLike,
+    work_dir: PathLike,
+    device: str,
+    split: Mapping[str, object],
+    epochs: int,
+    progress: Callable[..., None],
+    stop_requested: Callable[[], bool],
+    initial_model_path: PathLike | None = None,
+    resume: bool = False,
+    configuration: Literal["2d", "3d_fullres"] = "3d_fullres",
+    steps_per_epoch: int = 250,
+    batch_size: int | None = None,
+    learning_rate: float = 1e-3,
+    validate_every: int = 5,
+    seed: int = 0,
+    precision: Literal["float32", "bfloat16"] = "float32",
+    recompute: bool = False,
+    recompute_stages: int = 0,
+    augment: bool = True,
+    spatial_augment: bool = False,
+    focus_label: int | None = None,
+    best_label: int | None = None,
+    cosine_lr: bool = False,
+    compile_step: bool = True,
+) -> dict[str, object]:
+    """Train a 2-D or 3-D nnU-Net model natively on Apple Silicon Metal."""
+    from nnunet_mlx.training.medmlx import train_folder
+
+    return train_folder(
+        dataset_dir=dataset_dir,
+        model_dir=model_dir,
+        work_dir=work_dir,
+        device=device,
+        split=split,
+        epochs=epochs,
+        progress=progress,
+        stop_requested=stop_requested,
+        initial_model_path=initial_model_path,
+        resume=resume,
+        configuration=configuration,
+        steps_per_epoch=steps_per_epoch,
+        batch_size=batch_size,
+        learning_rate=learning_rate,
+        validate_every=validate_every,
+        seed=seed,
+        precision=precision,
+        recompute=recompute,
+        recompute_stages=recompute_stages,
+        augment=augment,
+        spatial_augment=spatial_augment,
+        focus_label=focus_label,
+        best_label=best_label,
+        cosine_lr=cosine_lr,
+        compile_step=compile_step,
     )
