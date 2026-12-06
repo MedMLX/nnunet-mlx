@@ -231,3 +231,116 @@ def test_radnn_checkpoint_converts_native_logits_and_masks(
     with pytest.raises(ContractError, match="weights do not match the network"):
         upstream.convert_trained_model(source, wrong_destination, checkpoint_name=_CHECKPOINT)
     assert not wrong_destination.exists()
+
+
+@pytest.mark.metal
+@pytest.mark.oracle
+def test_load_model_bundle_reads_radnn_safetensors_in_place(
+    tmp_path: Path,
+    tiny_two_class_spec: PlainConvUNetSpec,
+    tiny_model_plans: dict[str, object],
+    tiny_model_dataset: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("dynamic_network_architectures")
+    from nnunet_mlx.model.folder import auto_detect_folds, load_model_bundle
+    from nnunet_mlx.runtime import import_mlx
+
+    monkeypatch.setattr(upstream, "_read_legacy_checkpoint", _no_legacy_reader)
+    plans = tiny_model_plans
+    configurations = cast(dict[str, object], plans["configurations"])
+    base = cast(dict[str, object], configurations["base"])
+    architecture = cast(dict[str, object], base["architecture"])
+    cast(dict[str, object], architecture["arch_kwargs"])["n_stages"] = 2
+
+    torch_models = [build_torch_plain_conv_unet(tiny_two_class_spec, seed=771 + i) for i in (0, 1)]
+    source = tmp_path / "radnn"
+    source.mkdir()
+    (source / "plans.json").write_text(json.dumps(plans), encoding="utf-8")
+    (source / "dataset.json").write_text(json.dumps(tiny_model_dataset), encoding="utf-8")
+    for fold, torch_model in enumerate(torch_models):
+        weights: dict[str, Weight] = {
+            key: cast(Weight, tensor.detach().cpu().numpy())
+            for key, tensor in torch_model.state_dict().items()
+            if "all_modules" not in key and not key.startswith("decoder.encoder.")
+        }
+        _write_checkpoint(source / f"fold_{fold}" / _CHECKPOINT, weights, fold=fold)
+
+    bundle = load_model_bundle(source)
+    assert bundle.plans.configuration.name == "3d_fullres"
+    assert bundle.folds == (0, 1)
+    assert bundle.mirroring_axes == (0, 2)
+
+    mx, _ = import_mlx()
+    values = np.random.default_rng(19).standard_normal((1, 1, 8, 8, 8), dtype=np.float32)
+    mlx_input = mx.array(np.moveaxis(values, 1, -1))
+    with torch.inference_mode():
+        expected = [
+            cast(npt.NDArray[np.float32], model(torch.from_numpy(values)).numpy())
+            for model in torch_models
+        ]
+    # Run fold 0, fold 1, and fold 0 again to exercise multi-fold in-place reload.
+    for index in (0, 1, 0):
+        actual = np.moveaxis(host_array(bundle.models[index](mlx_input)), -1, 1)
+        np.testing.assert_allclose(actual, expected[index], rtol=1e-5, atol=1e-5)
+        np.testing.assert_array_equal(actual.argmax(axis=1), expected[index].argmax(axis=1))
+
+    # End-to-end generic runner and cohort on the unconverted v1 SafeTensors folder.
+    from nnunet_mlx.named_models import folder as folder_runner
+
+    nib = import_module("nibabel")
+    case_path = tmp_path / "case_0000.nii.gz"
+    nib.save(nib.Nifti1Image(values[0, 0], np.eye(4)), case_path)
+    single = folder_runner.run(
+        weights_path=source,
+        image_path=case_path,
+        output_dir=tmp_path / "direct_out",
+        use_mirroring=False,
+    )
+    assert single["artifacts"]["mask"].get("grid_of") == "image_path"
+    assert cast(dict[str, object], single["details"])["configuration"] == "3d_fullres"
+    assert cast(dict[str, object], single["details"])["folds"] == [0, 1]
+    with folder_runner.load_model(weights_path=source, use_mirroring=False) as loaded:
+        cohort = loaded.run(image_paths=[case_path], output_dir=tmp_path / "cohort_out")
+    assert cohort["artifacts"]["mask"].get("grid_of") == "image_paths.0"
+    np.testing.assert_array_equal(
+        np.asarray(nib.load(single["outputs"]["mask"]).dataobj),
+        np.asarray(nib.load(cohort["outputs"]["mask"]).dataobj),
+    )
+
+    # Mutating a validated checkpoint on disk must fail on the next fold switch.
+    fold_1_file = source / "fold_1" / _CHECKPOINT
+    _write_checkpoint(
+        fold_1_file,
+        {
+            key: cast(Weight, tensor.detach().cpu().numpy())
+            for key, tensor in torch_models[0].state_dict().items()
+            if "all_modules" not in key and not key.startswith("decoder.encoder.")
+        },
+        fold=1,
+    )
+    with pytest.raises(ContractError, match="changed after bundle validation"):
+        bundle.models[1](mlx_input)
+
+    # fold_all fallback when no numeric fold exists.
+    all_only = tmp_path / "all_only"
+    _write_checkpoint(
+        all_only / "fold_all" / _CHECKPOINT,
+        {"w": np.ones((1,), dtype=np.float32)},
+    )
+    assert auto_detect_folds(all_only, checkpoint_name="checkpoint_final") == ("all",)
+
+    # Reject ambiguous fold containing both MLX directory and SafeTensors file.
+    (source / "fold_0" / "checkpoint_final").mkdir()
+    with pytest.raises(ContractError, match="keep only one"):
+        load_model_bundle(source)
+    (source / "fold_0" / "checkpoint_final").rmdir()
+
+    # Reject mixed formats across folds.
+    converted = tmp_path / "converted"
+    upstream.convert_trained_model(source, converted, folds=(0,), checkpoint_name=_CHECKPOINT)
+    (source / "fold_0" / _CHECKPOINT).unlink()
+    (converted / "fold_0" / "checkpoint_final").rename(source / "fold_0" / "checkpoint_final")
+    with pytest.raises(ContractError, match="cannot mix MLX and SafeTensors"):
+        load_model_bundle(source)

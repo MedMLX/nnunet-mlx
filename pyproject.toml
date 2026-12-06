@@ -85,6 +85,7 @@ MedMLX = "https://github.com/MedMLX/medmlx"
 nnunet-mlx = "nnunet_mlx.cli:main"
 
 [project.entry-points."medmlx.models"]
+nnunet = "nnunet_mlx.named_models.folder:MODEL"
 nnunet-pancreas = "nnunet_mlx.named_models.pancreas:MODEL"
 nnunet-brats2021 = "nnunet_mlx.named_models.brats:MODEL"
 mrsegmentator = "nnunet_mlx.named_models.mrsegmentator:MODEL"

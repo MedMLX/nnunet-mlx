@@ -28,6 +28,7 @@ from nnunet_reference.runner_network import build_network
 from nnunet_mlx import medmlx
 from nnunet_mlx.model.factory import build_model_from_plans
 from nnunet_mlx.model.folder import load_model_bundle
+from nnunet_mlx.named_models import folder as folder_runner
 from nnunet_mlx.named_models import liver, siam
 from nnunet_mlx.plans import PlansContract
 from nnunet_mlx.prediction import export, pipeline
@@ -902,3 +903,40 @@ def test_network_matches_recorded_upstream_logits(
         rtol=1e-4,
         atol=1e-4,
     )
+
+
+def test_folder_runner_and_cohort_handle_single_and_multichannel_inputs(
+    tmp_path: Path,
+    case: tuple[Path, Path],
+) -> None:
+    """Run the generic ``nnunet`` folder runner and cohort with auto-detected configuration."""
+    model_folder, source = case
+    single_out = tmp_path / "single"
+    single = folder_runner.run(
+        weights_path=str(model_folder),
+        image_path=str(source),
+        output_dir=str(single_out),
+    )
+    validate_outputs(single)
+    assert single["artifacts"]["mask"].get("grid_of") == "image_path"
+    assert cast(dict[str, object], single["details"])["configuration"] == "3d_fullres"
+
+    list_out = tmp_path / "list"
+    with folder_runner.load_model(weights_path=str(model_folder)) as loaded:
+        listed = loaded.run(image_paths=[str(source)], output_dir=str(list_out))
+    validate_outputs(listed)
+    assert listed["artifacts"]["mask"].get("grid_of") == "image_paths.0"
+    np.testing.assert_array_equal(
+        np.asarray(nib.load(single["outputs"]["mask"]).dataobj),
+        np.asarray(nib.load(listed["outputs"]["mask"]).dataobj),
+    )
+
+    with pytest.raises(InvalidInputError, match="exactly one of image_path and image_paths"):
+        folder_runner.run(weights_path=str(model_folder), output_dir=str(tmp_path / "none"))
+    with pytest.raises(InvalidInputError, match="exactly one of image_path and image_paths"):
+        folder_runner.run(
+            weights_path=str(model_folder),
+            image_path=str(source),
+            image_paths=[str(source)],
+            output_dir=str(tmp_path / "both"),
+        )

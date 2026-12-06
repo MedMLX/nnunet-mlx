@@ -93,6 +93,49 @@ def _validate_dropped_aliases(references: dict[str, str]) -> None:
                 raise ContractError(f"conflicting RadNN layer alias {name!r}")
 
 
+def _read_state_root(file: _TensorFile) -> dict[str, object]:
+    metadata = file.metadata() or {}
+    if (
+        metadata.get("format") != json.dumps("nnunetv2-checkpoint")
+        or metadata.get("format_version") != "1"
+    ):
+        raise ContractError("expected a RadNN v1 nnunetv2-checkpoint SafeTensors file")
+    state = file.get_slice(_JSON_STATE)
+    shape = state.get_shape()
+    if state.get_dtype() != "U8" or len(shape) != 1 or shape[0] > _MAX_STATE_BYTES:
+        raise ContractError("expected a RadNN uint8 JSON state vector of at most 16 MiB")
+    encoded = file.get_tensor(_JSON_STATE)
+    if not isinstance(encoded, np.ndarray):
+        raise ContractError("RadNN state tensor did not load as a NumPy array")
+    raw: object = json.loads(
+        encoded.tobytes().decode("utf-8"), object_pairs_hook=_unique_object
+    )
+    root = parse_mapping(raw, name="RadNN checkpoint state")
+    axes = root.get("inference_allowed_mirroring_axes")
+    if isinstance(axes, dict):
+        sequence = parse_mapping(
+            cast(dict[object, object], axes), name="RadNN mirroring axes"
+        )
+        if sequence.get("$type") != "tuple":
+            raise ContractError("RadNN mirroring axes must be a tuple or array")
+        root["inference_allowed_mirroring_axes"] = parse_sequence(
+            sequence.get("items"), name="RadNN mirroring axes items"
+        )
+    return root
+
+
+def read_radnn_checkpoint_metadata(source: Path) -> dict[str, object]:
+    """Read only the JSON state vector of a RadNN v1 SafeTensors checkpoint."""
+    try:
+        handle = cast(AbstractContextManager[_TensorFile], safe_open(source, framework="numpy"))
+        with handle as file:
+            return _read_state_root(file)
+    except (
+        SafetensorError, OSError, OverflowError, UnicodeDecodeError, json.JSONDecodeError,
+    ) as error:
+        raise ContractError(f"cannot read RadNN SafeTensors {source}: {error}") from error
+
+
 def read_radnn_checkpoint(source: Path) -> dict[str, object]:
     """Use only SafeTensors and JSON, never Torch or a generic object decoder.
 
@@ -103,33 +146,7 @@ def read_radnn_checkpoint(source: Path) -> dict[str, object]:
     try:
         handle = cast(AbstractContextManager[_TensorFile], safe_open(source, framework="numpy"))
         with handle as file:
-            metadata = file.metadata() or {}
-            if (
-                metadata.get("format") != json.dumps("nnunetv2-checkpoint")
-                or metadata.get("format_version") != "1"
-            ):
-                raise ContractError("expected a RadNN v1 nnunetv2-checkpoint SafeTensors file")
-            state = file.get_slice(_JSON_STATE)
-            shape = state.get_shape()
-            if state.get_dtype() != "U8" or len(shape) != 1 or shape[0] > _MAX_STATE_BYTES:
-                raise ContractError("expected a RadNN uint8 JSON state vector of at most 16 MiB")
-            encoded = file.get_tensor(_JSON_STATE)
-            if not isinstance(encoded, np.ndarray):
-                raise ContractError("RadNN state tensor did not load as a NumPy array")
-            raw: object = json.loads(
-                encoded.tobytes().decode("utf-8"), object_pairs_hook=_unique_object
-            )
-            root = parse_mapping(raw, name="RadNN checkpoint state")
-            axes = root.get("inference_allowed_mirroring_axes")
-            if isinstance(axes, dict):
-                sequence = parse_mapping(
-                    cast(dict[object, object], axes), name="RadNN mirroring axes"
-                )
-                if sequence.get("$type") != "tuple":
-                    raise ContractError("RadNN mirroring axes must be a tuple or array")
-                root["inference_allowed_mirroring_axes"] = parse_sequence(
-                    sequence.get("items"), name="RadNN mirroring axes items"
-                )
+            root = _read_state_root(file)
             root["network_weights"] = _read_weights(file, root.get("network_weights"))
             return root
     except (

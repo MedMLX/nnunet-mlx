@@ -7,14 +7,18 @@ before another fold activates. This module does not provide thread safety.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple, Protocol
+from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 from medmlx_core.typing import ArrayTree
 
 from nnunet_mlx.errors import ContractError
 from nnunet_mlx.runtime import import_mlx
+
+if TYPE_CHECKING:
+    from mlx.core import array
 
 
 class ResidentModel[I, O, S](Protocol):
@@ -34,7 +38,9 @@ class ResidentModel[I, O, S](Protocol):
         """Run the resident network on its input."""
         ...
 
-    def load_weights(self, file_or_weights: str, /, *, strict: bool) -> object:
+    def load_weights(
+        self, file_or_weights: str | list[tuple[str, array]], /, *, strict: bool
+    ) -> object:
         """Load named weights into the resident network."""
         ...
 
@@ -85,6 +91,7 @@ class CheckpointBackedFoldModel[I, O, S]:
         weights_file: Path,
         validated_stamp: CheckpointFileStamp,
         activation: FoldActivation,
+        loader: Callable[[ResidentModel[I, O, S], Path], None] | None = None,
     ) -> None:
         """Bind a fold and its file metadata to the shared resident network."""
         self._model = model
@@ -92,6 +99,7 @@ class CheckpointBackedFoldModel[I, O, S]:
         self._weights_file = weights_file
         self._validated_stamp = validated_stamp
         self._activation = activation
+        self._loader = load_fold_weights if loader is None else loader
 
     @property
     def spec(self) -> S:
@@ -116,7 +124,7 @@ class CheckpointBackedFoldModel[I, O, S]:
         # Loading, evaluating or checking weights can fail after mutating the network.
         # Never let the previous fold take the fast path after a failed switch.
         self._activation.fold = None
-        load_fold_weights(self._model, self._weights_file)
+        self._loader(self._model, self._weights_file)
         self._require_unchanged_weights()
         self._activation.fold = self.fold
 
@@ -138,4 +146,19 @@ def load_fold_weights[I, O, S](model: ResidentModel[I, O, S], weights_file: Path
     """Load ``weights_file`` into ``model`` (``strict=True``) and materialize the parameters."""
     mx, _ = import_mlx()
     model.load_weights(str(weights_file), strict=True)
+    mx.eval(model.parameters())
+
+
+def load_radnn_fold_weights[I, O, S](model: ResidentModel[I, O, S], weights_file: Path) -> None:
+    """Convert and load a v1 SafeTensors checkpoint directly into ``model``."""
+    from nnunet_mlx.contracts import parse_mapping
+    from nnunet_mlx.storage.radnn_checkpoint import read_radnn_checkpoint
+    from nnunet_mlx.storage.weights import convert_state_dict
+
+    mx, _ = import_mlx()
+    raw = read_radnn_checkpoint(weights_file)
+    network_weights = parse_mapping(raw.get("network_weights"), name="network_weights")
+    converted = convert_state_dict(network_weights)
+    weights = [(key, mx.array(value)) for key, value in converted.weights.items()]
+    model.load_weights(weights, strict=True)
     mx.eval(model.parameters())

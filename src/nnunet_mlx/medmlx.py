@@ -213,11 +213,12 @@ def run(
             Filenames are unrestricted apart from the NIfTI ending.
         output_dir: Directory for the outputs; created if missing.
         overwrite: Replace existing outputs; input/output aliases are always refused.
-        configuration: Plans configuration; defaults to ``3d_fullres``.
+        configuration: Plans configuration; when omitted, read from the first
+            selected fold's checkpoint metadata.
         folds: Folds to ensemble; ``None`` discovers every numeric fold with the
-            checkpoint. An explicit ``["all"]`` selects ``fold_all``.
-        checkpoint_name: MLX checkpoint directory inside each fold; defaults to
-            ``checkpoint_final``.
+            checkpoint, or ``["all"]`` when only ``fold_all`` is present.
+        checkpoint_name: Checkpoint directory or v1 SafeTensors stem inside each
+            fold; defaults to ``checkpoint_final``.
         source_profile: Compatibility profile; defaults to the nnU-Net v2.8.1 profile.
         precision: ``fast-fp32`` (default), or ``source-fp32`` to run MLX kernels
             on Metal in the pinned PyTorch CPU float32 operation order (only for
@@ -316,7 +317,16 @@ def segment_case(
                 f"MedMLX nnU-Net runs write NIfTI; dataset.json file_ending is {file_ending!r}"
             )
     if configuration is None:
-        configuration = "3d_fullres"
+        from nnunet_mlx.model.folder import detect_configuration
+
+        with _reported_as("asset"):
+            configuration = (
+                prepared.bundle.plans.configuration.name
+                if prepared is not None
+                else detect_configuration(
+                    folder, folds=selected_folds, checkpoint_name=checkpoint_name
+                )
+            )
     if source_profile is None:
         source_profile = DEFAULT_INFERENCE_SOURCE_PROFILE
     output = Path(output_dir).expanduser()
@@ -428,8 +438,17 @@ def _source_signature(
 ) -> tuple[tuple[str, int, int, int, int, int], ...]:
     """Detect ordinary model/configuration edits without reading or hashing weights."""
     paths = [folder / "plans.json", folder / "dataset.json"]
-    for checkpoint in sorted(folder.glob(f"fold_*/{checkpoint_name}")):
-        paths.extend((checkpoint / "state.json", checkpoint / "weights.safetensors"))
+    for fold_dir in sorted(folder.glob("fold_*")):
+        if not fold_dir.is_dir():
+            continue
+        mlx_dir = fold_dir / checkpoint_name
+        radnn_file = fold_dir / f"{checkpoint_name}.safetensors"
+        if mlx_dir.is_dir():
+            paths.extend((mlx_dir / "state.json", mlx_dir / "weights.safetensors"))
+        elif mlx_dir.is_file() and mlx_dir.suffix.lower() == ".safetensors":
+            paths.append(mlx_dir)
+        if radnn_file != mlx_dir and radnn_file.is_file():
+            paths.append(radnn_file)
     result: list[tuple[str, int, int, int, int, int]] = []
     for path in paths:
         try:
@@ -468,31 +487,47 @@ class NnUNetModel:
     """
 
     def __init__(
-        self, *, weights_path: PathLike, configuration: str = "3d_fullres",
+        self, *, weights_path: PathLike, configuration: str | None = None,
         folds: Sequence[int | str] | None = None, checkpoint_name: str = "checkpoint_final",
         source_profile: str | None = None, precision: str = "fast-fp32",
         step_fraction: float = 0.5, use_mirroring: bool = True,
     ) -> None:
         """Load and bind the selected model once; cases are supplied to :meth:`run`."""
-        from nnunet_mlx.model.folder import load_model_bundle
+        from nnunet_mlx.model.folder import detect_configuration, load_model_bundle
+        from nnunet_mlx.model.metadata import validate_folds
         from nnunet_mlx.prediction.pipeline import ModelFolderPredictor
         from nnunet_mlx.prediction.source import DEFAULT_INFERENCE_SOURCE_PROFILE
         from nnunet_mlx.runtime import import_mlx, runtime_info
 
-        self._options = _Preparation(
-            Path(weights_path).expanduser().absolute(), configuration,
-            None if folds is None else tuple(folds), checkpoint_name,
-            DEFAULT_INFERENCE_SOURCE_PROFILE if source_profile is None else source_profile,
-            precision, step_fraction, use_mirroring,
+        folder = Path(weights_path).expanduser().absolute()
+        resolved_profile = (
+            DEFAULT_INFERENCE_SOURCE_PROFILE if source_profile is None else source_profile
         )
-        options = self._options
         with _reported_as("input"):
             if Path(checkpoint_name).name != checkpoint_name or checkpoint_name in {".", ".."}:
-                raise ContractError("checkpoint_name must name a checkpoint directory")
+                raise ContractError("checkpoint_name must name a checkpoint directory or file")
+            selected_folds = (
+                None
+                if folds is None
+                else validate_folds(cast(Sequence[int | str], parse_sequence(folds, name="folds")))
+            )
             parse_boolean(use_mirroring, name="use_mirroring")
             step = parse_number(step_fraction, name="step_fraction")
             if not 0 < step <= 1:
                 raise ContractError("step_fraction must be in (0, 1]")
+        with _reported_as("asset"):
+            resolved_configuration = (
+                detect_configuration(
+                    folder, folds=selected_folds, checkpoint_name=checkpoint_name
+                )
+                if configuration is None
+                else configuration
+            )
+        self._options = _Preparation(
+            folder, resolved_configuration, selected_folds, checkpoint_name,
+            resolved_profile, precision, step_fraction, use_mirroring,
+        )
+        options = self._options
         with _reported_as("dependency"):
             runtime_info()
             mx, _ = import_mlx()
@@ -500,7 +535,7 @@ class NnUNetModel:
         with _reported_as("asset"):
             self._signature = _source_signature(options.folder, checkpoint_name)
             bundle = load_model_bundle(
-                options.folder, configuration=configuration, folds=options.folds,
+                options.folder, configuration=options.configuration, folds=options.folds,
                 checkpoint_name=checkpoint_name, source_profile=options.source_profile,
                 precision=precision,
             )
@@ -562,7 +597,7 @@ class NnUNetModel:
 
 
 def load_model(
-    *, weights_path: PathLike, configuration: str = "3d_fullres",
+    *, weights_path: PathLike, configuration: str | None = None,
     folds: Sequence[int | str] | None = None, checkpoint_name: str = "checkpoint_final",
     source_profile: str | None = None, precision: str = "fast-fp32", step_fraction: float = 0.5,
     use_mirroring: bool = True,
