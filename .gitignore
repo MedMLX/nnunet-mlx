@@ -38,4 +38,3 @@ htmlcov/
 *.npy
 *.npz
 !tests/fixtures/**/*.npz
-.gitnexus/
