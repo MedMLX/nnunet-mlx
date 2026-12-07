@@ -19,58 +19,15 @@ MLX 0.32.5, not guaranteed by its API, so the dispatch in
 
 from __future__ import annotations
 
-from functools import lru_cache
 from typing import TYPE_CHECKING
 
-from medmlx_core.typing import MetalKernel
+from medmlx_core.small_channel_conv import small_channel_conv3d
 
 from nnunet_mlx.errors import ContractError
 from nnunet_mlx.runtime import import_mlx
 
 if TYPE_CHECKING:
     from mlx.core import array
-
-_SOURCE = r"""
-    uint voxel = thread_position_in_grid.x;
-    if (voxel >= B * D * H * W) return;    // dispatchThreads may over-provision
-    int x = int(voxel % W);
-    int y = int((voxel / W) % H);
-    int z = int((voxel / (W * H)) % D);
-    uint plane = (voxel / (W * H * D)) * D;
-    float taps[27];
-    for (int kd = 0; kd < 3; ++kd) {
-        int d = z + kd - 1;
-        for (int kh = 0; kh < 3; ++kh) {
-            int h = y + kh - 1;
-            for (int kw = 0; kw < 3; ++kw) {
-                int w = x + kw - 1;
-                bool inside = d >= 0 && d < D && h >= 0 && h < H && w >= 0 && w < W;
-                taps[(kd * 3 + kh) * 3 + kw] =
-                    inside ? values[((plane + uint(d)) * H + uint(h)) * W + uint(w)] : 0.0f;
-            }
-        }
-    }
-    for (uint c = 0; c < O; ++c) {
-        float sum = 0.0f;
-        for (int tap = 0; tap < 27; ++tap) {
-            sum = metal::fma(taps[tap], weights[c * 27 + tap], sum);
-        }
-        result[voxel * O + c] = sum;
-    }
-"""
-
-
-@lru_cache(maxsize=1)
-def _kernel() -> MetalKernel:
-    """Build the single-channel 3x3x3 convolution kernel."""
-    mx, _ = import_mlx()
-    return mx.fast.metal_kernel(
-        name="nnunet_single_channel_conv3d",
-        input_names=["values", "weights"],
-        output_names=["result"],
-        source=_SOURCE,
-        compile_options={"math_mode": "safe"},
-    )
 
 
 def single_channel_conv3d(values: array, weight: array) -> array:
@@ -86,13 +43,4 @@ def single_channel_conv3d(values: array, weight: array) -> array:
         )
     if values.dtype != mx.float32 or weight.dtype != mx.float32:
         raise ContractError("single-channel convolution requires float32 values and weight")
-    batch, depth, height, width, _ = values.shape
-    outputs = weight.shape[0]
-    return _kernel()(
-        inputs=[values, weight],
-        template=[("B", batch), ("D", depth), ("H", height), ("W", width), ("O", outputs)],
-        grid=(values.size, 1, 1),
-        threadgroup=(256, 1, 1),
-        output_shapes=[(batch, depth, height, width, outputs)],
-        output_dtypes=[mx.float32],
-    )[0]
+    return small_channel_conv3d(values, weight, layout="ndhwc", mx=mx)

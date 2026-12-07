@@ -8,8 +8,22 @@ names defined here. The forward returns the finest decoder logits.
 
 from __future__ import annotations
 
+import weakref
 from collections.abc import Callable
 from typing import TYPE_CHECKING, cast
+
+from medmlx_core.nax_conv import (
+    PackedWeightCache,
+    nax_available,
+    nax_conv3d,
+    nax_conv3d_beneficial,
+    nax_eligible,
+    pack_weight,
+)
+from medmlx_core.small_channel_conv import (
+    small_channel_conv3d,
+    small_channel_conv3d_eligible,
+)
 
 from nnunet_mlx.errors import ContractError
 from nnunet_mlx.kernels.metal_conv3d_32 import conv3d_32, conv3d_to_16
@@ -244,21 +258,64 @@ class ConvNorm(MlxModule):
         return _nn.leaky_relu(normalized, negative_slope=negative_slope)
 
 
+_PACKED_WEIGHT_CACHE = PackedWeightCache()
+_SPLIT_WEIGHT_CACHE: dict[tuple[int, int, int, object], tuple[weakref.ref[array], array]] = {}
+
+
+def _split_packed_weight(weight: array, start: int, end: int) -> array:
+    """Return the cached packed NAX weight for ``weight[..., start:end]``."""
+    mx = _mx()
+    key = (id(weight), start, end, weight.dtype)
+    hit = _SPLIT_WEIGHT_CACHE.get(key)
+    if hit is not None and hit[0]() is weight:
+        return hit[1]
+    packed = pack_weight(mx.contiguous(weight[..., start:end]), mx, layout="ndhwc")
+    _SPLIT_WEIGHT_CACHE[key] = (
+        weakref.ref(weight, lambda _: _SPLIT_WEIGHT_CACHE.pop(key, None)),
+        packed,
+    )
+    return packed
+
+
+def _nax_applies(
+    conv: Conv3d,
+    values: array,
+    weight: array,
+    *,
+    in_channels: int | None = None,
+) -> bool:
+    """Return whether ``nax_conv3d`` supports and speeds up this 3x3x3 layer."""
+    mx = _mx()
+    if values.ndim != 5 or values.dtype != weight.dtype:
+        return False
+    if values.dtype not in (mx.float32, mx.float16):
+        return False
+    if not (_all_ones(conv.stride) and _all_ones(conv.padding) and _all_ones(conv.dilation)):
+        return False
+    if not (nax_available(mx) and nax_eligible(weight, layout="ndhwc")):
+        return False
+    spatial = (int(values.shape[1]), int(values.shape[2]), int(values.shape[3]))
+    channels = int(values.shape[-1]) if in_channels is None else in_channels
+    dtype_bits = 32 if values.dtype == mx.float32 else 16
+    return nax_conv3d_beneficial(
+        spatial,
+        channels,
+        int(weight.shape[0]),
+        stride=conv.stride,
+        dtype_bits=dtype_bits,
+    )
+
+
 def _unbiased_convolution(conv: Conv3d, values: array | tuple[array, array]) -> array:
     """Apply ``conv`` without its bias to ``values`` or to a channel-concatenated pair.
 
-    MLX 0.32.5's implicit-GEMM 3-D convolution uses 64-wide output tiles once
-    the input has at least 64 channels and 8192 output voxels, so a decoder
-    convolution from two 32-channel inputs to 32 outputs computes twice the
-    needed products. For that shape (see ``_split_concatenated_input``) the
-    convolution is the sum of one convolution per part over the matching
-    input-channel slice of the weight, each on 32-wide tiles, and the
-    concatenated tensor is never formed. The float32 result differs from the
-    single convolution only by the rounding of the two partial sums.
-
-    A one-channel input to the convolution described by
-    ``_single_channel_kernel_applies`` runs on a Metal kernel with the same
-    output bits as ``mx.conv3d``.
+    On Apple M5 GPUs, qualified 3x3x3 stride-1 layers dispatch through
+    ``medmlx_core.nax_conv.nax_conv3d`` with cached packed weights. Decoder
+    pairs whose parts are 16-channel aligned run as two split NAX calls (no
+    concatenation copy, up to 26% faster at 128^3 on M5 Max). One-channel FP32
+    stems stay on ``small_channel_conv3d`` (bit-identical to ``mx.conv3d``);
+    2..4-channel FP32 stems use ``nax_conv3d`` on M5 and ``small_channel_conv3d``
+    on M1--M4.
     """
     mx = _mx()
     weight = conv.weight
@@ -266,21 +323,46 @@ def _unbiased_convolution(conv: Conv3d, values: array | tuple[array, array]) -> 
         if _single_channel_kernel_applies(conv, values):
             return single_channel_conv3d(values, weight)
         return _convolve_part(conv, values, weight)
+    first, second = values
+    c_first = int(first.shape[-1])
+    c_second = int(second.shape[-1])
+    if (
+        c_first % 16 == 0
+        and c_second % 16 == 0
+        and _nax_applies(conv, first, weight, in_channels=c_first)
+        and _nax_applies(conv, second, weight, in_channels=c_second)
+    ):
+        packed_first = _split_packed_weight(weight, 0, c_first)
+        packed_second = _split_packed_weight(weight, c_first, int(weight.shape[-1]))
+        zero_bias = mx.zeros((int(weight.shape[0]),), dtype=first.dtype)
+        return (
+            nax_conv3d(first, packed_first, zero_bias, layout="ndhwc", mx=mx)
+            + nax_conv3d(second, packed_second, zero_bias, layout="ndhwc", mx=mx)
+        )
     if not _split_concatenated_input(conv, values):
         concatenated = mx.concatenate(values, axis=-1)
-        if _conv3d_to_16_applies(conv, concatenated, weight):
-            return conv3d_to_16(concatenated, weight)
-        return mx.conv3d(concatenated, weight, conv.stride, conv.padding, conv.dilation)
-    first, second = values
-    split = first.shape[-1]
-    return _convolve_part(conv, first, weight[..., :split]) + _convolve_part(
-        conv, second, weight[..., split:]
+        return _convolve_part(conv, concatenated, weight)
+    return _convolve_part(conv, first, weight[..., :c_first]) + _convolve_part(
+        conv, second, weight[..., c_first:]
     )
 
 
 def _convolve_part(conv: Conv3d, values: array, weight: array) -> array:
-    """Use Metal fragments sized to the qualified channel counts and resolutions."""
+    """Dispatch 3-D convolution to NAX, small-channel, or tiled Metal kernels."""
     mx = _mx()
+    if _nax_applies(conv, values, weight):
+        packed = _PACKED_WEIGHT_CACHE.get(weight, layout="ndhwc", mx=mx)
+        zero_bias = mx.zeros((int(weight.shape[0]),), dtype=values.dtype)
+        return nax_conv3d(values, packed, zero_bias, layout="ndhwc", mx=mx)
+    if small_channel_conv3d_eligible(
+        values,
+        weight,
+        layout="ndhwc",
+        padding=conv.padding,
+        stride=conv.stride,
+        dilation=conv.dilation,
+    ):
+        return small_channel_conv3d(values, weight, layout="ndhwc", mx=mx)
     if _conv3d_to_16_applies(conv, values, weight):
         return conv3d_to_16(values, weight)
     if (

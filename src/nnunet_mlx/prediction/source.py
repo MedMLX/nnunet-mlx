@@ -61,14 +61,14 @@ class InferenceModelIdentity:
     """One admitted combination of plans dataset, upstream trainer and configuration.
 
     ``None`` for ``dataset_name`` or ``configuration`` matches any value.
-    ``required_precision``, when set, is the only inference precision admitted for
-    this model.
+    ``required_precision``, when set, lists the only inference precision(s)
+    admitted for this model.
     """
 
     dataset_name: str | None
     trainer_name: str
     configuration: str | None
-    required_precision: str | None = None
+    required_precision: str | tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,7 +97,9 @@ _SOURCE_PROFILES = {
     TOTALSEGMENTATOR_CT_SOURCE_PROFILE: InferenceSourceProfile(
         name=TOTALSEGMENTATOR_CT_SOURCE_PROFILE,
         models=tuple(
-            InferenceModelIdentity(dataset, trainer, "3d_fullres", "source-fp32")
+            InferenceModelIdentity(
+                dataset, trainer, "3d_fullres", ("source-fp32", "fast-fp32"),
+            )
             for dataset, trainer in (
                 ("Dataset291_TotalSegmentator_part1_organs_1559subj", "nnUNetTrainerNoMirroring"),
                 ("Dataset292_TotalSegmentator_part2_vertebrae_1532subj",
@@ -212,15 +214,21 @@ def validate_inference_model_identity(
             configuration=configuration,
         ):
             continue
-        if (
-            precision is not None
-            and identity.required_precision is not None
-            and precision != identity.required_precision
-        ):
-            raise ContractError(
-                f"model {dataset_name!r} requires inference precision "
-                f"{identity.required_precision!r}"
+        if precision is not None and identity.required_precision is not None:
+            allowed = (
+                (identity.required_precision,)
+                if isinstance(identity.required_precision, str)
+                else identity.required_precision
             )
+            if precision not in allowed:
+                expected = (
+                    repr(identity.required_precision)
+                    if isinstance(identity.required_precision, str)
+                    else " or ".join(repr(item) for item in allowed)
+                )
+                raise ContractError(
+                    f"model {dataset_name!r} requires inference precision {expected}"
+                )
         return
     raise ContractError(
         "unsupported inference model identity for source profile "

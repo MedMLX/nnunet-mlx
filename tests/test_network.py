@@ -170,3 +170,53 @@ def test_intermediate_residual_upsample_repeats_at_cads_shape(
         if reference is not None:
             np.testing.assert_array_equal(actual, reference)
         reference = actual
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("precision", ["source-fp32", "fast-fp32"])
+def test_totalsegmentator_profile_admits_source_and_fast_fp32(precision: str) -> None:
+    """TotalSegmentator CT profile admits both source-fp32 and fast-fp32."""
+    from nnunet_mlx.prediction.source import (
+        TOTALSEGMENTATOR_CT_SOURCE_PROFILE,
+        resolve_inference_source_profile,
+        validate_inference_model_identity,
+    )
+
+    profile = resolve_inference_source_profile(TOTALSEGMENTATOR_CT_SOURCE_PROFILE)
+    validate_inference_model_identity(
+        profile,
+        plans_json={"dataset_name": "Dataset291_TotalSegmentator_part1_organs_1559subj"},
+        trainer_name="nnUNetTrainerNoMirroring",
+        configuration="3d_fullres",
+        precision=precision,
+    )
+
+
+@pytest.mark.metal
+def test_nax_3d_unet_matches_fallback_across_multichannel_stem_and_decoder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Compare NAX fast-fp32 3D U-Net (2..4ch stem + 16-aligned decoder) with non-NAX fallback."""
+    from nnunet_mlx.model.network import PlainConvUNet
+    from nnunet_mlx.model.topology import PlainConvUNetSpec
+
+    mx, _ = import_mlx()
+    mx.random.seed(905)
+    spec = PlainConvUNetSpec(
+        input_channels=3,
+        num_classes=3,
+        features=(16, 32),
+        kernel_sizes=((3, 3, 3), (3, 3, 3)),
+        strides=((1, 1, 1), (2, 2, 2)),
+        encoder_convs=(2, 2),
+        decoder_convs=(2,),
+        conv_bias=True,
+    )
+    model = PlainConvUNet(spec)
+    model.eval()
+    values = mx.array(np.random.default_rng(905).normal(size=(1, 16, 16, 16, 3)).astype(np.float32))
+    monkeypatch.setenv("MEDMLX_NAX_CONV", "1")
+    nax_out = host_array(model(values), copy=True)
+    monkeypatch.setenv("MEDMLX_NAX_CONV", "0")
+    fallback_out = host_array(model(values), copy=True)
+    np.testing.assert_allclose(nax_out, fallback_out, rtol=1e-4, atol=1e-4)
