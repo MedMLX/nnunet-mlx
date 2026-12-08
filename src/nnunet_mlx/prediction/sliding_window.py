@@ -196,15 +196,11 @@ def predict_host_logits(
         np.empty(shape, dtype=np.float16) if upstream_fp16 else np.empty(shape, dtype=np.float32)
     )
 
-    def store(start: int, stop: int, normalized: array) -> None:
-        # Transpose each finalized slab into the channel-first host volume.
-        """Store a completed logits slab on the host."""
-        placement = _cropped_slab(crop, start, stop)
-        if placement is None:
-            return
-        source, destination = placement
-        selected = np.asarray(normalized, dtype=output.dtype)[source]
-        output[:, destination] = np.moveaxis(selected, -1, 0)
+    all_finite = mx.array(True)
+
+    def store_contiguous(destination: slice, channels_first: array) -> None:
+        """Store a completed channels-first logits slab on the host."""
+        output[:, destination] = np.asarray(channels_first, dtype=output.dtype)
 
     # A single worker copies one slab to the host while Metal runs later tiles;
     # each normalized slab is evaluated before submission and owned by its task.
@@ -213,19 +209,29 @@ def predict_host_logits(
 
         def finalize(start: int, stop: int, logits: array, normalizer: array) -> None:
             """Normalize and copy a completed logits slab to the output array."""
-            normalized = normalize(logits, normalizer)
-            mx.eval(normalized)
+            nonlocal all_finite
+            placement = _cropped_slab(crop, start, stop)
+            if placement is None:
+                return
+            source, destination = placement
+            normalized = normalize(logits[source], normalizer[source])
+            perm = (normalized.ndim - 1, *range(normalized.ndim - 1))
+            channels_first = mx.contiguous(mx.transpose(normalized, perm))
+            all_finite = all_finite & mx.all(mx.isfinite(channels_first))
+            mx.eval(channels_first, all_finite)
             while pending:
                 pending.pop().result()
-            pending.append(copier.submit(store, start, stop, normalized))
+            pending.append(copier.submit(store_contiguous, destination, channels_first))
 
-        _accumulate_logits(
-            model, padded, patch=patch, axes=axes, num_classes=num_classes,
-            step_fraction=step_fraction, accumulation=accumulation, finalize=finalize,
-        )
-        while pending:
-            pending.pop().result()
-    if not np.isfinite(output).all():
+        try:
+            _accumulate_logits(
+                model, padded, patch=patch, axes=axes, num_classes=num_classes,
+                step_fraction=step_fraction, accumulation=accumulation, finalize=finalize,
+            )
+        finally:
+            while pending:
+                pending.pop().result()
+    if not bool(all_finite.item()):
         raise ContractError("sliding-window inference produced non-finite logits")
     return output
 
@@ -361,18 +367,36 @@ def predict_labels(
         raise ContractError("label-only inference requires three-dimensional class data")
     patch, axes = _validate_request(data_channels_first, patch_size, num_classes, mirroring_axes)
     padded, crop = _pad_minimum(data_channels_first, patch)
+    mx, _ = import_mlx()
+    any_invalid = mx.array(False)
     output = np.empty(data_channels_first.shape[1:], dtype=np.uint16)
 
-    def collect(destination: slice, labels: array) -> None:
-        """Copy the retained labels into the host output."""
+    def store_labels(destination: slice, labels: array) -> None:
+        """Store a completed label slab on the host."""
         output[destination] = np.asarray(labels)
 
-    _reduce_label_slabs(
-        model, padded, crop, patch=patch, axes=axes, num_classes=num_classes,
-        step_fraction=step_fraction,
-        accumulation=accumulation, consume=collect,
-    )
-    if output.max(initial=0) == INVALID_LABEL:
+    with ThreadPoolExecutor(max_workers=1) as copier:
+        pending: list[Future[None]] = []
+
+        def collect(destination: slice, labels: array) -> None:
+            """Evaluate one cropped label slab and copy it to the host."""
+            nonlocal any_invalid
+            any_invalid = any_invalid | mx.any(labels == INVALID_LABEL)
+            mx.eval(labels, any_invalid)
+            while pending:
+                pending.pop().result()
+            pending.append(copier.submit(store_labels, destination, labels))
+
+        try:
+            _reduce_label_slabs(
+                model, padded, crop, patch=patch, axes=axes, num_classes=num_classes,
+                step_fraction=step_fraction,
+                accumulation=accumulation, consume=collect,
+            )
+        finally:
+            while pending:
+                pending.pop().result()
+    if bool(any_invalid.item()):
         raise ContractError("sliding-window inference produced non-finite logits")
     return output
 
