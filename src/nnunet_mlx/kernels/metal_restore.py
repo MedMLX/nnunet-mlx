@@ -270,38 +270,6 @@ def resample_class_logits_argmax_optimized(
     )
 
 
-def resample_class_logits_argmax_metal(
-    logits: HostArray,
-    new_shape: Sequence[int],
-) -> npt.NDArray[np.uint16]:
-    """Run synchronized edge-clamped trilinear interpolation and argmax on Metal.
-
-    Input is finite float32 or float16 CXYZ with at most 65536 classes; ``new_shape``
-    is a three-element target spatial shape. Returns a host uint16 target-grid
-    array; ties select the first class. Interpolated float16 logits are rounded to
-    float16 before the argmax, as upstream's resampling of half logits does. This
-    direct entry point does not apply spacing or separate-axis policy, which
-    callers must establish separately.
-    """
-
-    values = np.asarray(logits)
-    target_shape = _target_shape(new_shape)
-    if (
-        values.ndim != 4
-        or int(values.shape[0]) < 1
-        or any(int(value) < 1 for value in values.shape[1:])
-        or values.dtype not in (np.dtype(np.float32), np.dtype(np.float16))
-    ):
-        raise ContractError("fused restoration requires non-empty float32 or float16 CXYZ logits")
-    if int(values.shape[0]) > np.iinfo(np.uint16).max + 1:
-        raise ContractError("fused restoration exceeds the uint16 label range")
-    if not _within_fused_range(values):
-        raise ContractError("fused restoration logits exceed the stable magnitude range")
-    _validate_index_range(values.shape, target_shape)
-
-    return _run_metal_kernel(values, target_shape)
-
-
 def _run_metal_kernel(
     values: HostArray,
     target_shape: tuple[int, int, int],

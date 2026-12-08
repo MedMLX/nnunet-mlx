@@ -4,8 +4,9 @@ Run `make prove` with Z3 on the path. The solver checks proof obligations and
 witnesses in [geometry.smt2](../tests/proofs/geometry.smt2),
 [convolution.smt2](../tests/proofs/convolution.smt2),
 [arithmetic.smt2](../tests/proofs/arithmetic.smt2),
-[storage.smt2](../tests/proofs/storage.smt2), and
-[restore.smt2](../tests/proofs/restore.smt2). Hypothesis exercises the
+[storage.smt2](../tests/proofs/storage.smt2),
+[restore.smt2](../tests/proofs/restore.smt2), and
+[sitk_fast_fp16.smt2](../tests/proofs/sitk_fast_fp16.smt2). Hypothesis exercises the
 Python and MLX implementations through `make test-qualified`.
 
 ## Proof obligations
@@ -48,6 +49,9 @@ Python and MLX implementations through `make test-qualified`.
 | Saved probability ensembling | Float32 probabilities in [0, 1] and round-to-nearest-even. The extrema propagate NaNs. | The extrema reject exactly the same non-finite and out-of-range inputs as the per-element checks. The ordered sum stays nonnegative and finite. |
 | Connected-component crop | The box contains every selected voxel | Subtracting the box origin preserves the horizontal, vertical and diagonal adjacency relations. Component sizes and ties are preserved. |
 | Region validation | Finite float32 logits and round-to-nearest-even exponential, addition and division | The first logit with sigmoid strictly above 0.5 is `0x1.800002p-24`. The exponential midpoint maps to `-log(1 - 3·2^-25)`, which lies between adjacent float32 logits. |
+| SimpleITK LPS<->RAS geometry | Positive spacings and orthonormal 2-D/3-D direction cosines | The LPS-to-RAS diagonal flip is an involution that preserves column orthogonality and recovers exact squared spacings and directions. |
+| Ring-buffer depth advance | Positive depth, valid ring offset, and completed count in `[1, depth]` | Logical planes map bijectively into `[0, depth)`. Rotating the ring preserves carried overlap slots in place and keeps finalized slots disjoint from carried planes. |
+| `fast-fp16` weights and single-fold division | Normal float32 weights within binary16 max and non-NaN binary16/binary32 fold scores | Casting bounded weights to binary16 stays finite. Dividing a single fold by one preserves every bit, including signed zero. |
 
 The geometry obligations use integer or real models. Generated tests and pinned
 upstream comparisons exercise actual array layouts, dtype conversions, and

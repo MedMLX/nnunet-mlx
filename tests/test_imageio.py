@@ -536,3 +536,197 @@ def test_simpleitk_writer_matches_sitk_roundtrip_and_nrrd_fallback(
                 actual.GetDirection(), expected.GetDirection(), rtol=0.0, atol=1e-7,
             )
             np.testing.assert_allclose(actual.GetDirection(), direction, rtol=0.0, atol=1e-7)
+
+
+@settings(max_examples=20, deadline=None, derandomize=True)
+@given(
+    dims=st.sampled_from((2, 3)),
+    angles=st.tuples(
+        *(st.floats(-3.14, 3.14, allow_nan=False, allow_infinity=False) for _ in range(3))
+    ),
+    spacing=st.tuples(
+        *(st.floats(0.2, 5.0, allow_nan=False, allow_infinity=False) for _ in range(3))
+    ),
+    origin=st.tuples(
+        *(st.floats(-100.0, 100.0, allow_nan=False, allow_infinity=False) for _ in range(3))
+    ),
+    signs=st.tuples(
+        st.sampled_from((-1.0, 1.0)),
+        st.sampled_from((-1.0, 1.0)),
+        st.sampled_from((-1.0, 1.0)),
+    ),
+)
+def test_sitk_nifti_affine_lps_ras_roundtrips_orthonormal_and_rejects_invalid(
+    dims: int,
+    angles: tuple[float, float, float],
+    spacing: tuple[float, float, float],
+    origin: tuple[float, float, float],
+    signs: tuple[float, float, float],
+) -> None:
+    """Verify 2-D/3-D LPS<->RAS affines round-trip orthonormal geometry and reject invalid."""
+    a, b, c = angles
+    if dims == 2:
+        rot = np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]], dtype=np.float64)
+        rot = rot * np.asarray(signs[:2], dtype=np.float64)[None, :]
+        expected_dir = np.eye(3, dtype=np.float64)
+        expected_dir[:2, :2] = rot
+        expected_spacing = np.array([spacing[0], spacing[1], 1.0], dtype=np.float64)
+        expected_origin = np.array([origin[0], origin[1], 0.0], dtype=np.float64)
+    else:
+        rz = np.array([[np.cos(a), -np.sin(a), 0], [np.sin(a), np.cos(a), 0], [0, 0, 1]])
+        ry = np.array([[np.cos(b), 0, np.sin(b)], [0, 1, 0], [-np.sin(b), 0, np.cos(b)]])
+        rx = np.array([[1, 0, 0], [0, np.cos(c), -np.sin(c)], [0, np.sin(c), np.cos(c)]])
+        rot = (rz @ ry @ rx) * np.asarray(signs, dtype=np.float64)[None, :]
+        expected_dir = rot
+        expected_spacing = np.asarray(spacing, dtype=np.float64)
+        expected_origin = np.asarray(origin, dtype=np.float64)
+
+    sp_arg = spacing[:dims]
+    orig_arg = origin[:dims]
+    dir_arg = tuple(float(v) for v in rot.ravel())
+    labels = np.zeros((1, 2, 3), dtype=np.uint8)
+    properties: dict[str, object] = {
+        "sitk_stuff": {"spacing": sp_arg, "origin": orig_arg, "direction": dir_arg},
+    }
+    nibabel = import_module("nibabel")
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "out.nii.gz"
+        write_segmentation("SimpleITKIO", labels, path, properties, overwrite=False)
+        affine = np.asarray(nibabel.load(str(path)).affine, dtype=np.float64)
+
+    assert affine.shape == (4, 4)
+    np.testing.assert_array_equal(affine[3], np.array([0.0, 0.0, 0.0, 1.0]))
+    lps = np.diag((-1.0, -1.0, 1.0)) @ affine[:3, :3]
+    recovered_spacing = np.linalg.norm(lps, axis=0)
+    recovered_dir = lps / recovered_spacing[None, :]
+    recovered_origin = np.array([-affine[0, 3], -affine[1, 3], affine[2, 3]], dtype=np.float64)
+    np.testing.assert_allclose(recovered_spacing, expected_spacing, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(recovered_dir, expected_dir, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(recovered_origin, expected_origin, rtol=1e-6, atol=1e-6)
+
+    with TemporaryDirectory() as directory:
+        bad_spacing = Path(directory) / "bad_spacing.nii.gz"
+        bad_props: dict[str, object] = {
+            "sitk_stuff": {
+                "spacing": (0.0, *sp_arg[1:]),
+                "origin": orig_arg,
+                "direction": dir_arg,
+            },
+        }
+        with pytest.raises(RuntimeError):
+            write_segmentation("SimpleITKIO", labels, bad_spacing, bad_props, overwrite=False)
+
+
+@settings(max_examples=12, deadline=None, derandomize=True)
+@given(
+    dtype=st.sampled_from((np.uint8, np.int16, np.float32)),
+    unit=st.sampled_from(("unknown", "mm", "meter", "micron")),
+    theta=st.floats(-1.5, 1.5, allow_nan=False, allow_infinity=False),
+    scale_inter=st.booleans(),
+    form=st.sampled_from(("qform", "sform", "uncoded")),
+)
+@example(dtype=np.int16, unit="mm", theta=0.0, scale_inter=True, form="uncoded")
+def test_sitk_fast_nifti_reader_matches_simpleitk_across_geometries(
+    dtype: type[np.uint8] | type[np.int16] | type[np.float32],
+    unit: str,
+    theta: float,
+    scale_inter: bool,
+    form: str,
+) -> None:
+    """Fast imagecodecs SimpleITKIO NIfTI reader matches sitk.ReadImage across units and forms."""
+    nibabel = import_module("nibabel")
+    sitk = import_module("SimpleITK")
+    rng = np.random.default_rng(42)
+    voxels = (
+        rng.integers(0, 120, size=(3, 4, 5)).astype(dtype)
+        if dtype is not np.float32
+        else rng.normal(size=(3, 4, 5)).astype(np.float32)
+    )
+    unit_scale = 0.001 if unit == "meter" else 1000.0 if unit == "micron" else 1.0
+    rot = np.array([
+        [np.cos(theta), -np.sin(theta), 0.0],
+        [np.sin(theta), np.cos(theta), 0.0],
+        [0.0, 0.0, 1.0],
+    ], dtype=np.float64)
+    affine = np.eye(4, dtype=np.float64)
+    affine[:3, :3] = rot * np.array([0.7 / unit_scale, 0.8 / unit_scale, 2.5 / unit_scale])
+    affine[:3, 3] = np.array([-4.0 / unit_scale, 7.5 / unit_scale, 11.0 / unit_scale])
+
+    image = nibabel.Nifti1Image(voxels, affine)
+    image.header.set_xyzt_units(unit if unit != "unknown" else None, "sec")
+    if form == "qform":
+        image.header.set_qform(affine, code=1)
+        image.header.set_sform(np.eye(4), code=0)
+    elif form == "sform":
+        image.header.set_qform(np.eye(4), code=0)
+        image.header.set_sform(affine, code=1)
+    else:
+        image.set_qform(affine, code=0)
+        image.set_sform(affine, code=0)
+    if scale_inter and dtype is np.int16:
+        voxels[0, 0, 0] = 10240
+        image.header.set_slope_inter(0.1, -1024.0)
+
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "ct.nii.gz"
+        nibabel.save(image, path)
+        ref = sitk.ReadImage(str(path))
+        expected = np.asarray(sitk.GetArrayFromImage(ref), dtype=np.float32)[None]
+        with patch.object(imageio, "_MIN_BLOCK_GZIP_BYTES", 0):
+            actual, props = read_images("SimpleITKIO", (path,))
+
+    np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
+    sitk_stuff = cast(dict[str, object], props["sitk_stuff"])
+    for key, ref_values in (
+        ("spacing", ref.GetSpacing()),
+        ("origin", ref.GetOrigin()),
+        ("direction", ref.GetDirection()),
+    ):
+        np.testing.assert_allclose(
+            cast(tuple[float, ...], sitk_stuff[key]), ref_values, rtol=1e-6, atol=1e-6,
+        )
+    np.testing.assert_allclose(
+        cast(tuple[float, ...], props["spacing"]), tuple(reversed(ref.GetSpacing())),
+        rtol=1e-6, atol=1e-6,
+    )
+
+
+def test_sitk_fast_nifti_reader_rejects_nifti2_and_scales_form_mismatch() -> None:
+    """Fast reader restricts to NIfTI-1 and compares qform/sform differences in millimeters."""
+    nibabel = import_module("nibabel")
+    rng = np.random.default_rng(13)
+    voxels = rng.integers(0, 64, size=(4, 4, 4), dtype=np.uint8)
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        n2_path = root / "nifti2.nii.gz"
+        nibabel.save(nibabel.Nifti2Image(voxels, np.eye(4)), n2_path)
+        with (
+            patch.object(imageio, "_MIN_BLOCK_GZIP_BYTES", 0),
+            patch.object(
+                imageio, "_decompress_nifti_gz_image",
+                side_effect=AssertionError("NIfTI-2 must bypass fast reader"),
+            ),
+            pytest.raises(RuntimeError),
+        ):
+            read_images("SimpleITKIO", (n2_path,))
+
+        meter_path = root / "meter_mismatch.nii.gz"
+        qf = np.diag([0.001, 0.001, 0.001, 1.0])
+        sf = np.diag([0.001, 0.001, 0.001, 1.0])
+        sf[0, 3] = 5e-5  # 0.05 mm difference in meters
+        header = nibabel.Nifti1Header()
+        header.set_xyzt_units("meter", "sec")
+        header.set_qform(qf, code=1)
+        header.set_sform(sf, code=1)
+        img = nibabel.Nifti1Image(voxels, None, header)
+        nibabel.save(img, meter_path)
+        with (
+            patch.object(imageio, "_MIN_BLOCK_GZIP_BYTES", 0),
+            patch.object(
+                imageio,
+                "_decompress_nifti_gz_image",
+                side_effect=AssertionError("meter mismatch must bypass fast reader"),
+            ),
+        ):
+            actual, _ = read_images("SimpleITKIO", (meter_path,))
+            assert actual.shape == (1, 4, 4, 4)

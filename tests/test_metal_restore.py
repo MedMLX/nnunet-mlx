@@ -9,9 +9,10 @@ from hypothesis import strategies as st
 
 from nnunet_mlx.data.resampling import resample_probabilities_or_data
 from nnunet_mlx.errors import ContractError
+from nnunet_mlx.kernels import metal_restore
 from nnunet_mlx.kernels.metal_restore import (
     device_class_restore_supported,
-    resample_class_logits_argmax_metal,
+    resample_class_logits_argmax_optimized,
     resample_device_logits_argmax,
 )
 from nnunet_mlx.plans import ResamplingContract
@@ -75,18 +76,22 @@ def test_fused_restore_matches_materialized_reference_across_shapes(
     source_shape: tuple[int, int, int],
     target_shape: tuple[int, int, int],
     dtype: type[np.float16] | type[np.float32],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Compare fused class restoration with the reference across supported shapes.
 
     Float16 logits must round interpolated values to float16 before the argmax,
     as the reference does; small logits make the resulting ties frequent.
     """
+    monkeypatch.setattr(metal_restore, "MINIMUM_FUSED_CLASS_VOXELS", 0)
     scale = 0.01 if dtype is np.float16 else 1.0
     logits = np.random.default_rng(classes).normal(
         scale=scale, size=(classes, *source_shape)
     ).astype(dtype)
 
-    result = resample_class_logits_argmax_metal(logits, target_shape)
+    result = resample_class_logits_argmax_optimized(
+        logits, target_shape, SPACING, SPACING, CONTRACT,
+    )
     device = _device_channels_last(logits, target_shape)
 
     assert result.dtype == np.uint16
@@ -120,7 +125,11 @@ def test_same_grid_preserves_subnormals_and_first_ties(
     logits = logits[:, :, ::-1, :]
     shape = (depth, 3, 7)
     expected = np.asarray(np.argmax(logits, axis=0), dtype=np.uint16)
-    output = resample_class_logits_argmax_metal(logits, shape)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(metal_restore, "MINIMUM_FUSED_CLASS_VOXELS", 0)
+        output = resample_class_logits_argmax_optimized(
+            logits, shape, SPACING, SPACING, CONTRACT,
+        )
     device = _device_channels_last(np.ascontiguousarray(logits), shape)
     np.testing.assert_array_equal(output, expected, strict=True)
     np.testing.assert_array_equal(device, expected, strict=True)
@@ -137,7 +146,9 @@ def test_fused_restore_rejects_nonfinite_half_scores(bits: int, reverse: bool) -
     if reverse:
         values = values[:, :, ::-1, :]
     with pytest.raises(ContractError, match="requires finite"):
-        resample_class_logits_argmax_metal(values, (33, 65, 67))
+        resample_class_logits_argmax_optimized(
+            values, (33, 65, 67), SPACING, SPACING, CONTRACT,
+        )
 
 
 @pytest.mark.metal

@@ -27,10 +27,9 @@ from typing import cast
 
 import numpy as np
 import numpy.typing as npt
-from scipy import ndimage
+from medmlx_core.postprocess import keep_largest_component
 
 from nnunet_mlx.contracts import parse_string
-from nnunet_mlx.data.preprocessing import mask_bounds
 from nnunet_mlx.errors import ContractError
 from nnunet_mlx.storage.imageio import (
     read_exported_segmentation,
@@ -241,24 +240,7 @@ def remove_all_but_largest_component(binary_image: BoolArray) -> BoolArray:
     undecorated call upstream's postprocessing makes. An all-background mask
     returns an all-``False`` result.
     """
-
-    bounds = mask_bounds(binary_image)
-    if bounds is None:
-        return np.zeros_like(binary_image, dtype=np.bool_)
-    # All selected voxels lie inside the box, so cropping preserves every adjacency.
-    slices = tuple(slice(start, stop) for start, stop in bounds)
-    structure = ndimage.generate_binary_structure(binary_image.ndim, binary_image.ndim)
-    labels, count = ndimage.label(binary_image[slices], structure=structure)
-    sizes = np.bincount(labels.reshape(-1), minlength=count + 1)
-    sizes[0] = 0
-    keep = sizes == sizes.max()
-    keep[0] = False
-    retained = keep[labels]
-    if retained.shape == binary_image.shape:
-        return retained
-    output = np.zeros(binary_image.shape, dtype=np.bool_)
-    output[slices] = retained
-    return output
+    return keep_largest_component(binary_image, connectivity=None, keep_ties=True)
 
 
 def remove_all_but_largest_component_from_segmentation(

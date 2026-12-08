@@ -41,7 +41,7 @@ from nnunet_mlx.prediction.inference import (
 from nnunet_mlx.prediction.sliding_window import InputArray, predict_labels
 from nnunet_mlx.storage.imageio import (
     image_reader_output_sidecar,
-    require_segmentation_matches,
+    validate_segmentation_export,
     write_segmentation,
 )
 from nnunet_mlx.storage.probability_archive import write_probability_archive
@@ -471,6 +471,7 @@ def export_prediction(
             image_reader_writer=image_reader_writer,
             save_probabilities=prediction.probabilities is not None,
         )
+        validate_segmentation_export(image_reader_writer, prediction.segmentation, properties)
         write_segmentation(
             image_reader_writer, prediction.segmentation, staged.segmentation,
             properties, overwrite=False,
@@ -662,10 +663,12 @@ def _validate_staged_prediction(
     files: ExportedFiles, prediction: RestoredPrediction, reader: str,
     properties: Mapping[str, object],
 ) -> None:
-    """Read staged outputs back and require an exact match with ``prediction``."""
+    """Validate staged files and in-memory export contract without re-reading ``.nii.gz``."""
     if files.image_properties is not None and not files.image_properties.is_file():
         raise ContractError("staged segmentation geometry sidecar is missing")
-    require_segmentation_matches(reader, files.segmentation, prediction.segmentation, properties)
+    if not files.segmentation.is_file() or files.segmentation.stat().st_size == 0:
+        raise ContractError("staged segmentation is missing")
+    validate_segmentation_export(reader, prediction.segmentation, properties)
     probabilities = prediction.probabilities
     if (
         files.probabilities is not None

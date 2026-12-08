@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import math
+import os
 import warnings
 from collections.abc import Mapping, Sequence
 from importlib import import_module
 from math import prod
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast
+from zlib import error as ZlibError
 
 import numpy as np
 import numpy.typing as npt
@@ -26,7 +29,8 @@ type HostArray = npt.NDArray[np.generic]
 type StoredLabels = npt.NDArray[np.uint8 | np.uint16]
 
 _MIN_BLOCK_GZIP_BYTES = 8 << 20
-_MAX_BLOCK_GZIP_BYTES = 64 << 20
+_MAX_BLOCK_GZIP_BYTES = 512 << 20
+_UNIT_TO_MM = {0: 1.0, 1: 1000.0, 2: 1.0, 3: 0.001}
 
 
 class _NiftiArrayProxy(Protocol):
@@ -42,6 +46,8 @@ class _NiftiArrayProxy(Protocol):
     def inter(self) -> float: ...
 
     def __array__(self, dtype: np.dtype[np.generic] | None = None, /) -> HostArray: ...
+
+    def get_unscaled(self) -> HostArray: ...
 
 
 class _Nifti1Header(Protocol):
@@ -185,6 +191,39 @@ def require_segmentation_matches(
         raise ContractError("staged segmentation does not match prediction")
 
 
+def validate_segmentation_export(
+    reader_name: str, segmentation: HostArray, properties: Mapping[str, object],
+) -> None:
+    """Validate segmentation labels and geometry metadata in memory before/after write."""
+    reader = resolve_image_reader(reader_name)
+    labels = _output_labels(segmentation)
+    if reader == "SimpleITKIO":
+        spacing, _, _ = _sitk_spatial_geometry(properties)
+        if len(spacing) == 2 and labels.shape[0] != 1:
+            raise ContractError("2-D segmentation export requires singleton depth")
+        return
+    if reader == "NaturalImage2DIO":
+        if labels.shape[0] != 1:
+            raise ContractError("2-D segmentation export requires singleton depth")
+        return
+    if reader == "Tiff3DIO":
+        _three_positive_floats(properties.get("spacing"), name="TIFF spacing")
+        return
+    geometry = _mapping(properties.get("nibabel_stuff"), name="nibabel_stuff")
+    original_affine = _affine(geometry.get("original_affine"), name="Nibabel original affine")
+    active_affine = (
+        _affine(geometry.get("reoriented_affine"), name="Nibabel reoriented affine")
+        if reader == "NibabelIOWithReorient"
+        else original_affine
+    )
+    if "spacing" in properties:
+        expected_spacing = _positive_float_tuple(properties.get("spacing"), name="spacing")
+        norms = np.linalg.norm(active_affine[:3, :3], axis=0)
+        affine_spacing = tuple(float(value) for value in norms[::-1])
+        if not np.allclose(affine_spacing, expected_spacing):
+            raise ContractError("segmentation has different spacing")
+
+
 def _read_voxels(
     reader: str, paths: Sequence[str | Path], *, label_data: bool, strict_geometry: bool = False,
 ) -> tuple[HostArray, dict[str, object]]:
@@ -275,32 +314,38 @@ def _read_sitk_images(
     """
 
     paths = _input_paths(image_files)
-    sitk = import_module("SimpleITK")
+    sitk = None
     arrays: list[HostArray] = []
     spacings: list[tuple[float, ...]] = []
     origins: list[tuple[float, ...]] = []
     directions: list[tuple[float, ...]] = []
     nnunet_spacings: list[tuple[float, float, float]] = []
     for path in paths:
-        image = sitk.ReadImage(str(path))
-        spacing = tuple(float(value) for value in image.GetSpacing())
-        origin = tuple(float(value) for value in image.GetOrigin())
-        direction = tuple(float(value) for value in image.GetDirection())
-        array = np.asarray(sitk.GetArrayFromImage(image))
-        if array.ndim == 2:
-            array = array[None, None]
-            maximum = max(spacing)
-            nnunet_spacing = (maximum * 999, *reversed(spacing))
-        elif array.ndim == 3:
-            array = array[None]
-            nnunet_spacing = tuple(reversed(spacing))
-        elif array.ndim == 4:
-            nnunet_spacing = tuple(reversed(spacing))[1:]
+        fast = _try_read_sitk_nifti_fast(path, label_data=label_data)
+        if fast is not None:
+            array, spacing, origin, direction, nnunet_spacing = fast
         else:
-            raise ContractError(
-                f"SimpleITK input {path.name} must be 2-D, 3-D, or 4-D, "
-                f"got {array.ndim}-D"
-            )
+            if sitk is None:
+                sitk = import_module("SimpleITK")
+            image = sitk.ReadImage(str(path))
+            spacing = tuple(float(value) for value in image.GetSpacing())
+            origin = tuple(float(value) for value in image.GetOrigin())
+            direction = tuple(float(value) for value in image.GetDirection())
+            array = np.asarray(sitk.GetArrayFromImage(image))
+            if array.ndim == 2:
+                array = array[None, None]
+                maximum = max(spacing)
+                nnunet_spacing = (maximum * 999, *reversed(spacing))
+            elif array.ndim == 3:
+                array = array[None]
+                nnunet_spacing = tuple(reversed(spacing))
+            elif array.ndim == 4:
+                nnunet_spacing = tuple(reversed(spacing))[1:]
+            else:
+                raise ContractError(
+                    f"SimpleITK input {path.name} must be 2-D, 3-D, or 4-D, "
+                    f"got {array.ndim}-D"
+                )
         arrays.append(array)
         spacings.append(spacing)
         origins.append(origin)
@@ -605,27 +650,146 @@ def _read_nifti_channel(
         return values.transpose(2, 1, 0)[None], original_affine, active_affine, spacing
 
     image = nibabel.load(str(path))
-    if (type(image) in (nibabel.Nifti1Image, nibabel.Nifti2Image)
-            and path.name.casefold().endswith(".nii.gz")):
-        compressed_bytes = path.stat().st_size
-        voxel_bytes = prod(map(int, image.shape)) * image.get_data_dtype().itemsize
-        payload_bytes = int(image.dataobj.offset) + voxel_bytes
-        if (_MIN_BLOCK_GZIP_BYTES <= compressed_bytes <= _MAX_BLOCK_GZIP_BYTES
-                and 0 < payload_bytes <= _MAX_BLOCK_GZIP_BYTES):
-            codecs = import_module("imagecodecs")
-            if codecs.GZIP.available:
-                try:
-                    with path.open("rb") as stream:
-                        payload = codecs.gzip_decode(
-                            stream.read(compressed_bytes), out=payload_bytes,
-                        )
-                except codecs.DeflateError:
-                    # The block codec reads one member. NiBabel handles concatenated streams.
-                    pass
-                else:
-                    if len(payload) == payload_bytes:
-                        return read(image.from_bytes(payload))
+    if type(image) in (nibabel.Nifti1Image, nibabel.Nifti2Image):
+        fast = _decompress_nifti_gz_image(path, cast("Nifti1Image | Nifti2Image", image))
+        if fast is not None:
+            return read(fast)
     return read(image)
+
+
+def _decompress_nifti_gz_image(
+    path: Path, image: Nifti1Image | Nifti2Image,
+) -> Nifti1Image | Nifti2Image | None:
+    """Decode single-member ``.nii.gz`` payloads with imagecodecs when in block bounds."""
+    if not path.name.casefold().endswith(".nii.gz"):
+        return None
+    compressed_bytes = path.stat().st_size
+    offset = getattr(image.dataobj, "offset", None)
+    if not isinstance(offset, int) or isinstance(offset, bool):
+        return None
+    voxel_bytes = prod(map(int, image.shape)) * np.dtype(image.get_data_dtype()).itemsize
+    payload_bytes = offset + voxel_bytes
+    if not (
+        _MIN_BLOCK_GZIP_BYTES <= compressed_bytes <= _MAX_BLOCK_GZIP_BYTES
+        and 0 < payload_bytes <= _MAX_BLOCK_GZIP_BYTES
+    ):
+        return None
+    codecs = import_module("imagecodecs")
+    if not codecs.GZIP.available:
+        return None
+    try:
+        with path.open("rb") as stream:
+            payload = codecs.gzip_decode(stream.read(compressed_bytes), out=payload_bytes)
+    except codecs.DeflateError:
+        # The block codec reads one member. NiBabel handles concatenated streams.
+        return None
+    if len(payload) != payload_bytes:
+        return None
+    return image.from_bytes(payload)
+
+
+def _try_read_sitk_nifti_fast(
+    path: Path, *, label_data: bool,
+) -> tuple[
+    HostArray,
+    tuple[float, ...],
+    tuple[float, ...],
+    tuple[float, ...],
+    tuple[float, float, float],
+] | None:
+    """Read ITK-equivalent 3-D ``.nii.gz`` volumes via imagecodecs when unambiguous."""
+    if not path.name.casefold().endswith(".nii.gz") or os.environ.get("ITK_NIFTI_SFORM_PERMISSIVE"):
+        return None
+    compressed_bytes = path.stat().st_size
+    if not (_MIN_BLOCK_GZIP_BYTES <= compressed_bytes <= _MAX_BLOCK_GZIP_BYTES):
+        return None
+    nibabel = import_module("nibabel")
+    from nibabel.filebasedimages import ImageFileError
+    from nibabel.spatialimages import HeaderDataError
+
+    try:
+        image = nibabel.load(str(path))
+    except (OSError, EOFError, ValueError, ZlibError, ImageFileError, HeaderDataError):
+        return None
+    if type(image) is not nibabel.Nifti1Image:
+        return None
+    if int(image.ndim) != 3 or min(map(int, image.shape)) < 1:
+        return None
+    data_dtype = np.dtype(image.get_data_dtype())
+    if data_dtype.kind not in "iuf":
+        return None
+    source: object = image.dataobj
+    if not isinstance(source, nibabel.arrayproxy.ArrayProxy):
+        return None
+    proxy = cast(_NiftiArrayProxy, source)
+    scaled = proxy.slope != 1 or proxy.inter != 0
+    if scaled and (
+        label_data
+        or data_dtype.kind not in "iu"
+        or data_dtype.itemsize > 2
+        or not (math.isfinite(proxy.slope) and math.isfinite(proxy.inter))
+    ):
+        return None
+    header = image.header
+    unit_code = int(header["xyzt_units"]) & 0x07
+    scale = _UNIT_TO_MM.get(unit_code)
+    if scale is None:
+        return None
+    pixdim = np.asarray(header["pixdim"][1:4], dtype=np.float64) * scale
+    if pixdim.shape != (3,) or not np.isfinite(pixdim).all() or np.any(pixdim <= 0):
+        return None
+    qform_code = int(header["qform_code"])
+    sform_code = int(header["sform_code"])
+    affine: npt.NDArray[np.float64] | None
+    if qform_code > 0:
+        qform = np.asarray(header.get_qform(coded=False), dtype=np.float64)
+        if sform_code > 0 and not np.allclose(
+            qform[:3, :] * scale,
+            np.asarray(header.get_sform(coded=False), dtype=np.float64)[:3, :] * scale,
+            rtol=1e-4,
+            atol=1e-4,
+        ):
+            return None
+        affine = qform
+    elif sform_code > 0:
+        affine = np.asarray(header.get_sform(coded=False), dtype=np.float64)
+    else:
+        affine = None
+    if affine is not None:
+        if affine.shape != (4, 4) or not np.isfinite(affine).all():
+            return None
+        lps = np.diag((-1.0, -1.0, 1.0)) @ affine[:3, :3] * scale
+        zooms = np.linalg.norm(lps, axis=0)
+        if np.any(zooms <= 0) or not np.allclose(zooms, pixdim, rtol=1e-4, atol=1e-5):
+            return None
+        rot = lps / zooms[None, :]
+        if not np.allclose(rot.T @ rot, np.eye(3), rtol=0.0, atol=1e-4):
+            return None
+        origin = (
+            float(-affine[0, 3] * scale),
+            float(-affine[1, 3] * scale),
+            float(affine[2, 3] * scale),
+        )
+        direction = tuple(float(value) for value in rot.ravel())
+    else:
+        origin = (0.0, 0.0, 0.0)
+        # ITK uses an identity LPS direction when neither spatial form is set.
+        direction = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+    fast_image = _decompress_nifti_gz_image(path, cast("Nifti1Image | Nifti2Image", image))
+    if fast_image is None:
+        return None
+    if scaled:
+        unscaled = np.asanyarray(cast(_NiftiArrayProxy, fast_image.dataobj).get_unscaled())
+        # ITK applies the header scaling in double precision before the float32 cast.
+        scaled_values = unscaled.astype(np.float64)
+        scaled_values *= proxy.slope
+        scaled_values += proxy.inter
+        values: HostArray = scaled_values.astype(np.float32)
+    else:
+        values = np.asanyarray(fast_image.dataobj)
+    spacing = tuple(float(value) for value in pixdim)
+    nnunet_spacing = (spacing[2], spacing[1], spacing[0])
+    return values.transpose(2, 1, 0)[None], spacing, origin, direction, nnunet_spacing
 
 
 def nifti_label_image(
@@ -788,13 +952,6 @@ def _output_labels(segmentation: HostArray) -> StoredLabels:
     if labels.dtype.kind == "i" and labels.min(initial=0) < 0:
         raise ContractError("export segmentation labels must be non-negative")
     return labels.astype(_label_storage_type(maximum), copy=False)
-
-
-def label_dtype(
-    labels: npt.NDArray[np.int64] | npt.NDArray[np.uint16],
-) -> type[np.uint8] | type[np.uint16]:
-    """Select uint8 when the maximum label is below 255, otherwise uint16."""
-    return _label_storage_type(int(labels.max(initial=0)))
 
 
 def _label_storage_type(maximum: int) -> type[np.uint8] | type[np.uint16]:

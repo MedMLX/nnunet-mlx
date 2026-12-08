@@ -136,19 +136,32 @@ class SpatialInstanceNorm(MlxModule):
         return normalized.astype(values.dtype)
 
 
-def nonoverlapping_conv_transpose(values: array, weight: array, bias: array | None) -> array:
+def nonoverlapping_conv_transpose(
+    values: array, weight: array, bias: array | None, *, compute_fp16: bool = False,
+) -> array:
     """Project each voxel, then interleave its disjoint kernel block with the spatial axes."""
     mx = _mx()
     batch, *spatial, channels = values.shape
     outputs, *kernel, _ = weight.shape
     dims = len(spatial)
-    projected = mx.matmul(mx.reshape(values, (-1, channels)), mx.reshape(weight, (-1, channels)).T)
+    fp16_compute = (
+        compute_fp16
+        and dims == 3
+        and values.dtype == mx.float32
+        and weight.dtype in (mx.float32, mx.float16)
+    )
+    active_values = values.astype(mx.float16) if fp16_compute else values
+    active_weight = weight.astype(mx.float16) if fp16_compute else weight
+    weight_t = mx.reshape(active_weight, (-1, channels)).T
+    projected = mx.matmul(mx.reshape(active_values, (-1, channels)), weight_t)
     blocks = mx.reshape(projected, (batch, *spatial, outputs, *kernel))
     # Adjacent input and kernel axes merge as input_index * stride + kernel_index.
     pairs = zip(range(1, dims + 1), range(dims + 2, 2 * dims + 2), strict=True)
     permutation = (0, *(axis for pair in pairs for axis in pair), dims + 1)
     extent = tuple(size * stride for size, stride in zip(spatial, kernel, strict=True))
     result = mx.reshape(mx.transpose(blocks, permutation), (batch, *extent, outputs))
+    if fp16_compute:
+        result = result.astype(mx.float32)
     return result if bias is None else result + bias
 
 
@@ -183,10 +196,13 @@ class NonOverlappingConvTranspose3d(MlxModule):
         self.weight = initialized.weight
         if bias:
             self.bias = initialized.bias
+        self.compute_fp16 = False
 
     def __call__(self, values: array) -> array:
         """Expand input voxels by matmul and add optional channel bias."""
-        return nonoverlapping_conv_transpose(values, self.weight, getattr(self, "bias", None))
+        return nonoverlapping_conv_transpose(
+            values, self.weight, getattr(self, "bias", None), compute_fp16=self.compute_fp16,
+        )
 
 
 class ConvNorm(MlxModule):
@@ -261,6 +277,18 @@ class ConvNorm(MlxModule):
 
 _PACKED_WEIGHT_CACHE = PackedWeightCache()
 _SPLIT_WEIGHT_CACHE: dict[tuple[int, int, int, object], tuple[weakref.ref[array], array]] = {}
+_ZERO_BIAS_CACHE: dict[tuple[int, object], array] = {}
+
+
+def _zero_bias(channels: int, dtype: Dtype) -> array:
+    """Return a cached zero-bias vector for ``nax_conv3d``."""
+    key = (channels, dtype)
+    hit = _ZERO_BIAS_CACHE.get(key)
+    if hit is not None:
+        return hit
+    zeros = _mx().zeros((channels,), dtype=dtype)
+    _ZERO_BIAS_CACHE[key] = zeros
+    return zeros
 
 
 def _split_packed_weight(
@@ -343,10 +371,10 @@ def _nax_applies_fp16(
 
 
 def configure_fast_fp16(model: Network) -> None:
-    """Enable FP16 3-D convolution compute while keeping weights and norms in FP32."""
+    """Enable FP16 3-D convolution and transposed-conv compute while keeping weights in FP32."""
     model.inference_precision = "fast-fp16"
     for _, layer in model.named_modules():
-        if isinstance(layer, ConvNorm):
+        if isinstance(layer, (ConvNorm, NonOverlappingConvTranspose3d)):
             layer.compute_fp16 = True
 
 
@@ -355,9 +383,11 @@ def _convolve_part_fp16(conv: Conv3d, values: array, weight: array) -> array:
     mx = _mx()
     if _nax_applies_fp16(conv, values, weight):
         packed = _PACKED_WEIGHT_CACHE.get(weight, layout="ndhwc", dtype=mx.float16, mx=mx)
-        zero_bias = mx.zeros((int(weight.shape[0]),), dtype=mx.float16)
+        zero_bias = _zero_bias(int(weight.shape[0]), mx.float16)
         return nax_conv3d(values, packed, zero_bias, layout="ndhwc", mx=mx)
-    return mx.conv3d(values, weight.astype(mx.float16), conv.stride, conv.padding, conv.dilation)
+    return mx.conv3d(
+        values, weight.astype(mx.float16), conv.stride, conv.padding, conv.dilation,
+    )
 
 
 def _unbiased_convolution(
@@ -408,7 +438,7 @@ def _unbiased_convolution(
             packed_second = _split_packed_weight(
                 weight, c_first, int(weight.shape[-1]), dtype=mx.float16
             )
-            zero_bias = mx.zeros((int(weight.shape[0]),), dtype=mx.float16)
+            zero_bias = _zero_bias(int(weight.shape[0]), mx.float16)
             return (
                 nax_conv3d(first16, packed_first, zero_bias, layout="ndhwc", mx=mx).astype(
                     mx.float32
@@ -427,7 +457,7 @@ def _unbiased_convolution(
     ):
         packed_first = _split_packed_weight(weight, 0, c_first)
         packed_second = _split_packed_weight(weight, c_first, int(weight.shape[-1]))
-        zero_bias = mx.zeros((int(weight.shape[0]),), dtype=first.dtype)
+        zero_bias = _zero_bias(int(weight.shape[0]), first.dtype)
         return (
             nax_conv3d(first, packed_first, zero_bias, layout="ndhwc", mx=mx)
             + nax_conv3d(second, packed_second, zero_bias, layout="ndhwc", mx=mx)
@@ -445,7 +475,7 @@ def _convolve_part(conv: Conv3d, values: array, weight: array) -> array:
     mx = _mx()
     if _nax_applies(conv, values, weight):
         packed = _PACKED_WEIGHT_CACHE.get(weight, layout="ndhwc", mx=mx)
-        zero_bias = mx.zeros((int(weight.shape[0]),), dtype=values.dtype)
+        zero_bias = _zero_bias(int(weight.shape[0]), values.dtype)
         return nax_conv3d(values, packed, zero_bias, layout="ndhwc", mx=mx)
     if small_channel_conv3d_eligible(
         values,
@@ -502,7 +532,7 @@ def _single_channel_kernel_applies(conv: Conv3d, values: array) -> bool:
         and conv.weight.dtype == mx.float32
         and conv.weight.shape[0] in (16, 32)
         and tuple(conv.weight.shape[1:]) == (3, 3, 3, 1)
-        and values.size * conv.weight.shape[0] <= (1 << 32)
+        and values.size * conv.weight.shape[0] < (1 << 32)
         and _all_ones(conv.stride)
         and _all_ones(conv.padding)
         and _all_ones(conv.dilation)
@@ -840,12 +870,10 @@ class ResidualEncoderUNet(MlxModule):
         materialize = _metal_residual_inference_materialization(self)
         recompute = self.activation_checkpointing if self.training else 0
         hidden = _run_stage(self.stem, values, recompute=recompute > 0)
-        _eval_stage(hidden, enabled=materialize)
         skips: list[array] = []
         for index in range(self._stages):
             stage = cast(MlxModule, getattr(self, f"res{index}"))
             hidden = _run_stage(stage, hidden, recompute=index < recompute)
-            _eval_stage(hidden, enabled=materialize)
             skips.append(hidden)
         return _decode(
             self,
@@ -1002,7 +1030,8 @@ def _decode(
             else:
                 hidden = decoder(_mx().concatenate((hidden, skip), axis=-1))
         del skip
-        _eval_stage(hidden, enabled=materialize)
+        if index < decoders - 1:
+            _eval_stage(hidden, enabled=materialize)
     return getattr(owner, f"seg{decoders - 1}")(hidden)
 
 
@@ -1044,9 +1073,9 @@ def _metal_residual_inference_materialization(model: ResidualEncoderUNet) -> boo
 
 
 def _eval_stage(value: array, *, enabled: bool) -> None:
-    """Evaluate a stage output when materialization is enabled."""
+    """Asynchronously evaluate a decoder stage output to release consumed skips without stalling."""
     if enabled:
-        _mx().eval(value)
+        _mx().async_eval(value)
 
 
 def _mx():

@@ -19,6 +19,7 @@ pytestmark = pytest.mark.host
     ("convolution.smt2", ["unsat", "unsat", "unsat", "sat", "unsat", "sat", "unsat", "sat"]),
     ("storage.smt2", ["unsat", "unsat", "sat", "unsat", "unsat", "unsat"]),
     ("restore.smt2", ["unsat"] * 9),
+    ("sitk_fast_fp16.smt2", ["unsat"] * 9),
 ])
 def test_z3_proofs(file: str, expected: list[str]) -> None:
     """Refute the geometry violations and reproduce the arithmetic counterexamples."""

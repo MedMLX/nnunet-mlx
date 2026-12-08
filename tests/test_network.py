@@ -63,6 +63,20 @@ def test_nonoverlapping_transpose_places_every_kernel_tap(
 
 
 @pytest.mark.metal
+@pytest.mark.parametrize("compute_fp16", [False, True])
+def test_transpose_observes_updated_weights(compute_fp16: bool) -> None:
+    from nnunet_mlx.model.network import nonoverlapping_conv_transpose
+
+    mx, _ = import_mlx()
+    values = mx.ones((1, 1, 1, 1, 1))
+    weight = mx.ones((1, 2, 2, 2, 1))
+    for scale in (1, 3):
+        weight[:] = scale
+        actual = nonoverlapping_conv_transpose(values, weight, None, compute_fp16=compute_fp16)
+        np.testing.assert_array_equal(host_array(actual), np.full((1, 2, 2, 2, 1), scale))
+
+
+@pytest.mark.metal
 @settings(max_examples=12, deadline=None, derandomize=True)
 @given(
     axis=st.integers(0, 2),

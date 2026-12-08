@@ -11,6 +11,8 @@ from typing import Protocol, cast
 import numpy as np
 import numpy.typing as npt
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from nnunet_reference.arrays import host_array
 from nnunet_reference.oracle.network import build_torch_plain_conv_unet
 
@@ -344,3 +346,79 @@ def test_load_model_bundle_reads_radnn_safetensors_in_place(
     (converted / "fold_0" / "checkpoint_final").rename(source / "fold_0" / "checkpoint_final")
     with pytest.raises(ContractError, match="cannot mix MLX and SafeTensors"):
         load_model_bundle(source)
+
+
+@pytest.mark.host
+@settings(max_examples=16, deadline=None, derandomize=True)
+@given(
+    half=st.booleans(),
+    axes=st.lists(st.integers(0, 2), unique=True, max_size=3).map(sorted),
+    alias_kind=st.sampled_from(("decoder.encoder", "all_modules")),
+    conflict=st.booleans(),
+    shape=st.tuples(st.integers(1, 3), st.integers(1, 4)),
+    seed=st.integers(0, 500),
+)
+def test_radnn_checkpoint_resolves_aliases_and_rejects_conflicts_property(
+    half: bool,
+    axes: list[int],
+    alias_kind: str,
+    conflict: bool,
+    shape: tuple[int, int],
+    seed: int,
+) -> None:
+    """Resolve RadNN v1 aliases by identity and reject conflicting targets."""
+    from tempfile import TemporaryDirectory
+
+    from nnunet_mlx.storage.radnn_checkpoint import (
+        read_radnn_checkpoint,
+        read_radnn_checkpoint_metadata,
+    )
+
+    dtype = np.float16 if half else np.float32
+    rng = np.random.default_rng(seed)
+    main_w = cast(Weight, rng.normal(size=shape).astype(dtype))
+    other_w = cast(Weight, rng.normal(size=shape).astype(dtype))
+    key = "encoder.stages.0.0.convs.0.conv.weight"
+    alias = (
+        f"decoder.{key}"
+        if alias_kind == "decoder.encoder"
+        else "encoder.stages.0.0.convs.0.all_modules.0.weight"
+    )
+    target = "other" if conflict else key
+
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / _CHECKPOINT
+        state = {
+            "network_weights": {
+                "$type": "OrderedDict",
+                "items": [
+                    [key, {"$type": "tensor", "name": key}],
+                    ["other", {"$type": "tensor", "name": "other"}],
+                    [alias, {"$type": "tensor", "name": target}],
+                ],
+            },
+            "trainer_name": "nnUNetTrainer",
+            "init_args": {"configuration": "3d_fullres", "fold": 0},
+            "current_epoch": 5,
+            "inference_allowed_mirroring_axes": {"$type": "tuple", "items": axes},
+        }
+        save_file = cast(_SaveSafeFile, import_module("safetensors.numpy").save_file)
+        save_file(
+            {
+                key: main_w,
+                "other": other_w,
+                _STATE: np.frombuffer(json.dumps(state).encode("utf-8"), dtype=np.uint8),
+            },
+            path,
+            metadata={"format": json.dumps("nnunetv2-checkpoint"), "format_version": "1"},
+        )
+        meta = read_radnn_checkpoint_metadata(path)
+        assert meta["inference_allowed_mirroring_axes"] == tuple(axes)
+        if conflict:
+            with pytest.raises(ContractError, match="conflicting RadNN"):
+                read_radnn_checkpoint(path)
+        else:
+            loaded = read_radnn_checkpoint(path)
+            weights = cast(dict[str, Weight], loaded["network_weights"])
+            assert weights[alias] is weights[key]
+            np.testing.assert_array_equal(weights[key], main_w)

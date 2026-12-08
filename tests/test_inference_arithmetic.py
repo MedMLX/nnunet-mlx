@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
+from typing import cast
+from weakref import ReferenceType, ref
 
 import numpy as np
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from nnunet_reference.arrays import host_array
 from nnunet_reference.oracle.fixtures import raw_inference_fixture
 
@@ -332,3 +337,142 @@ def test_fast_fp16_preserves_fp32_weights_and_closely_matches_fast_fp32(
     assert getattr(bundle.models[0], "inference_precision", None) == "fast-fp16"
     with pytest.raises(ContractError, match="compile_models=False"):
         ModelFolderPredictor(bundle, compile_models=True)
+
+
+@pytest.mark.metal
+@settings(max_examples=12, deadline=None, derandomize=True)
+@given(
+    residual=st.booleans(),
+    in_channels=st.integers(1, 3),
+    num_classes=st.integers(2, 5),
+    conv_bias=st.booleans(),
+    seed=st.integers(0, 500),
+)
+def test_fast_fp16_preserves_fp32_parameters_and_tracks_fp32_across_topologies(
+    tiny_residual_spec: ResidualEncoderUNetSpec,
+    residual: bool,
+    in_channels: int,
+    num_classes: int,
+    conv_bias: bool,
+    seed: int,
+) -> None:
+    """Enable FP16 conv/upsample compute while keeping FP32 parameters and outputs."""
+    from nnunet_mlx.model.network import (
+        ConvNorm,
+        NonOverlappingConvTranspose3d,
+        PlainConvUNet,
+        ResidualEncoderUNet,
+        configure_fast_fp16,
+    )
+
+    mx, _ = import_mlx()
+    mx.random.seed(seed)
+    if residual:
+        spec = replace(
+            tiny_residual_spec,
+            input_channels=in_channels,
+            num_classes=num_classes,
+            features=(16, 32, 32),
+            conv_bias=conv_bias,
+        )
+        model32: PlainConvUNet | ResidualEncoderUNet = ResidualEncoderUNet(spec)
+        model16: PlainConvUNet | ResidualEncoderUNet = ResidualEncoderUNet(spec)
+    else:
+        plain_spec = PlainConvUNetSpec(
+            input_channels=in_channels,
+            num_classes=num_classes,
+            features=(16, 32),
+            kernel_sizes=((3, 3, 3), (3, 3, 3)),
+            strides=((1, 1, 1), (2, 2, 2)),
+            encoder_convs=(2, 2),
+            decoder_convs=(2,),
+            conv_bias=conv_bias,
+        )
+        model32 = PlainConvUNet(plain_spec)
+        model16 = PlainConvUNet(plain_spec)
+
+    model32.eval()
+    model16.eval()
+    model16.load_weights(tree_flatten(model32.parameters()))
+    configure_fast_fp16(model16)
+    validate_inference_execution(model16)
+
+    assert model16.inference_precision == "fast-fp16"
+    assert all(value.dtype == mx.float32 for _, value in tree_flatten(model16.parameters()))
+    for _, layer in model16.named_modules():
+        if isinstance(layer, (ConvNorm, NonOverlappingConvTranspose3d)):
+            assert layer.compute_fp16 is True
+
+    raw_input = np.random.default_rng(seed).normal(
+        size=(1, 8, 8, 8, in_channels)
+    ).astype(np.float32)
+    values = mx.array(raw_input)
+    out32 = host_array(model32(values))
+    logits16 = model16(values)
+    assert logits16.dtype == mx.float32
+    out16 = host_array(logits16)
+    assert np.all(np.isfinite(out16))
+    assert float(np.max(np.abs(out32 - out16))) < 0.1
+
+
+@pytest.mark.host
+@settings(max_examples=20, deadline=None, derandomize=True)
+@given(
+    count=st.integers(1, 5),
+    accumulation=st.sampled_from(("float32", "nnunet-fp16")),
+    negative_zero=st.booleans(),
+    seed=st.integers(0, 1000),
+)
+@example(count=1, accumulation="nnunet-fp16", negative_zero=True, seed=0)
+@example(count=3, accumulation="nnunet-fp16", negative_zero=False, seed=7)
+def test_combine_fold_logits_streams_exact_accumulation_and_releases_folds(
+    count: int, accumulation: str, negative_zero: bool, seed: int,
+) -> None:
+    """Stream folds in accumulation order, preserve -0.0 at count=1, and release prior folds."""
+    from nnunet_mlx.prediction.inference import LogitArray, combine_fold_logits
+
+    rng = np.random.default_rng(seed)
+    dtype = np.float16 if accumulation == "nnunet-fp16" else np.float32
+    raw_folds: list[LogitArray] = []
+    for index in range(count):
+        arr = cast(LogitArray, rng.normal(scale=4.0, size=(2, 3, 4)).astype(dtype))
+        if index == 0 and negative_zero:
+            arr[0, 0, 0] = dtype(-0.0)
+        raw_folds.append(arr)
+
+    if count == 3 and accumulation == "nnunet-fp16":
+        # Non-associative cancellation check: 2048 + 1 - 2048 == 0 in order.
+        raw_folds[0][0, 0, 0] = np.float16(2048.0)
+        raw_folds[1][0, 0, 0] = np.float16(1.0)
+        raw_folds[2][0, 0, 0] = np.float16(-2048.0)
+
+    expected = raw_folds[0].copy()
+    if count > 1:
+        for arr in raw_folds[1:]:
+            expected += arr
+        expected /= np.float32(count)
+
+    refs: list[ReferenceType[LogitArray]] = []
+
+    def stream_folds() -> Iterator[LogitArray]:
+        for idx, arr in enumerate(raw_folds):
+            if idx >= 2:
+                assert refs[-1]() is None
+            fold = arr.copy()
+            if idx >= 1:
+                refs.append(ref(fold))
+            yield fold
+            del fold
+        raw_folds.clear()
+
+    actual = combine_fold_logits(stream_folds(), count=count, accumulation=accumulation)
+    view_type = np.uint16 if accumulation == "nnunet-fp16" else np.uint32
+    assert actual.dtype == np.dtype(dtype)
+    np.testing.assert_array_equal(actual.view(view_type), expected.view(view_type), strict=True)
+
+    bad: list[LogitArray] = [
+        cast(LogitArray, np.ones((2, 2, 2), dtype=dtype)) for _ in range(count)
+    ]
+    bad[-1][0, 0, 0] = dtype(float("inf"))
+    with pytest.raises(ContractError, match="non-finite"):
+        combine_fold_logits(iter(bad), count=count, accumulation=accumulation)

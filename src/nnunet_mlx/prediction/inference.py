@@ -91,17 +91,22 @@ def combine_fold_logits(
     if count < 1:
         raise ContractError("fold inference requires at least one model")
     stream = iter(folds)
-    if accumulation == "nnunet-fp16":
-        # The source adds already rounded folds, including the first fold.
-        stream = (np.asarray(values, dtype=np.float16) for values in stream)
-    # Each sliding-window fold is finite and owns its storage.
-    total = next(stream)
+    fp16 = accumulation == "nnunet-fp16"
+    first = next(stream)
+    # The source adds already rounded folds, including the first fold.
+    total: LogitArray = np.asarray(first, dtype=np.float16) if fp16 else first
+    del first
     if count == 1:
+        if not np.isfinite(total).all():
+            raise ContractError("fold averaging produced non-finite logits")
         return total
     for values in stream:
+        term = np.asarray(values, dtype=np.float16) if fp16 else values
+        del values
         # Leave overflow to the finite check, independent of caller NumPy settings.
         with np.errstate(over="ignore"):
-            total += values
+            total += term
+        del term
     # A finite half-precision mean may round below the smallest subnormal.
     with np.errstate(under="ignore"):
         total /= np.float32(count)

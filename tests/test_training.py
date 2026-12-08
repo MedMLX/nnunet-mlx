@@ -781,3 +781,65 @@ def test_hosted_multifold_ct_training_isolates_fold_stats_and_runs_ensemble(
     folder_out = tmp_path / "pred-folder"
     folder_res = ModelFolderPredictor(bundle).predict_folder(raw / "imagesTr", folder_out)
     assert len(folder_res.predictions) == 4
+
+
+@pytest.mark.metal
+def test_resume_bounds_enforce_completed_epoch_limits(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    """Reject invalid epoch targets and changed settings across resume bounds."""
+    import shutil
+
+    from nnunet_mlx import prepare_training_data, train_model
+
+    root = tmp_path_factory.mktemp("resume-bounds")
+    raw = root / "raw"
+    _write_dataset(raw)
+    prepared = prepare_training_data(raw, root / "prepared", patch_size=(16, 16, 16))
+    baseline = root / "baseline"
+    train_model(prepared, baseline, epochs=2, options={"steps_per_epoch": 1, "validate_every": 2})
+
+    @settings(max_examples=8, deadline=None, derandomize=True)
+    @given(
+        target=st.integers(0, 3),
+        stop_immediately=st.booleans(),
+        change_lr=st.booleans(),
+    )
+    @example(target=0, stop_immediately=False, change_lr=False)
+    @example(target=1, stop_immediately=False, change_lr=False)
+    @example(target=2, stop_immediately=False, change_lr=False)
+    @example(target=3, stop_immediately=True, change_lr=False)
+    def check_bounds(target: int, stop_immediately: bool, change_lr: bool) -> None:
+        run = root / f"case-{target}-{int(stop_immediately)}-{int(change_lr)}"
+        if run.exists():
+            shutil.rmtree(run)
+        shutil.copytree(baseline, run, symlinks=True)
+
+        if change_lr:
+            with pytest.raises(ContractError, match="cannot change training settings"):
+                train_model(
+                    prepared, run, epochs=target, resume=True, options={"learning_rate": 5e-4},
+                )
+            return
+        if target < 1:
+            with pytest.raises(ContractError, match="must be positive"):
+                train_model(prepared, run, epochs=target, resume=True)
+            return
+        if target < 2:
+            with pytest.raises(ContractError, match="already completed 2 epochs"):
+                train_model(prepared, run, epochs=target, resume=True)
+            return
+
+        final = train_model(
+            prepared,
+            run,
+            epochs=target,
+            resume=True,
+            stop_requested=(lambda: True) if stop_immediately else None,
+        )
+        expected_epochs = 2 if (target == 2 or stop_immediately) else target
+        assert read_json_object(final / "state.json")["current_epoch"] == expected_epochs
+        metrics = json.loads((run / "metrics.json").read_text(encoding="utf-8"))
+        assert len(metrics) == expected_epochs
+
+    check_bounds()

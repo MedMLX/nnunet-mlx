@@ -550,6 +550,8 @@ def _accumulate_logits(
     window_shape = (patch[0], *spatial[1:])
     logits = mx.zeros((*window_shape, num_classes), dtype=dtype)
     origin = 0
+    ring = 0
+    depth = patch[0]
     weights = nnunet_fp16_gaussian(patch) if upstream_fp16 else gaussian_importance(patch)
     gather = None
     gaussian = mx.array(weights)[..., None]
@@ -592,28 +594,43 @@ def _accumulate_logits(
     while True:
         upcoming = next(tiles, None)
         prediction = queued.pop()
-        local = (slice(slices[0].start - origin, slices[0].stop - origin), *slices[1:])
-        updated = None
+        if slices[0].start != origin or slices[0].stop != origin + depth:
+            raise AssertionError("tile depth slice must align with the active ring window")
+        parts = _ring_slices(slices[1:], ring, depth)
+        pending_updates: list[tuple[tuple[slice, ...], array]] = []
         if upstream_fp16:
-            updated = add_weighted_tile(logits[local], prediction[0], gaussian)
-            mx.async_eval(updated)
+            scores = prediction[0]
+            for window_slice, tile_slice in parts:
+                updated = add_weighted_tile(
+                    logits[window_slice], scores[tile_slice], gaussian[tile_slice],
+                )
+                pending_updates.append((window_slice, updated))
+            mx.async_eval(*(item for _, item in pending_updates))
         else:
-            logits = cast(IndexedUpdates, logits.at)[local].add(prediction[0] * gaussian)
+            scores = prediction[0]
+            for window_slice, tile_slice in parts:
+                logits = cast(IndexedUpdates, logits.at)[window_slice].add(
+                    scores[tile_slice] * gaussian[tile_slice]
+                )
         # The update retains the operands it needs. Extra Python references
         # can keep tile buffers alive during the next forward.
-        del prediction
+        del prediction, scores
         if upcoming is not None and not finish_update_first:
             queued.append(forward(upcoming))
-        if updated is not None:
+        if pending_updates:
             # Finishing the tile first drops its view of the window, letting the
             # slice update reuse the buffer instead of copying the whole window.
-            mx.eval(updated)
-            logits[local] = updated
-            del updated
+            mx.eval(*(item for _, item in pending_updates))
+            for window_slice, updated in pending_updates:
+                logits[window_slice] = updated
+            del pending_updates
         if normalizer is None:
             mx.async_eval(logits)
         else:
-            normalizer = cast(IndexedUpdates, normalizer.at)[local].add(gaussian)
+            for window_slice, tile_slice in parts:
+                normalizer = cast(IndexedUpdates, normalizer.at)[window_slice].add(
+                    gaussian[tile_slice]
+                )
             mx.async_eval(logits, normalizer)
         if upcoming is not None and finish_update_first:
             queued.append(forward(upcoming))
@@ -623,34 +640,57 @@ def _accumulate_logits(
         if following == origin:
             continue
         completed = following - origin
+        completed_logits, zero_slices = _ring_completed_window(logits, ring, completed, depth)
         if normalizer is not None:
-            finalize(origin, following, logits[:completed], normalizer[:completed])
+            completed_weights, _ = _ring_completed_window(normalizer, ring, completed, depth)
+            finalize(origin, following, completed_logits, completed_weights)
+            del completed_weights
         else:
             assert gather is not None
-            finalize(origin, following, logits[:completed], gather(origin, following))
+            finalize(origin, following, completed_logits, gather(origin, following))
+        del completed_logits
         if upcoming is None:
             break
-        # Carry the still-open overlap into a fresh window. Releasing the old
-        # window before allocating the new one bounds the peak to one window
-        # plus the overlap.
-        carried_logits = logits[completed:] * 1
-        carried_weights = None if normalizer is None else normalizer[completed:] * 1
-        if carried_weights is None:
-            mx.eval(carried_logits)
+        # Reuse the ring buffer in place: zero only the finalized planes so the
+        # carried overlap stays in position without allocating or copying a window.
+        for window_slice in zero_slices:
+            logits[window_slice] = 0
+            if normalizer is not None:
+                normalizer[window_slice] = 0
+        if normalizer is None:
+            mx.eval(logits)
         else:
-            mx.eval(carried_logits, carried_weights)
-        del logits
-        normalizer = None
-        overlap = patch[0] - completed
-        logits = mx.zeros((*window_shape, num_classes), dtype=dtype)
-        if carried_weights is not None:
-            normalizer = mx.zeros((*window_shape, 1), dtype=dtype)
-        if overlap:
-            logits[:overlap] = carried_logits
-            if normalizer is not None and carried_weights is not None:
-                normalizer[:overlap] = carried_weights
-        del carried_logits, carried_weights
+            mx.eval(logits, normalizer)
+        ring = 0 if completed >= depth else (ring + completed) % depth
         origin = following
+
+
+def _ring_slices(
+    spatial_tail: tuple[slice, ...], ring: int, depth: int,
+) -> tuple[tuple[tuple[slice, ...], slice], ...]:
+    """Map logical ``[0, depth)`` tile planes onto one or two contiguous ring slices."""
+    if ring == 0:
+        return (((slice(0, depth), *spatial_tail), slice(None)),)
+    first = depth - ring
+    return (
+        ((slice(ring, depth), *spatial_tail), slice(0, first)),
+        ((slice(0, ring), *spatial_tail), slice(first, depth)),
+    )
+
+
+def _ring_completed_window(
+    buffer: array, ring: int, completed: int, depth: int,
+) -> tuple[array, tuple[slice, ...]]:
+    """Return the finalized slab and the physical slices to clear before advancing."""
+    if ring + completed <= depth:
+        span = slice(ring, ring + completed)
+        return buffer[span], (span,)
+    first = depth - ring
+    second = completed - first
+    mx, _ = import_mlx()
+    slab = mx.concatenate((buffer[ring:], buffer[:second]), axis=0)
+    clear = (slice(None),) if completed >= depth else (slice(ring, depth), slice(0, second))
+    return slab, clear
 
 
 def _validate_request(
