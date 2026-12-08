@@ -36,7 +36,10 @@ _PrecisionOption = Annotated[
     str,
     typer.Option(
         "--precision",
-        help="fast-fp32, or source-fp32: MLX on Metal in the pinned Torch rounding order.",
+        help=(
+            "fast-fp32 (default), fast-fp16, or source-fp32: "
+            "MLX on Metal in the pinned Torch rounding order."
+        ),
     ),
 ]
 _SaveProbabilitiesOption = Annotated[

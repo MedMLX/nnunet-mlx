@@ -35,7 +35,7 @@ from nnunet_mlx.runtime import import_mlx
 _, _nn = import_mlx()
 
 if TYPE_CHECKING:
-    from mlx.core import array
+    from mlx.core import Dtype, array
     from mlx.nn import AvgPool2d, AvgPool3d, Conv3d
     from mlx.nn import Module as MlxModule
 else:
@@ -220,6 +220,7 @@ class ConvNorm(MlxModule):
             affine=spec.norm_affine,
         )
         self._leaky_slope = spec.leaky_slope
+        self.compute_fp16 = False
 
     def __call__(self, values: array) -> array:
         """Apply convolution and instance normalization to channels-last features."""
@@ -246,7 +247,7 @@ class ConvNorm(MlxModule):
             and not norm.differentiable
         ):
             return norm.normalize(
-                _unbiased_convolution(conv, values),
+                _unbiased_convolution(conv, values, compute_fp16=self.compute_fp16),
                 input_bias=conv.bias if "bias" in conv else None,
                 negative_slope=negative_slope,
             )
@@ -262,14 +263,19 @@ _PACKED_WEIGHT_CACHE = PackedWeightCache()
 _SPLIT_WEIGHT_CACHE: dict[tuple[int, int, int, object], tuple[weakref.ref[array], array]] = {}
 
 
-def _split_packed_weight(weight: array, start: int, end: int) -> array:
+def _split_packed_weight(
+    weight: array, start: int, end: int, *, dtype: Dtype | None = None
+) -> array:
     """Return the cached packed NAX weight for ``weight[..., start:end]``."""
     mx = _mx()
-    key = (id(weight), start, end, weight.dtype)
+    target_dtype = weight.dtype if dtype is None else dtype
+    key = (id(weight), start, end, target_dtype)
     hit = _SPLIT_WEIGHT_CACHE.get(key)
     if hit is not None and hit[0]() is weight:
         return hit[1]
-    packed = pack_weight(mx.contiguous(weight[..., start:end]), mx, layout="ndhwc")
+    sliced = mx.contiguous(weight[..., start:end])
+    source = sliced if sliced.dtype == target_dtype else sliced.astype(target_dtype)
+    packed = pack_weight(source, mx, layout="ndhwc")
     _SPLIT_WEIGHT_CACHE[key] = (
         weakref.ref(weight, lambda _: _SPLIT_WEIGHT_CACHE.pop(key, None)),
         packed,
@@ -306,7 +312,57 @@ def _nax_applies(
     )
 
 
-def _unbiased_convolution(conv: Conv3d, values: array | tuple[array, array]) -> array:
+def _nax_applies_fp16(
+    conv: Conv3d,
+    values: array,
+    weight: array,
+    *,
+    in_channels: int | None = None,
+) -> bool:
+    """Return whether FP16 ``nax_conv3d`` applies to this 3x3x3 layer with FP32 weights."""
+    mx = _mx()
+    if (
+        values.ndim != 5
+        or values.dtype != mx.float16
+        or weight.dtype not in (mx.float32, mx.float16)
+    ):
+        return False
+    if not (_all_ones(conv.stride) and _all_ones(conv.padding) and _all_ones(conv.dilation)):
+        return False
+    if not (nax_available(mx) and nax_eligible(weight, layout="ndhwc")):
+        return False
+    spatial = (int(values.shape[1]), int(values.shape[2]), int(values.shape[3]))
+    channels = int(values.shape[-1]) if in_channels is None else in_channels
+    return nax_conv3d_beneficial(
+        spatial,
+        channels,
+        int(weight.shape[0]),
+        stride=conv.stride,
+        dtype_bits=16,
+    )
+
+
+def configure_fast_fp16(model: Network) -> None:
+    """Enable FP16 3-D convolution compute while keeping weights and norms in FP32."""
+    model.inference_precision = "fast-fp16"
+    for _, layer in model.named_modules():
+        if isinstance(layer, ConvNorm):
+            layer.compute_fp16 = True
+
+
+def _convolve_part_fp16(conv: Conv3d, values: array, weight: array) -> array:
+    """Dispatch FP16 3-D convolution to NAX or native MLX ``mx.conv3d``."""
+    mx = _mx()
+    if _nax_applies_fp16(conv, values, weight):
+        packed = _PACKED_WEIGHT_CACHE.get(weight, layout="ndhwc", dtype=mx.float16, mx=mx)
+        zero_bias = mx.zeros((int(weight.shape[0]),), dtype=mx.float16)
+        return nax_conv3d(values, packed, zero_bias, layout="ndhwc", mx=mx)
+    return mx.conv3d(values, weight.astype(mx.float16), conv.stride, conv.padding, conv.dilation)
+
+
+def _unbiased_convolution(
+    conv: Conv3d, values: array | tuple[array, array], *, compute_fp16: bool = False
+) -> array:
     """Apply ``conv`` without its bias to ``values`` or to a channel-concatenated pair.
 
     On Apple M5 GPUs, qualified 3x3x3 stride-1 layers dispatch through
@@ -315,17 +371,54 @@ def _unbiased_convolution(conv: Conv3d, values: array | tuple[array, array]) -> 
     concatenation copy, up to 26% faster at 128^3 on M5 Max). One-channel FP32
     stems stay on ``small_channel_conv3d`` (bit-identical to ``mx.conv3d``);
     2..4-channel FP32 stems use ``nax_conv3d`` on M5 and ``small_channel_conv3d``
-    on M1--M4.
+    on M1--M4. Under ``fast-fp16``, 3-D layers with ``C_in > 1`` run in FP16 and
+    cast back to FP32 before normalization.
     """
     mx = _mx()
     weight = conv.weight
     if not isinstance(values, tuple):
         if _single_channel_kernel_applies(conv, values):
             return single_channel_conv3d(values, weight)
+        if (
+            compute_fp16
+            and values.ndim == 5
+            and values.dtype == mx.float32
+            and int(values.shape[-1]) > 1
+        ):
+            return _convolve_part_fp16(conv, values.astype(mx.float16), weight).astype(mx.float32)
         return _convolve_part(conv, values, weight)
     first, second = values
     c_first = int(first.shape[-1])
     c_second = int(second.shape[-1])
+    if (
+        compute_fp16
+        and first.ndim == 5
+        and first.dtype == mx.float32
+        and second.dtype == mx.float32
+    ):
+        first16 = first.astype(mx.float16)
+        second16 = second.astype(mx.float16)
+        if (
+            c_first % 16 == 0
+            and c_second % 16 == 0
+            and _nax_applies_fp16(conv, first16, weight, in_channels=c_first)
+            and _nax_applies_fp16(conv, second16, weight, in_channels=c_second)
+        ):
+            packed_first = _split_packed_weight(weight, 0, c_first, dtype=mx.float16)
+            packed_second = _split_packed_weight(
+                weight, c_first, int(weight.shape[-1]), dtype=mx.float16
+            )
+            zero_bias = mx.zeros((int(weight.shape[0]),), dtype=mx.float16)
+            return (
+                nax_conv3d(first16, packed_first, zero_bias, layout="ndhwc", mx=mx).astype(
+                    mx.float32
+                )
+                + nax_conv3d(second16, packed_second, zero_bias, layout="ndhwc", mx=mx).astype(
+                    mx.float32
+                )
+            )
+        joined = mx.concatenate((first16, second16), axis=-1)
+        return _convolve_part_fp16(conv, joined, weight).astype(mx.float32)
     if (
         c_first % 16 == 0
         and c_second % 16 == 0

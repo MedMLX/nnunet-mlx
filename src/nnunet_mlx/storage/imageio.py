@@ -44,6 +44,22 @@ class _NiftiArrayProxy(Protocol):
     def __array__(self, dtype: np.dtype[np.generic] | None = None, /) -> HostArray: ...
 
 
+class _Nifti1Header(Protocol):
+    """Typed subset of Nifti1Header mutators for strict Pyright."""
+
+    def set_data_dtype(self, datatype: np.dtype[np.generic] | type[np.generic]) -> None: ...
+
+    def set_xyzt_units(self, xyz: str | None = None, t: str | None = None) -> None: ...
+
+    def set_qform(
+        self, affine: npt.NDArray[np.float64], code: int | None = None, strip_shears: bool = True
+    ) -> None: ...
+
+    def set_sform(
+        self, affine: npt.NDArray[np.float64], code: int | None = None
+    ) -> None: ...
+
+
 _SUPPORTED_ENDINGS = {
     "NaturalImage2DIO": (".png", ".bmp", ".tif", ".tiff"),
     "SimpleITKIO": (".nii.gz", ".nrrd", ".mha", ".gipl"),
@@ -310,6 +326,33 @@ def _read_sitk_images(
     return data, properties
 
 
+def _sitk_nifti_affine(
+    spacing: tuple[float, ...],
+    origin: tuple[float, ...],
+    direction: tuple[float, ...],
+) -> npt.NDArray[np.float64] | None:
+    """Build ITK's LPS-to-RAS NIfTI affine for 2-D/3-D orthonormal SimpleITK geometry."""
+    dimensions = len(spacing)
+    if dimensions not in (2, 3) or any(value <= 0 for value in spacing):
+        return None
+    matrix = np.asarray(direction, dtype=np.float64).reshape(dimensions, dimensions)
+    if not np.allclose(matrix.T @ matrix, np.eye(dimensions), rtol=0.0, atol=1e-4):
+        return None
+    rot = np.eye(3, dtype=np.float64)
+    if dimensions == 3:
+        rot = np.diag((-1.0, -1.0, 1.0)) @ matrix
+        scale = np.asarray(spacing, dtype=np.float64)
+        translation = np.array([-origin[0], -origin[1], origin[2]], dtype=np.float64)
+    else:
+        rot[:2, :2] = -matrix
+        scale = np.array([spacing[0], spacing[1], 1.0], dtype=np.float64)
+        translation = np.array([-origin[0], -origin[1], 0.0], dtype=np.float64)
+    affine = np.eye(4, dtype=np.float64)
+    affine[:3, :3] = rot * scale[None, :]
+    affine[:3, 3] = translation
+    return affine
+
+
 def _write_sitk_segmentation(
     segmentation: HostArray,
     target: Path,
@@ -327,6 +370,20 @@ def _write_sitk_segmentation(
         if labels.shape[0] != 1:
             raise ContractError("2-D segmentation export requires singleton depth")
         labels = labels[0]
+    if target.name.casefold().endswith(".nii.gz"):
+        affine = _sitk_nifti_affine(spacing, origin, direction)
+        if affine is not None:
+            voxels = labels.transpose(2, 1, 0) if dimensions == 3 else labels.T
+            nibabel = import_module("nibabel")
+            image = cast("Nifti1Image", nibabel.Nifti1Image(voxels, affine))
+            header = cast(_Nifti1Header, image.header)
+            header.set_data_dtype(voxels.dtype)
+            header.set_xyzt_units("mm", "sec")
+            header.set_qform(affine, code=1)
+            header.set_sform(affine, code=1)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            save_nifti(image, target)
+            return
     sitk = import_module("SimpleITK")
     image = sitk.GetImageFromArray(labels)
     image.SetSpacing(spacing)

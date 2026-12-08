@@ -98,7 +98,7 @@ _SOURCE_PROFILES = {
         name=TOTALSEGMENTATOR_CT_SOURCE_PROFILE,
         models=tuple(
             InferenceModelIdentity(
-                dataset, trainer, "3d_fullres", ("source-fp32", "fast-fp32"),
+                dataset, trainer, "3d_fullres", ("source-fp32", "fast-fp32", "fast-fp16"),
             )
             for dataset, trainer in (
                 ("Dataset291_TotalSegmentator_part1_organs_1559subj", "nnUNetTrainerNoMirroring"),
@@ -148,7 +148,7 @@ _SOURCE_PROFILES = {
     DEFAULT_INFERENCE_SOURCE_PROFILE: InferenceSourceProfile(
         name=DEFAULT_INFERENCE_SOURCE_PROFILE,
         models=(
-            InferenceModelIdentity(None, NATIVE_TRAINER_NAME, None, "fast-fp32"),
+            InferenceModelIdentity(None, NATIVE_TRAINER_NAME, None, ("fast-fp32", "fast-fp16")),
             *(InferenceModelIdentity(None, trainer, None) for trainer in PLANS_BUILT_TRAINERS),
         ),
     ),

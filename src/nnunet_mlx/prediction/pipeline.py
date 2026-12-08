@@ -187,8 +187,10 @@ class ModelFolderPredictor:
     ) -> None:
         """Configure the model bundle, sliding-window settings and compilation policy."""
         self.bundle = bundle
-        if bundle.precision != "fast-fp32" and compile_models:
+        if bundle.precision == "source-fp32" and compile_models:
             raise ContractError("ordered inference arithmetic requires compile_models=False")
+        if bundle.precision != "fast-fp32" and compile_models:
+            raise ContractError(f"{bundle.precision} inference requires compile_models=False")
         self.compilation_enabled = compile_models
         models = (
             tuple(compile_inference_model(model) for model in bundle.models)

@@ -172,7 +172,7 @@ def check_request(
         step = parse_number(step_fraction, name="step_fraction")
         if not 0 < step <= 1:
             raise ContractError(f"step_fraction must be in (0, 1], got {step_fraction}")
-        if precision not in {"fast-fp32", SOURCE_FLOAT32}:
+        if precision not in {"fast-fp32", "fast-fp16", SOURCE_FLOAT32}:
             raise ContractError(f"unsupported precision {precision!r}")
         if source_profile is not None:
             resolve_inference_source_profile(source_profile)
@@ -220,7 +220,7 @@ def run(
         checkpoint_name: Checkpoint directory or v1 SafeTensors stem inside each
             fold; defaults to ``checkpoint_final``.
         source_profile: Compatibility profile; defaults to the nnU-Net v2.8.1 profile.
-        precision: ``fast-fp32`` (default), or ``source-fp32`` to run MLX kernels
+        precision: ``fast-fp32`` (default), ``fast-fp16``, or ``source-fp32`` to run MLX kernels
             on Metal in the pinned PyTorch CPU float32 operation order (only for
             the model profiles that admit it).
         step_fraction: Sliding-window step as a fraction of the patch, in (0, 1].

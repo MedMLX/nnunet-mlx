@@ -180,7 +180,7 @@ def validate_inference_execution(model: object) -> None:
     spec = getattr(model, "spec", None)
     if (
         isinstance(spec, ResidualEncoderUNetSpec)
-        and getattr(model, "inference_precision", "fast-fp32") != "fast-fp32"
+        and getattr(model, "inference_precision", "fast-fp32") == "source-fp32"
     ):
         execution_state = cast(InferenceExecutionState, model)
         if (

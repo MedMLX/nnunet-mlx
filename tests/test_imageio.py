@@ -424,3 +424,115 @@ def test_float_label_range_is_checked_before_narrowing(offset: int, signed: bool
         else:
             labels, _ = read_exported_segmentation("Tiff3DIO", path)
             assert int(labels[0, 0, 1, 1]) == int(sample)
+
+
+@pytest.mark.parametrize(
+    ("shape", "spacing", "origin", "direction", "maximum", "suffix"),
+    [
+        (
+            (4, 5, 6),
+            (0.7, 0.8, 2.5),
+            (-10.5, 22.25, -40.0),
+            (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
+            254,
+            ".nii.gz",
+        ),
+        (
+            (4, 5, 6),
+            (0.9, 1.1, 1.5),
+            (7.0, -8.5, 9.25),
+            (-1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0),
+            255,
+            ".nii.gz",
+        ),
+        (
+            (4, 5, 6),
+            (0.8, 0.9, 1.2),
+            (3.0, 4.0, -5.0),
+            (
+                float(np.cos(0.35)),
+                float(-np.sin(0.35)),
+                0.0,
+                float(np.sin(0.35) * np.cos(0.2)),
+                float(np.cos(0.35) * np.cos(0.2)),
+                float(-np.sin(0.2)),
+                float(np.sin(0.35) * np.sin(0.2)),
+                float(np.cos(0.35) * np.sin(0.2)),
+                float(np.cos(0.2)),
+            ),
+            12,
+            ".nii.gz",
+        ),
+        (
+            (1, 5, 6),
+            (0.6, 0.8),
+            (-4.0, 5.5),
+            (float(np.cos(0.4)), float(-np.sin(0.4)), float(np.sin(0.4)), float(np.cos(0.4))),
+            9,
+            ".nii.gz",
+        ),
+        (
+            (3, 4, 5),
+            (0.7, 0.8, 2.5),
+            (1.0, 2.0, 3.0),
+            (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
+            7,
+            ".nrrd",
+        ),
+    ],
+)
+def test_simpleitk_writer_matches_sitk_roundtrip_and_nrrd_fallback(
+    shape: tuple[int, int, int],
+    spacing: tuple[float, ...],
+    origin: tuple[float, ...],
+    direction: tuple[float, ...],
+    maximum: int,
+    suffix: str,
+) -> None:
+    """Fast .nii.gz SimpleITKIO export matches sitk.WriteImage geometry and voxels."""
+    sitk = import_module("SimpleITK")
+    segmentation = np.zeros(shape, dtype=np.int32)
+    segmentation[0, 1, 2] = maximum
+    if shape[0] > 1:
+        segmentation[-1, -2, -1] = 1
+    properties: dict[str, object] = {
+        "sitk_stuff": {
+            "spacing": spacing,
+            "origin": origin,
+            "direction": direction,
+        }
+    }
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        fast_path = root / f"fast{suffix}"
+        ref_path = root / f"ref{suffix}"
+
+        write_segmentation("SimpleITKIO", segmentation, fast_path, properties, overwrite=False)
+
+        ref_labels = segmentation.astype(np.uint8 if maximum < 255 else np.uint16)
+        if len(spacing) == 2:
+            ref_labels = ref_labels[0]
+        ref_image = sitk.GetImageFromArray(ref_labels)
+        ref_image.SetSpacing(spacing)
+        ref_image.SetOrigin(origin)
+        ref_image.SetDirection(direction)
+        sitk.WriteImage(ref_image, str(ref_path), True)
+
+        actual = sitk.ReadImage(str(fast_path))
+        expected = sitk.ReadImage(str(ref_path))
+
+        np.testing.assert_array_equal(
+            sitk.GetArrayFromImage(actual),
+            sitk.GetArrayFromImage(expected),
+            strict=True,
+        )
+        assert sitk.GetArrayFromImage(actual).dtype == sitk.GetArrayFromImage(expected).dtype
+        assert actual.GetSpacing() == expected.GetSpacing()
+        assert actual.GetOrigin() == expected.GetOrigin()
+        if all(value in (-1.0, 0.0, 1.0) for value in direction):
+            assert actual.GetDirection() == expected.GetDirection()
+        else:
+            np.testing.assert_allclose(
+                actual.GetDirection(), expected.GetDirection(), rtol=0.0, atol=1e-7,
+            )
+            np.testing.assert_allclose(actual.GetDirection(), direction, rtol=0.0, atol=1e-7)

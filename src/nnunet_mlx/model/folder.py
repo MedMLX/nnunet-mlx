@@ -61,7 +61,7 @@ class ModelBundle:
     input modalities in dataset.json; ``input_channels`` additionally counts the
     one-hot previous-stage channels of a cascade model. ``mirroring_axes`` are the
     spatial axes (plans axis order) used for test-time mirroring; the empty tuple
-    disables it. ``precision`` is ``"fast-fp32"`` or ``"source-fp32"``.
+    disables it. ``precision`` is ``"fast-fp32"``, ``"fast-fp16"``, or ``"source-fp32"``.
     """
 
     folder: Path
@@ -130,8 +130,8 @@ def load_model_bundle(
         checkpoint_name: Checkpoint stem inside each fold folder.
         source_profile: Name of the admitted model-identity profile the checkpoint
             identity is checked against.
-        precision: ``"fast-fp32"``, or ``"source-fp32"`` to follow the pinned
-            PyTorch CPU float32 operation order on Metal.
+        precision: ``"fast-fp32"``, ``"fast-fp16"``, or ``"source-fp32"`` to follow
+            the pinned PyTorch CPU float32 operation order on Metal.
 
     Raises:
         ContractError: If the folder, plans or dataset metadata are missing or
@@ -139,7 +139,7 @@ def load_model_bundle(
             fold, configuration or profile, an upstream ``.pth`` file is given,
             a fold contains both checkpoint formats, or folds disagree.
     """
-    if precision not in {"fast-fp32", "source-fp32"}:
+    if precision not in {"fast-fp32", "fast-fp16", "source-fp32"}:
         raise ContractError(f"unsupported inference precision {precision!r}")
     folder = Path(model_folder)
     profile = resolve_inference_source_profile(source_profile)
@@ -264,7 +264,11 @@ def load_model_bundle(
     # All folds share one network: the loop above leaves the last fold's weights
     # resident, which ``activation`` records so the wrappers can skip a reload.
     model.eval()
-    if precision != "fast-fp32":
+    if precision == "fast-fp16":
+        from nnunet_mlx.model.network import configure_fast_fp16
+
+        configure_fast_fp16(model)
+    elif precision != "fast-fp32":
         from nnunet_mlx.prediction.arithmetic import apply_inference_arithmetic
 
         apply_inference_arithmetic(

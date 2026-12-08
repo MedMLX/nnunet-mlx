@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 import pytest
 from nnunet_reference.arrays import host_array
+from nnunet_reference.oracle.fixtures import raw_inference_fixture
 
 from nnunet_mlx.errors import ContractError
 from nnunet_mlx.kernels.metal_instance_norm import (
@@ -15,8 +18,8 @@ from nnunet_mlx.kernels.metal_instance_norm import (
     inverse_standard_deviation,
     spatial_statistics,
 )
-from nnunet_mlx.model.topology import PlainConvUNetSpec
-from nnunet_mlx.runtime import import_mlx, tree_flatten
+from nnunet_mlx.model.topology import PlainConvUNetSpec, ResidualEncoderUNetSpec
+from nnunet_mlx.runtime import import_mlx, tree_flatten, validate_inference_execution
 
 
 @pytest.mark.oracle
@@ -238,3 +241,94 @@ def test_ordered_norm_nonpower_reduction_edges(
         expected_output = torch.nn.functional.instance_norm(source.movedim(-1, 1)).numpy()
     actual_output = instance_norm(mx.array(source.numpy()), mx.ones((1,)), mx.zeros((1,)), 1e-5)
     np.testing.assert_array_equal(np.moveaxis(host_array(actual_output), -1, 1), expected_output)
+
+
+@pytest.mark.metal
+def test_fast_fp16_preserves_fp32_weights_and_closely_matches_fast_fp32(
+    tmp_path: Path,
+    tiny_residual_spec: ResidualEncoderUNetSpec,
+) -> None:
+    """fast-fp16 runs 3-D convs in FP16 while keeping parameters and outputs FP32."""
+    from nnunet_mlx.model.folder import load_model_bundle
+    from nnunet_mlx.model.network import (
+        PlainConvUNet,
+        ResidualEncoderUNet,
+        configure_fast_fp16,
+    )
+    from nnunet_mlx.plans import PlansContract
+    from nnunet_mlx.prediction.pipeline import ModelFolderPredictor
+    from nnunet_mlx.storage.checkpoint import (
+        CheckpointIdentity,
+        InferenceCheckpointState,
+        save_inference_checkpoint,
+    )
+
+    mx, _ = import_mlx()
+    mx.random.seed(907)
+    plain_spec = PlainConvUNetSpec(
+        input_channels=1,
+        num_classes=3,
+        features=(16, 32),
+        kernel_sizes=((3, 3, 3), (3, 3, 3)),
+        strides=((1, 1, 1), (2, 2, 2)),
+        encoder_convs=(2, 2),
+        decoder_convs=(2,),
+        conv_bias=True,
+    )
+    res_spec = replace(tiny_residual_spec, features=(16, 32, 32))
+    values = mx.random.normal((1, 8, 8, 8, 1))
+
+    pairs: tuple[
+        tuple[PlainConvUNet | ResidualEncoderUNet, PlainConvUNet | ResidualEncoderUNet], ...
+    ] = (
+        (PlainConvUNet(plain_spec), PlainConvUNet(plain_spec)),
+        (ResidualEncoderUNet(res_spec), ResidualEncoderUNet(res_spec)),
+    )
+    for model32, model16 in pairs:
+        model32.eval()
+        model16.eval()
+        params = tree_flatten(model32.parameters())
+        model16.load_weights(params)
+        configure_fast_fp16(model16)
+        validate_inference_execution(model16)
+        assert model16.inference_precision == "fast-fp16"
+        assert all(value.dtype == mx.float32 for _, value in tree_flatten(model16.parameters()))
+
+        logits32 = model32(values)
+        logits16 = model16(values)
+        assert logits16.dtype == mx.float32
+        arr32 = host_array(logits32)
+        arr16 = host_array(logits16)
+        assert np.all(np.isfinite(arr16))
+        assert float(np.max(np.abs(arr32 - arr16))) < 0.05
+        equal = np.argmax(arr32, axis=-1) == np.argmax(arr16, axis=-1)
+        agreement = int(np.count_nonzero(equal)) / equal.size
+        assert agreement > 0.99
+
+    plans, dataset = raw_inference_fixture()
+    folder_spec = PlainConvUNetSpec.from_plans(
+        PlansContract.from_payload(plans, configuration="3d_fullres").topology_payload(),
+        configuration="3d_fullres",
+        input_channels=1,
+        num_classes=2,
+    )
+    folder = tmp_path / "model"
+    folder.mkdir()
+    (folder / "plans.json").write_text(json.dumps(plans), encoding="utf-8")
+    (folder / "dataset.json").write_text(json.dumps(dataset), encoding="utf-8")
+    save_inference_checkpoint(
+        folder / "fold_0" / "checkpoint_final",
+        model=PlainConvUNet(folder_spec),
+        state=InferenceCheckpointState(
+            identity=CheckpointIdentity("nnUNetTrainer", "3d_fullres", 0),
+            current_epoch=1000,
+            spatial_dims=3,
+            inference_allowed_mirroring_axes=(0, 1, 2),
+            dropped_source_keys=(),
+        ),
+    )
+    bundle = load_model_bundle(folder, configuration="3d_fullres", precision="fast-fp16")
+    assert bundle.precision == "fast-fp16"
+    assert getattr(bundle.models[0], "inference_precision", None) == "fast-fp16"
+    with pytest.raises(ContractError, match="compile_models=False"):
+        ModelFolderPredictor(bundle, compile_models=True)
