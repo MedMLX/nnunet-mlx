@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Protocol, cast
 
 import numpy as np
 import numpy.typing as npt
+from medmlx_core.volumes import save_nifti
 
 from nnunet_mlx.contracts import parse_mapping as _mapping
 from nnunet_mlx.contracts import parse_number
@@ -618,7 +619,7 @@ def _write_nibabel_segmentation(
             RuntimeWarning, stacklevel=2,
         )
     target.parent.mkdir(parents=True, exist_ok=True)
-    import_module("nibabel").save(image, str(target))
+    save_nifti(image, target)
 
 
 def _input_paths(image_files: Sequence[str | Path]) -> tuple[Path, ...]:

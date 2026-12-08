@@ -14,15 +14,15 @@ from nnunet_mlx.cli import main
 pytestmark = pytest.mark.host
 
 # The liver bundle revision in the released README; no weights are fetched here.
-REVISION = "574a9c601b9b1a9e906ce985fbd46b106c5b7caa"
+REVISION = "efdb43a4944f5e9deb7890b8a122218972685fee"
 
 
 # Each model's pinned Hub commit; a cache marked with another commit is not complete.
 @pytest.mark.parametrize(("model_id", "repo", "revision"), [
     ("nnunet-liver", "MedMLX--nnunet-liver-mlx", REVISION),
-    ("nnunet-autopet", "MedMLX--nnunet-autopet-mlx", "459d23802ae289be0f6539d40ca70c7facb1a9de"),
-    ("nnunet-pancreas", "MedMLX--nnunet-pancreas-mlx", "b2d5f14bb31f9793e3d9ab2c24096427eea983ae"),
-    ("nnunet-brats2021", "MedMLX--nnunet-brats-mlx", "7632a1f3c74d350eb6f2daeb35b43b75ef7601bd"),
+    ("nnunet-autopet", "MedMLX--nnunet-autopet-mlx", "64e9347665d1a5c17b3b0a3417569f3f23cbb17c"),
+    ("nnunet-pancreas", "MedMLX--nnunet-pancreas-mlx", "d343c069000c65e20bf74cb8cba3f4867cbcb557"),
+    ("nnunet-brats2021", "MedMLX--nnunet-brats-mlx", "5c409d77a739d32d64fd06f15e51616fbc599212"),
 ])
 def test_download_reuses_the_selected_model_cache_offline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],

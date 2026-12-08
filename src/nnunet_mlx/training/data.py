@@ -168,6 +168,7 @@ def prepare_training_data(
     patch_size: tuple[int, ...] | None = None,
     splits_file: str | Path | None = None,
     fold: int | str = 0,
+    refit_ct_intensities: bool = False,
 ) -> PreparedDataset:
     """Prepare a raw dataset with ``dataset.json``, ``imagesTr`` and ``labelsTr``.
 
@@ -224,6 +225,21 @@ def prepare_training_data(
         if configuration is None:
             configuration = "3d_fullres" if "3d_fullres" in available else "2d"
         plans = PlansContract.from_payload(payload, configuration=configuration)
+        if refit_ct_intensities:
+            ct_channels = tuple(
+                channel
+                for channel, scheme in enumerate(plans.configuration.normalization_schemes)
+                if scheme == "CTNormalization"
+            )
+            if ct_channels:
+                fit_reader = resolve_image_reader(plans.image_reader_writer, file_ending=ending)
+                training_cases = [cases[case] for case in split.train]
+                ct_intensities = _ct_intensity_statistics(
+                    training_cases, label_files, fit_reader, semantics, channels, ct_channels,
+                )
+                refitted = dict(payload)
+                refitted["foreground_intensity_properties_per_channel"] = ct_intensities
+                plans = PlansContract.from_payload(refitted, configuration=configuration)
     if plans.configuration.previous_stage_name is not None:
         raise ContractError("training requires a single-stage configuration")
     reader = resolve_image_reader(plans.image_reader_writer, file_ending=ending)

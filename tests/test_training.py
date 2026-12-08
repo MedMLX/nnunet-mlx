@@ -580,6 +580,43 @@ def test_hosted_folder_train_stop_resume_warm_start_and_predict(tmp_path: Path) 
     final_dir = model_dir / "fold_0" / "checkpoint_final"
     assert final_dir.is_dir() and not final_dir.is_symlink()
 
+    # Resume must reject changed training settings or configuration instead of ignoring them.
+    from medmlx_core.errors import ModelExecutionError
+
+    with pytest.raises(
+        ModelExecutionError, match="resume cannot change training settings: learning_rate"
+    ):
+        nnunet_folder.train(
+            dataset_dir=raw,
+            model_dir=model_dir,
+            work_dir=work_dir,
+            device="mlx",
+            split=split,
+            epochs=2,
+            progress=noop,
+            stop_requested=lambda: False,
+            resume=True,
+            configuration="2d",
+            learning_rate=5e-4,
+            steps_per_epoch=1,
+            validate_every=1,
+        )
+    with pytest.raises(ModelExecutionError, match="resume cannot change configuration"):
+        nnunet_folder.train(
+            dataset_dir=raw,
+            model_dir=model_dir,
+            work_dir=work_dir,
+            device="mlx",
+            split=split,
+            epochs=2,
+            progress=noop,
+            stop_requested=lambda: False,
+            resume=True,
+            configuration="3d_fullres",
+            steps_per_epoch=1,
+            validate_every=1,
+        )
+
     # Resume finishes epoch 2 without re-preparing the dataset.
     resumed_reports: list[dict[str, object]] = []
 
@@ -632,3 +669,115 @@ def test_hosted_folder_train_stop_resume_warm_start_and_predict(tmp_path: Path) 
     )
     assert warm["status"] == "completed"
     assert warm["epochs_completed"] == {"0": 1}
+
+
+@pytest.mark.metal
+def test_hosted_multifold_ct_training_isolates_fold_stats_and_runs_ensemble(
+    tmp_path: Path,
+) -> None:
+    """Multi-fold CT training keeps per-fold intensity fits leak-free and runnable."""
+    from nnunet_mlx.model.folder import load_model_bundle
+    from nnunet_mlx.named_models import folder as nnunet_folder
+    from nnunet_mlx.prediction.pipeline import ModelFolderPredictor
+
+    raw = tmp_path / "raw"
+    (raw / "imagesTr").mkdir(parents=True)
+    (raw / "labelsTr").mkdir()
+    (raw / "dataset.json").write_text(
+        json.dumps(
+            {
+                "channel_names": {"0": "CT"},
+                "labels": {"background": 0, "lesion": 1},
+                "file_ending": ".nii.gz",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (raw / "splits_final.json").write_text(
+        json.dumps([
+            {"train": ["case0", "case1"], "val": ["case2", "case3"]},
+            {"train": ["case2", "case3"], "val": ["case0", "case1"]},
+        ]),
+        encoding="utf-8",
+    )
+    shape = (16, 16, 16)
+    affine = np.eye(4)
+    nibabel = import_module("nibabel")
+    for case, intensity in (("case0", 100.0), ("case1", 200.0), ("case2", 600.0), ("case3", 800.0)):
+        image = np.full(shape, -1000.0, dtype=np.float32)
+        target = np.zeros(shape, dtype=np.uint8)
+        image[4:10] = intensity
+        target[4:10] = 1
+        nibabel.save(Nifti1Image(image, affine), raw / "imagesTr" / f"{case}_0000.nii.gz")
+        nibabel.save(Nifti1Image(target, affine), raw / "labelsTr" / f"{case}.nii.gz")
+
+    model_dir = tmp_path / "model"
+    work_dir = tmp_path / "work"
+
+    def noop(**_fields: object) -> None:
+        pass
+
+    result = nnunet_folder.train(
+        dataset_dir=raw,
+        model_dir=model_dir,
+        work_dir=work_dir,
+        device="mlx",
+        split={"folds": [0, 1]},
+        epochs=1,
+        progress=noop,
+        stop_requested=lambda: False,
+        configuration="3d_fullres",
+        steps_per_epoch=1,
+        validate_every=1,
+    )
+    assert result["status"] == "completed"
+    assert result["folds"] == [0, 1]
+
+    expected_fold0 = {
+        "0": {"mean": 150.0, "std": 50.0, "percentile_00_5": 100.0, "percentile_99_5": 200.0}
+    }
+    expected_fold1 = {
+        "0": {"mean": 700.0, "std": 100.0, "percentile_00_5": 600.0, "percentile_99_5": 800.0}
+    }
+    assert read_json_object(work_dir / "prepared_fold_0/plans.json")[
+        "foreground_intensity_properties_per_channel"
+    ] == expected_fold0
+    assert read_json_object(work_dir / "prepared_fold_1/plans.json")[
+        "foreground_intensity_properties_per_channel"
+    ] == expected_fold1
+    assert read_json_object(model_dir / "fold_0/plans.json")[
+        "foreground_intensity_properties_per_channel"
+    ] == expected_fold0
+    assert read_json_object(model_dir / "fold_1/plans.json")[
+        "foreground_intensity_properties_per_channel"
+    ] == expected_fold1
+
+    bundle = load_model_bundle(model_dir)
+    assert len(bundle.fold_plans) == 2
+    assert bundle.fold_plans[0].intensity_properties == expected_fold0
+    assert bundle.fold_plans[1].intensity_properties == expected_fold1
+
+    test_img = raw / "imagesTr" / "case0_0000.nii.gz"
+    ensemble = nnunet_folder.run(
+        weights_path=model_dir,
+        image_path=test_img,
+        output_dir=tmp_path / "pred-ensemble",
+        use_mirroring=False,
+    )
+    assert Path(ensemble["outputs"]["mask"]).is_file()
+    fold1_only = nnunet_folder.run(
+        weights_path=model_dir,
+        image_path=test_img,
+        output_dir=tmp_path / "pred-fold1",
+        folds=[1],
+        use_mirroring=False,
+    )
+    assert Path(fold1_only["outputs"]["mask"]).is_file()
+
+    nifti_pred = ModelFolderPredictor(bundle).predict_nifti(
+        Nifti1Image.from_filename(str(test_img))
+    )
+    assert nifti_pred.shape == shape
+    folder_out = tmp_path / "pred-folder"
+    folder_res = ModelFolderPredictor(bundle).predict_folder(raw / "imagesTr", folder_out)
+    assert len(folder_res.predictions) == 4

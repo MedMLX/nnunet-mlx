@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
@@ -13,7 +13,8 @@ import numpy.typing as npt
 
 from nnunet_mlx.data.preprocessing import preprocess_raw_case
 from nnunet_mlx.errors import ContractError
-from nnunet_mlx.prediction.export import infer_prediction, restore_inference
+from nnunet_mlx.prediction.export import RestoredPrediction, infer_prediction, restore_inference
+from nnunet_mlx.prediction.inference import LogitArray, average_fold_logits, combine_fold_logits
 from nnunet_mlx.storage.imageio import nifti_label_image, resolve_image_reader
 
 if TYPE_CHECKING:
@@ -103,14 +104,44 @@ def _predict_nifti(
     if return_probabilities:
         properties.update(_reader_geometry(image, active, reader))
     reoriented_affine = active.affine if reorient else None
-    prepared = preprocess_raw_case(data, properties, bundle.plans, prefer_mlx=True)
-    del values, data, active
-    inference, _ = infer_prediction(
-        runner, prepared.data, prepared.properties, bundle.plans, bundle.semantics,
-        host_logits=return_probabilities,
-    )
-    properties = prepared.properties
-    del prepared
+    if bundle.fold_plans:
+        fold_properties: dict[str, object] | None = None
+
+        def _fold_logits() -> Iterator[LogitArray]:
+            nonlocal fold_properties
+            for model, fold_plan in zip(runner.models, bundle.fold_plans, strict=True):
+                prepared = preprocess_raw_case(data, properties, fold_plan, prefer_mlx=True)
+                if fold_properties is None:
+                    fold_properties = prepared.properties
+                logits = average_fold_logits(
+                    (model,),
+                    prepared.data,
+                    patch_size=runner.patch_size,
+                    num_outputs=runner.num_outputs,
+                    mirroring_axes=runner.mirroring_axes,
+                    step_fraction=runner.step_fraction,
+                    accumulation=runner.accumulation,
+                )
+                del prepared
+                yield logits
+
+        inference: LogitArray | RestoredPrediction = combine_fold_logits(
+            _fold_logits(),
+            count=len(bundle.fold_plans),
+            accumulation=runner.accumulation,
+        )
+        del values, data, active
+        assert fold_properties is not None
+        properties = fold_properties
+    else:
+        prepared = preprocess_raw_case(data, properties, bundle.plans, prefer_mlx=True)
+        del values, data, active
+        inference, _ = infer_prediction(
+            runner, prepared.data, prepared.properties, bundle.plans, bundle.semantics,
+            host_logits=return_probabilities,
+        )
+        properties = prepared.properties
+        del prepared
     restored = restore_inference(
         inference, properties, bundle.plans, bundle.semantics,
         return_probabilities=return_probabilities,

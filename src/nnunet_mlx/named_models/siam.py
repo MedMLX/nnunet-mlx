@@ -7,6 +7,7 @@ from typing import cast
 
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.files import PathLike
+from medmlx_core.volumes import save_nifti
 from medmlx_core.weights import model_folder
 
 from nnunet_mlx import medmlx
@@ -115,9 +116,10 @@ def run(
     output.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".siam-", dir=output) as staging:
         staged_input = Path(staging) / "canonical.nii.gz"
-        nibabel.save(nibabel.Nifti1Image(
-            np.asarray(canonical.get_fdata(), dtype=np.float32), affine,
-        ), str(staged_input))
+        save_nifti(
+            nibabel.Nifti1Image(np.asarray(canonical.get_fdata(), dtype=np.float32), affine),
+            staged_input,
+        )
         result = medmlx.segment_case(
             weights_path=folder, image_paths=[staged_input], output_dir=Path(staging) / "out",
             folds=folds,

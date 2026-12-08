@@ -120,6 +120,11 @@ def train_folder(
                     message=f"Reusing prepared dataset for fold {fold}",
                 )
                 prepared = PreparedDataset.load(prepared_dir)
+                if prepared.plans.configuration.name != configuration:
+                    raise ContractError(
+                        f"resume cannot change configuration from "
+                        f"{prepared.plans.configuration.name!r} to {configuration!r}"
+                    )
             else:
                 progress(
                     stage="preprocessing",
@@ -133,6 +138,7 @@ def train_folder(
                     configuration=configuration,
                     splits_file=splits_file,
                     fold=fold,
+                    refit_ct_intensities=shared_plans is not None,
                 )
             if shared_plans is None:
                 shared_plans = prepared_dir / "plans.json"
@@ -158,7 +164,7 @@ def train_folder(
                 prepared,
                 run_dir,
                 epochs=epochs,
-                options=None if fold_resume else overrides,
+                options=overrides,
                 resume=fold_resume,
                 initialize_from=None if fold_resume else initial_path,
                 progress=reporter,
@@ -172,7 +178,12 @@ def train_folder(
         fold_stopped = completed_epochs < epochs
         if completed_epochs > 0:
             progress(stage="exporting", fold=fold, message=f"Exporting fold {fold} checkpoints")
-            _export_fold_to_model_dir(run_dir, model_root, fold=fold)
+            _export_fold_to_model_dir(
+                run_dir,
+                model_root,
+                fold=fold,
+                update_root_plans=fold == folds[0],
+            )
             written.append(fold)
             fold_results[str(fold)] = _fold_summary(
                 history=history,
@@ -392,21 +403,32 @@ class _EpochReporter:
         self._progress(**fields)
 
 
-def _export_fold_to_model_dir(run_dir: Path, model_dir: Path, *, fold: FoldId) -> None:
+def _write_json_atomic(destination: Path, payload: Mapping[str, object]) -> None:
+    text = json.dumps(payload, indent=2, allow_nan=False) + "\n"
+    with TemporaryDirectory(dir=destination.parent, prefix=".meta-") as temporary:
+        staged = Path(temporary) / destination.name
+        staged.write_text(text, encoding="utf-8")
+        staged.replace(destination)
+
+
+def _export_fold_to_model_dir(
+    run_dir: Path,
+    model_dir: Path,
+    *,
+    fold: FoldId,
+    update_root_plans: bool = True,
+) -> None:
     """Copy plans, dataset metadata and resolved MLX checkpoints into ``model_dir``."""
     model_dir.mkdir(parents=True, exist_ok=True)
-    for filename in ("plans.json", "dataset.json"):
-        payload = read_json_object(run_dir / filename)
-        target = model_dir / filename
-        with TemporaryDirectory(dir=model_dir, prefix=".meta-") as temporary:
-            staged = Path(temporary) / filename
-            staged.write_text(
-                json.dumps(payload, indent=2, allow_nan=False) + "\n", encoding="utf-8"
-            )
-            staged.replace(target)
+    plans_payload = read_json_object(run_dir / "plans.json")
+    plans_target = model_dir / "plans.json"
+    if update_root_plans or not plans_target.exists():
+        _write_json_atomic(plans_target, plans_payload)
+    _write_json_atomic(model_dir / "dataset.json", read_json_object(run_dir / "dataset.json"))
     source_fold = run_dir / f"fold_{fold}"
     dest_fold = model_dir / f"fold_{fold}"
     dest_fold.mkdir(parents=True, exist_ok=True)
+    _write_json_atomic(dest_fold / "plans.json", plans_payload)
     for name in ("checkpoint_final", "checkpoint_best"):
         source = source_fold / name
         if not source.exists():

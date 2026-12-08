@@ -77,6 +77,7 @@ class ModelBundle:
     input_channels: int
     image_reader_writer: str
     precision: str = "fast-fp32"
+    fold_plans: tuple[PlansContract, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,8 +187,24 @@ def load_model_bundle(
     models: list[InferenceModel] = []
     states: list[InferenceCheckpointState] = []
     provenance: list[CheckpointProvenance] = []
+    resolved_fold_plans: list[PlansContract] = []
     bundle_format: CheckpointFormat | None = None
     for fold in selected_folds:
+        fold_plans_path = folder / f"fold_{fold}" / "plans.json"
+        if fold_plans_path.is_file():
+            fold_plan = PlansContract.from_payload(
+                read_json_object(fold_plans_path), configuration=resolved_configuration
+            )
+            if (
+                fold_plan.configuration.raw != plans.configuration.raw
+                or fold_plan.transpose_forward != plans.transpose_forward
+                or fold_plan.transpose_backward != plans.transpose_backward
+                or fold_plan.image_reader_writer != plans.image_reader_writer
+            ):
+                raise ContractError("fold plans disagree with model plans topology")
+            resolved_fold_plans.append(fold_plan)
+        else:
+            resolved_fold_plans.append(plans)
         checkpoint, kind = resolve_fold_checkpoint(folder / f"fold_{fold}", checkpoint_name)
         if bundle_format is not None and kind != bundle_format:
             raise ContractError("model folds cannot mix MLX and SafeTensors checkpoint formats")
@@ -263,9 +280,18 @@ def load_model_bundle(
     if not file_ending.startswith("."):
         raise ContractError("dataset file_ending must start with a dot")
     image_reader_writer = resolve_image_reader(plans.image_reader_writer, file_ending=file_ending)
+    if len(resolved_fold_plans) == 1 or all(
+        plan.intensity_properties == resolved_fold_plans[0].intensity_properties
+        for plan in resolved_fold_plans[1:]
+    ):
+        bundle_plans = resolved_fold_plans[0]
+        bundle_fold_plans: tuple[PlansContract, ...] = ()
+    else:
+        bundle_plans = plans
+        bundle_fold_plans = tuple(resolved_fold_plans)
     return ModelBundle(
         folder=folder,
-        plans=plans,
+        plans=bundle_plans,
         dataset_json=dataset_json,
         semantics=semantics,
         models=tuple(models),
@@ -277,6 +303,7 @@ def load_model_bundle(
         input_channels=input_channels,
         image_reader_writer=image_reader_writer,
         precision=precision,
+        fold_plans=bundle_fold_plans,
     )
 
 

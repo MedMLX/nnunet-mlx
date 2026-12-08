@@ -32,7 +32,12 @@ from nnunet_mlx.prediction.export import (
     require_prediction_destination,
     restore_inference,
 )
-from nnunet_mlx.prediction.inference import ArrayPredictor
+from nnunet_mlx.prediction.inference import (
+    ArrayPredictor,
+    LogitArray,
+    average_fold_logits,
+    combine_fold_logits,
+)
 from nnunet_mlx.prediction.io import (
     PreparedPredictionInput,
     prediction_input_signature,
@@ -314,19 +319,27 @@ class ModelFolderPredictor:
             if logits_path.exists() and not overwrite:
                 raise ContractError(f"logits destination already exists: {logits_path}")
         identity = self._prediction_identity(image_files, previous_stage_file, save_probabilities)
-        preprocessing_started = perf_counter()
-        prepared = self._prepare_input(image_files, previous_stage_file)
-        preprocessing_s = perf_counter() - preprocessing_started
-        inference_started = perf_counter()
-        inference, device_restoration_s = infer_prediction(
-            self.predictor, prepared.data, prepared.properties, self.bundle.plans,
-            self.bundle.semantics, host_logits=save_probabilities or logits_path is not None,
-        )
-        # Restoration needs geometry and metrics need only the shape. Release
-        # the network input before allocating reader-grid probabilities.
-        properties, shape = prepared.properties, tuple(prepared.data.shape)
-        del prepared
-        tile_inference_s = perf_counter() - inference_started - device_restoration_s
+        if self.bundle.fold_plans:
+            inference_started = perf_counter()
+            inference, properties, shape, preprocessing_s = self._predict_per_fold_logits(
+                image_files, previous_stage_file
+            )
+            tile_inference_s = perf_counter() - inference_started - preprocessing_s
+            device_restoration_s = 0.0
+        else:
+            preprocessing_started = perf_counter()
+            prepared = self._prepare_input(image_files, previous_stage_file)
+            preprocessing_s = perf_counter() - preprocessing_started
+            inference_started = perf_counter()
+            inference, device_restoration_s = infer_prediction(
+                self.predictor, prepared.data, prepared.properties, self.bundle.plans,
+                self.bundle.semantics, host_logits=save_probabilities or logits_path is not None,
+            )
+            # Restoration needs geometry and metrics need only the shape. Release
+            # the network input before allocating reader-grid probabilities.
+            properties, shape = prepared.properties, tuple(prepared.data.shape)
+            del prepared
+            tile_inference_s = perf_counter() - inference_started - device_restoration_s
         export_started = perf_counter()
         output = restore_inference(
             inference, properties, self.bundle.plans, self.bundle.semantics,
@@ -527,32 +540,16 @@ class ModelFolderPredictor:
             while pending_exports:
                 predictions.append(_completed_export(pending_exports.popleft(), self.bundle.folds))
 
-        for plan, prepared in self._prepared_cases(
-            plans, preprocess_executor, preprocessing_processes, allowance
-        ):
-            size = (prepared.required_bytes if isinstance(prepared, _DeferredPreparation)
-                    else prepared.data.nbytes)
-            if size > allowance:
-                # Inline input is already resident. Worker notices carry no input data.
-                finish_exports()
-                if size > max_inflight_bytes:
-                    raise ContractError(
-                        "preprocessed case exceeds max-inflight-bytes; increase the total budget"
-                    )
-            if isinstance(prepared, _DeferredPreparation):
-                prepared = self._prepare_input(plan.case.image_files, plan.previous_stage_file,
-                                               max_output_bytes=max_inflight_bytes)
-            inference, _ = infer_prediction(
-                self.predictor, prepared.data, prepared.properties, self.bundle.plans,
-                self.bundle.semantics, host_logits=save_probabilities,
-            )
-            properties, shape = prepared.properties, tuple(prepared.data.shape)
-            del prepared
+        def restore_and_export(
+            plan: _PredictionCasePlan,
+            inference: LogitArray | RestoredPrediction,
+            properties: dict[str, object],
+            shape: tuple[int, ...],
+        ) -> None:
             output = restore_inference(
                 inference, properties, self.bundle.plans, self.bundle.semantics,
                 return_probabilities=save_probabilities,
             )
-            del inference
             export = partial(
                 export_prediction, output, properties, plan.output_prefix,
                 file_ending=self.bundle.file_ending,
@@ -572,6 +569,42 @@ class ModelFolderPredictor:
                         _completed_export(pending_exports.popleft(), self.bundle.folds)
                     )
             del export, output
+
+        if self.bundle.fold_plans:
+            for plan in plans:
+                finish_exports()
+                inference, properties, shape, _ = self._predict_per_fold_logits(
+                    plan.case.image_files,
+                    plan.previous_stage_file,
+                    max_output_bytes=max_inflight_bytes,
+                )
+                restore_and_export(plan, inference, properties, shape)
+                del inference
+        else:
+            for plan, prepared in self._prepared_cases(
+                plans, preprocess_executor, preprocessing_processes, allowance
+            ):
+                size = (prepared.required_bytes if isinstance(prepared, _DeferredPreparation)
+                        else prepared.data.nbytes)
+                if size > allowance:
+                    # Inline input is already resident. Worker notices carry no input data.
+                    finish_exports()
+                    if size > max_inflight_bytes:
+                        raise ContractError(
+                            "preprocessed case exceeds max-inflight-bytes; "
+                            "increase the total budget"
+                        )
+                if isinstance(prepared, _DeferredPreparation):
+                    prepared = self._prepare_input(plan.case.image_files, plan.previous_stage_file,
+                                                   max_output_bytes=max_inflight_bytes)
+                inference, _ = infer_prediction(
+                    self.predictor, prepared.data, prepared.properties, self.bundle.plans,
+                    self.bundle.semantics, host_logits=save_probabilities,
+                )
+                properties, shape = prepared.properties, tuple(prepared.data.shape)
+                del prepared
+                restore_and_export(plan, inference, properties, shape)
+                del inference
         finish_exports()
         order = {plan.case.identifier: index for index, plan in enumerate(plans)}
         predictions.sort(key=lambda result: order[result.identifier])
@@ -614,6 +647,57 @@ class ModelFolderPredictor:
                     yield plan, prepared
                 del prepared, future
             yield from deferred
+
+    def _predict_per_fold_logits(
+        self,
+        image_files: Sequence[str | Path],
+        previous_stage_file: str | Path | None,
+        *,
+        max_output_bytes: int | None = None,
+    ) -> tuple[LogitArray, dict[str, object], tuple[int, ...], float]:
+        preprocessing_s = 0.0
+        properties: dict[str, object] | None = None
+        shape: tuple[int, ...] | None = None
+
+        def _fold_logits() -> Iterator[LogitArray]:
+            nonlocal preprocessing_s, properties, shape
+            for model, fold_plan in zip(
+                self.predictor.models, self.bundle.fold_plans, strict=True
+            ):
+                prep_started = perf_counter()
+                prepared = prepare_prediction_input(
+                    image_files,
+                    image_reader_writer=self.bundle.image_reader_writer,
+                    image_channels=self.bundle.image_channels,
+                    plans=fold_plan,
+                    semantics=self.bundle.semantics,
+                    previous_stage_file=previous_stage_file,
+                    max_output_bytes=max_output_bytes,
+                    prefer_mlx=True,
+                )
+                preprocessing_s += perf_counter() - prep_started
+                if properties is None:
+                    properties = prepared.properties
+                    shape = tuple(prepared.data.shape)
+                logits = average_fold_logits(
+                    (model,),
+                    prepared.data,
+                    patch_size=self.predictor.patch_size,
+                    num_outputs=self.predictor.num_outputs,
+                    mirroring_axes=self.predictor.mirroring_axes,
+                    step_fraction=self.predictor.step_fraction,
+                    accumulation=self.predictor.accumulation,
+                )
+                del prepared
+                yield logits
+
+        averaged = combine_fold_logits(
+            _fold_logits(),
+            count=len(self.bundle.fold_plans),
+            accumulation=self.predictor.accumulation,
+        )
+        assert properties is not None and shape is not None
+        return averaged, properties, shape, preprocessing_s
 
     def _prepare_input(
         self,
@@ -669,7 +753,11 @@ class ModelFolderPredictor:
                 "transpose_forward": list(self.bundle.plans.transpose_forward),
                 "transpose_backward": list(self.bundle.plans.transpose_backward),
                 "image_reader_writer": self.bundle.image_reader_writer,
-                "intensity_properties": self.bundle.plans.intensity_properties,
+                "intensity_properties": (
+                    [plan.intensity_properties for plan in self.bundle.fold_plans]
+                    if self.bundle.fold_plans
+                    else self.bundle.plans.intensity_properties
+                ),
             },
             "file_ending": self.bundle.file_ending,
             "labels": self.bundle.dataset_json["labels"],

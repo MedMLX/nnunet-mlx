@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from functools import partial
 from typing import TYPE_CHECKING, cast
 
@@ -78,20 +78,33 @@ def average_fold_logits(
         )
         for model in models
     )
+    return combine_fold_logits(folds, count=len(models), accumulation=accumulation)
+
+
+def combine_fold_logits(
+    folds: Iterable[LogitArray],
+    *,
+    count: int,
+    accumulation: str = "float32",
+) -> LogitArray:
+    """Average already-predicted per-fold logits in nnU-Net accumulation order."""
+    if count < 1:
+        raise ContractError("fold inference requires at least one model")
+    stream = iter(folds)
     if accumulation == "nnunet-fp16":
         # The source adds already rounded folds, including the first fold.
-        folds = (np.asarray(values, dtype=np.float16) for values in folds)
+        stream = (np.asarray(values, dtype=np.float16) for values in stream)
     # Each sliding-window fold is finite and owns its storage.
-    total = next(folds)
-    if len(models) == 1:
+    total = next(stream)
+    if count == 1:
         return total
-    for values in folds:
+    for values in stream:
         # Leave overflow to the finite check, independent of caller NumPy settings.
         with np.errstate(over="ignore"):
             total += values
     # A finite half-precision mean may round below the smallest subnormal.
     with np.errstate(under="ignore"):
-        total /= np.float32(len(models))
+        total /= np.float32(count)
     if not np.isfinite(total).all():
         raise ContractError("fold averaging produced non-finite logits")
     return total

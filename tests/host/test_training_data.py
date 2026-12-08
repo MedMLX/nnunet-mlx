@@ -213,3 +213,59 @@ def _check_sparse_sampling(
         assert annotations.size > 0
         seen.add(int(annotations[0]))
     assert seen == {0, 1}
+
+
+def test_prepare_training_data_refits_ct_intensities_with_shared_topology(tmp_path: Path) -> None:
+    """Shared multi-fold topology must still refit CT statistics per fold's training split."""
+    images, labels = _write_dataset_layout(tmp_path, {"0": "CT"}, ignore=False)
+    split_path = tmp_path / "splits.json"
+    split_path.write_text(
+        json.dumps([
+            {"train": ["a", "b"], "val": ["c", "d"]},
+            {"train": ["c", "d"], "val": ["a", "b"]},
+        ]),
+        encoding="utf-8",
+    )
+    affine = np.eye(4)
+    shape = (16, 16, 16)
+    nibabel = import_module("nibabel")
+    for case, intensity in (("a", 100.0), ("b", 200.0), ("c", 600.0), ("d", 800.0)):
+        image = np.full(shape, -1000.0, np.float32)
+        target = np.zeros(shape, dtype=np.uint8)
+        image[4:10] = intensity
+        target[4:10] = 1
+        nibabel.save(Nifti1Image(image, affine), images / f"{case}_0000.nii")
+        nibabel.save(Nifti1Image(target, affine), labels / f"{case}.nii")
+
+    fold0 = prepare_training_data(
+        tmp_path, tmp_path / "fold0", splits_file=split_path, fold=0
+    )
+    fold1_preserved = prepare_training_data(
+        tmp_path,
+        tmp_path / "fold1_preserved",
+        plans_file=fold0.folder / "plans.json",
+        splits_file=split_path,
+        fold=1,
+        refit_ct_intensities=False,
+    )
+    assert fold1_preserved.plans.intensity_properties == fold0.plans.intensity_properties
+
+    fold1_refit = prepare_training_data(
+        tmp_path,
+        tmp_path / "fold1_refit",
+        plans_file=fold0.folder / "plans.json",
+        splits_file=split_path,
+        fold=1,
+        refit_ct_intensities=True,
+    )
+    assert fold1_refit.plans.configuration.raw == fold0.plans.configuration.raw
+    assert fold1_refit.plans.intensity_properties == {
+        "0": {
+            "mean": 700.0,
+            "std": 100.0,
+            "percentile_00_5": 600.0,
+            "percentile_99_5": 800.0,
+        }
+    }
+    image_c, target_c = fold1_refit.arrays("c")
+    np.testing.assert_array_equal(image_c[..., 0][target_c == 1], -1.0)
