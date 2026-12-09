@@ -39,7 +39,7 @@ keywords = [
 dependencies = [
   "blosc2>=3.3.2,<5",
   "imagecodecs>=2025,<2027",
-  "medmlx-core>=0.3.5,<0.4",
+  "medmlx-core>=0.3.6,<0.4",
   "mlx==0.32.5; platform_system == 'Darwin' and platform_machine == 'arm64'",
   "nibabel>=5.3,<6",
   "numpy>=2.0,<3",
@@ -155,3 +155,6 @@ only-include = [
   "THIRD_PARTY_NOTICES.md",
 ]
 exclude = []
+
+[tool.uv.sources]
+medmlx-core = { path = "../medmlx/packages/core", editable = true }

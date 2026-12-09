@@ -731,8 +731,8 @@ def mirrored_prediction(
     """Average the tile and its mirrored predictions, flipped back, in upstream order.
 
     Mirrored inputs are made contiguous before the network; outputs stay on
-    Metal. When retaining all views would exceed 256 MiB, each running sum is
-    evaluated before the next forward, releasing consumed outputs. Smaller heads
+    Metal. When retaining all views would exceed 256 MiB, the first forward and each
+    running sum finish before starting the next decoder. Smaller heads
     retain queued execution: synchronizing each sum slowed the three-class liver
     tile. For a deterministic model on a spatially constant input, each view
     reuses the first forward. Its logits can be asymmetric near padding, so
@@ -747,7 +747,8 @@ def mirrored_prediction(
     shared = prediction if constant_input else None
     count = 1
     evaluate_sum = prediction.nbytes * (1 << len(axes)) > _MIRROR_OUTPUT_BUDGET_BYTES
-    mx.async_eval(prediction)
+    submit_first = mx.eval if evaluate_sum else mx.async_eval
+    submit_first(prediction)
     for axis_count in range(1, len(axes) + 1):
         for selected in combinations(axes, axis_count):
             mlx_axes = tuple(axis + 1 for axis in selected)

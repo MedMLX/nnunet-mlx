@@ -20,6 +20,7 @@ from medmlx_core.nax_conv import (
     nax_eligible,
     pack_weight,
 )
+from medmlx_core.nax_dual_conv import nax_dual_conv3d
 from medmlx_core.small_channel_conv import (
     small_channel_conv3d,
     small_channel_conv3d_eligible,
@@ -397,8 +398,8 @@ def _unbiased_convolution(
 
     On Apple M5 GPUs, qualified 3x3x3 stride-1 layers dispatch through
     ``medmlx_core.nax_conv.nax_conv3d`` with cached packed weights. Decoder
-    pairs whose parts are 16-channel aligned run as two split NAX calls (no
-    concatenation copy, up to 26% faster at 128^3 on M5 Max). One-channel FP32
+    pairs at qualified 32- and 64-channel stages feed one dual-input kernel.
+    Other aligned pairs use two split NAX calls. One-channel FP32
     stems stay on ``small_channel_conv3d`` (bit-identical to ``mx.conv3d``);
     2..4-channel FP32 stems use ``nax_conv3d`` on M5 and ``small_channel_conv3d``
     on M1--M4. Under ``fast-fp16``, 3-D layers with ``C_in > 1`` run in FP16 and
@@ -420,6 +421,20 @@ def _unbiased_convolution(
     first, second = values
     c_first = int(first.shape[-1])
     c_second = int(second.shape[-1])
+    # These high-resolution decoder stages benefit from reading both inputs
+    # directly. Larger channel counts retain the existing split-NAX dispatch.
+    if (
+        first.shape == second.shape and first.dtype == second.dtype == mx.float32
+        and c_first == int(weight.shape[0]) and c_first in (32, 64)
+        and first.size // (first.shape[0] * c_first) >= 32768
+        and _nax_applies(conv, first, weight, in_channels=c_first)
+    ):
+        dtype = mx.float16 if compute_fp16 else mx.float32
+        return nax_dual_conv3d(
+            first, second, _split_packed_weight(weight, 0, c_first, dtype=dtype),
+            _split_packed_weight(weight, c_first, c_first + c_second, dtype=dtype),
+            compute_fp16=compute_fp16, mx=mx,
+        )
     if (
         compute_fp16
         and first.ndim == 5
