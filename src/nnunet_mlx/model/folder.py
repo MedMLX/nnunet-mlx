@@ -264,6 +264,10 @@ def load_model_bundle(
     # All folds share one network: the loop above leaves the last fold's weights
     # resident, which ``activation`` records so the wrappers can skip a reload.
     model.eval()
+    from nnunet_mlx.model.network import ResidualEncoderUNet
+
+    if isinstance(model, ResidualEncoderUNet):
+        model.inference_source_profile = profile.name
     if precision == "fast-fp16":
         from nnunet_mlx.model.network import configure_fast_fp16
 

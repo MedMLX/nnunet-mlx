@@ -20,6 +20,7 @@ LION_FDG_SOURCE_PROFILE = "lion-fdg-1.0.4"
 MRSEGMENTATOR_SOURCE_PROFILE = "mrsegmentator-1.2-base"
 LESIONTRACER_SOURCE_PROFILE = "lesiontracer-autopet3-2024"
 SIAM_SOURCE_PROFILE = "siam-0.3"
+SIAM_V4_SOURCE_PROFILE = "siam-0.4"
 
 
 # Every nnU-Net v2.8.1 trainer that keeps nnUNetTrainer.build_network_architecture.
@@ -87,6 +88,58 @@ _SOURCE_PROFILES = {
         models=(InferenceModelIdentity(
             "Dataset1007_Partialization_MixLowDill", "nnUNetTrainerNoDA", "3d_fullres",
         ),),
+    ),
+    # SIAM v0.4 (RomainValabregue/siam-model-v04). All 15 tissue and sub-region models
+    # use nnUNetTrainerNoDA with no mirroring axes.
+    SIAM_V4_SOURCE_PROFILE: InferenceSourceProfile(
+        name=SIAM_V4_SOURCE_PROFILE,
+        models=(
+            InferenceModelIdentity(
+                "Dataset782_Ano4DS_vAllen_nolesP2", "nnUNetTrainerNoDA", "3d_lowres",
+            ),
+            InferenceModelIdentity(
+                "Dataset782_Ano4DS_vAllen_nolesP2", "nnUNetTrainerNoDA", "3d_cascade_fullres",
+            ),
+            InferenceModelIdentity(
+                "Dataset7823_reg_CSF_vascular_P2", "nnUNetTrainerNoDA", "3d_fullres",
+            ),
+            InferenceModelIdentity(
+                "Dataset7823_reg_CSF_vascular_P2", "nnUNetTrainerNoDA", "3d_lowres",
+            ),
+            InferenceModelIdentity(
+                "Dataset7824_reg_GM_allen_P4", "nnUNetTrainerNoDA", "3d_fullres",
+            ),
+            InferenceModelIdentity(
+                "Dataset7825_reg_GM_vascular_P4", "nnUNetTrainerNoDA", "3d_fullres",
+            ),
+            InferenceModelIdentity(
+                "Dataset7827_reg_Cereb_vascular_P4", "nnUNetTrainerNoDA", "3d_fullres",
+            ),
+            InferenceModelIdentity(
+                "Dataset7828_reg_Skull_vascular_P4", "nnUNetTrainerNoDA", "3d_fullres",
+            ),
+            InferenceModelIdentity(
+                "Dataset7831_reg_Head_vascular_P4", "nnUNetTrainerNoDA", "3d_fullres",
+            ),
+            InferenceModelIdentity(
+                "Dataset7832_reg_Head_vascular_P2", "nnUNetTrainerNoDA", "3d_fullres",
+            ),
+            InferenceModelIdentity(
+                "Dataset7833_reg_deep_nuclei_vascular_P2", "nnUNetTrainerNoDA", "3d_fullres",
+            ),
+            InferenceModelIdentity(
+                "Dataset7833_reg_deep_nuclei_vascular_P2", "nnUNetTrainerNoDA", "3d_lowres",
+            ),
+            InferenceModelIdentity(
+                "Dataset7835_reg_Thal_vascular_P4", "nnUNetTrainerNoDA", "3d_fullres",
+            ),
+            InferenceModelIdentity(
+                "Dataset7837_reg_WM_vascular_P4", "nnUNetTrainerNoDA", "3d_fullres",
+            ),
+            InferenceModelIdentity(
+                "Dataset786_Ano4DS_LesP2", "nnUNetTrainerNoDA", "3d_fullres",
+            ),
+        ),
     ),
     LESIONTRACER_SOURCE_PROFILE: InferenceSourceProfile(
         name=LESIONTRACER_SOURCE_PROFILE,

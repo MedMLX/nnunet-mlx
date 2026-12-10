@@ -14,7 +14,7 @@ from medmlx_core.typing import MlxRuntime, NeuralRuntime, Tree, UtilsRuntime
 
 from nnunet_mlx.errors import ContractError
 from nnunet_mlx.model.topology import PlainConvUNetSpec, ResidualEncoderUNetSpec
-from nnunet_mlx.prediction.source import SMILE_SOURCE_PROFILE
+from nnunet_mlx.prediction.source import SIAM_V4_SOURCE_PROFILE, SMILE_SOURCE_PROFILE
 
 if TYPE_CHECKING:
     from mlx.nn import (
@@ -197,6 +197,13 @@ def validate_inference_execution(model: object) -> None:
     if isinstance(spec, ResidualEncoderUNetSpec):
         # Both block types pass conversion and repeated mirrored-window inference.
         # Compilation has its own, narrower envelope below.
+        if (
+            getattr(model, "inference_source_profile", None) == SIAM_V4_SOURCE_PROFILE
+            and spec.spatial_dims == 3
+            and spec.bottleneck_channels is None
+            and spec.num_classes <= 133
+        ):
+            return
         maximum_outputs = 26 if spec.spatial_dims == 2 else 32
         if spec.num_classes > maximum_outputs:
             raise ContractError(

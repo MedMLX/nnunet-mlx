@@ -111,6 +111,18 @@ class CheckpointBackedFoldModel[I, O, S]:
         """Report the shared network training state."""
         return bool(self._model.training)
 
+    @property
+    def inference_source_profile(self) -> str | None:
+        """Return the validated source profile attached to the shared network."""
+        value = getattr(self._model, "inference_source_profile", None)
+        return value if isinstance(value, str) else None
+
+    @property
+    def inference_precision(self) -> str:
+        """Return the active inference precision mode of the shared network."""
+        value = getattr(self._model, "inference_precision", "fast-fp32")
+        return value if isinstance(value, str) else "fast-fp32"
+
     def __call__(self, values: I) -> O:
         """Activate this fold and run the shared network."""
         self._activate()

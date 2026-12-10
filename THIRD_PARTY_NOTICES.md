@@ -46,6 +46,24 @@ Explicit segmentation tie-breaking follows
 - Derived kernels retain Apple copyright and MIT terms.
 - License: MIT
 
+## SIAM
+
+- Project: SIAM (Segment It All Model)
+- Source: <https://github.com/romainVala/SIAM>
+- Compatibility pin (v0.4): commit
+  `0d3e032a8bd74ceb56683d9defab696406284abd` (with upstream nnU-Net v2.9.0
+  safetensors checkpoint format at commit
+  `9920db74331c3a8a6813357c9ba4fde5e5104998`)
+- Code license: Apache License 2.0
+- Bundled label tables: `src/nnunet_mlx/siam_v4/labels/All_lab_Allen_remaps.csv`
+  and `src/nnunet_mlx/siam_v4/labels/All_lab_AssN_remaps.csv` are copied verbatim
+  from SIAM commit `0d3e032a8bd74ceb56683d9defab696406284abd` under Apache 2.0.
+- Pretrained v0.4 weights:
+  <https://huggingface.co/RomainValabregue/siam-model-v04> at pinned revision
+  `e8f482dbae230d2b7276cfd1f9ec5942cb6ab781`. That Hugging Face repository
+  publishes no `LICENSE` file or model card; weights are fetched selectively from
+  upstream at runtime and are not redistributed by this repository.
+
 Pretrained nnU-Net weights remain subject to the licenses and terms of their
 training datasets and distributors. This repository does not redistribute
 weights.

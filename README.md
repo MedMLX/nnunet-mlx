@@ -28,6 +28,7 @@ Train and run nnU-Net models on Apple Silicon with native MLX.
 | `nnunet-pancreas` | 410 MB | 14.5 GB | 768×768×101 abdominal CT |
 | `nnunet-brats2021` | 628 MB | 7.4 GB | 240×240×155 four-sequence brain MRI |
 | `nnunet-autopet` | 2.0 GB | 4.8 GB | 400×400×284 whole-body PET/CT |
+| `siam-v4` | 0.4–20.4 GB (selective) | 13.6 GB | 192×192×160 full-head T1 (11.9 GB tissue cascade; 13.6 GB with `Head` at 0.5 mm) |
 
 ## Install
 
@@ -62,6 +63,7 @@ Each released model is a module of `nnunet_mlx.named_models` with its own `run`:
 | `nnunet-pancreas` | `pancreas` | `image_path`: CT | [MedMLX/nnunet-pancreas-mlx](https://huggingface.co/MedMLX/nnunet-pancreas-mlx) |
 | `nnunet-brats2021` | `brats` | `image_paths={"t1": ..., "t1ce": ..., "t2": ..., "flair": ...}`: co-registered MRI | [MedMLX/nnunet-brats-mlx](https://huggingface.co/MedMLX/nnunet-brats-mlx) |
 | `siam` | `siam` | `image_path`: one head MRI of any contrast, or CT | [MedMLX/siam](https://huggingface.co/MedMLX/siam) |
+| `siam-v4` | `siam_v4` | `image_path`: one head MRI of any contrast, or CT | [RomainValabregue/siam-model-v04](https://huggingface.co/RomainValabregue/siam-model-v04) (selective) |
 | `mrsegmentator` | `mrsegmentator` | `image_path`: MRI | Local `weights_path` only |
 
 Every `run` takes `output_dir`, `weights_path` and `overwrite`, and returns the label
@@ -99,6 +101,36 @@ trained on synthetic images.
   on the input grid. `voxel_size=` reproduces `-voxelsize` for small heads and `fold=`
   selects one fold.
 - **Memory:** a typical head MRI needs about 16 GB, more for larger fields of view.
+
+**SIAM v4** (`siam-v4`) ports upstream `siam-pred -m 4`
+([commit `0d3e032`](https://github.com/romainVala/SIAM/tree/0d3e032a8bd74ceb56683d9defab696406284abd))
+separately from `siam` v0.3, leaving v0.3 weights and defaults unchanged.
+
+- **Modes:** default runs the 1 mm → 0.5 mm tissue cascade (8 foreground tissue
+  classes: `GM`, `Thal`, `deep_nuclei`, `WM`, `Cereb`, `CSF`, `Skull`, `Head`).
+  `lowres=True` runs the 1 mm tissue model alone and writes `siamV04_res1mm_*`
+  outputs isolated from 0.5 mm cache receipts.
+- **Sub-regions and regrouping:** `regions=` accepts `"none"`, `"all"`, or a
+  subset of `CSF`, `GM_allen`, `GM_AssN`, `WM`, `Cereb`, `deep_nuclei`, `Thal`,
+  `Head`, `Skull`, and `Lesion`. `lowres=True` selects the 1 mm `P4` checkpoints
+  for `CSF`, `Head`, and `deep_nuclei` while `Lesion` uses its 0.5 mm `P2`
+  checkpoint in both modes. `regroup_regions=True` merges only the requested
+  sub-regions into `All_lab_Allen_*` or `All_lab_AssN_*` plus `Lobes_*` using
+  the pinned upstream CSV tables; merging both `GM_allen` and `GM_AssN` is
+  rejected, `Lesion` remains separate, and tissues with fewer than 1,000 voxels
+  skip sub-region inference and keep their tissue fallback ID.
+- **Options and limits:** supports `nb_fold`, `zoom` (`0`, `>0`, or `-1`
+  auto-zoom), `zoom_highres_only`, `save_probabilities`, `save_highres`,
+  `continue_existing`, and opt-in `precision="fast-fp16"`. 3D Slicer scene
+  export (`slicer_scene=True`) is unsupported and rejected explicitly.
+- **Weights:** downloads only the safetensors folds and metadata needed for the
+  requested mode and regions from
+  [RomainValabregue/siam-model-v04](https://huggingface.co/RomainValabregue/siam-model-v04)
+  at pinned revision `e8f482dbae230d2b7276cfd1f9ec5942cb6ab781`; cached plans
+  rerun offline with `HF_HUB_OFFLINE=1`. That Hugging Face repository publishes
+  no `LICENSE` file or model card; weights are fetched from upstream and not
+  redistributed. Parity and benchmark details live in
+  [docs/technical.md](https://github.com/MedMLX/nnunet-mlx/blob/main/docs/technical.md#siam-v4).
 
 ### Train a model
 

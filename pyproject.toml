@@ -92,6 +92,7 @@ mrsegmentator = "nnunet_mlx.named_models.mrsegmentator:MODEL"
 nnunet-liver = "nnunet_mlx.named_models.liver:MODEL"
 nnunet-autopet = "nnunet_mlx.named_models.autopet:MODEL"
 siam = "nnunet_mlx.named_models.siam:MODEL"
+siam-v4 = "nnunet_mlx.named_models.siam_v4:MODEL"
 
 [tool.uv]
 constraint-dependencies = [

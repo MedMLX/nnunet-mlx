@@ -545,6 +545,136 @@ component overlapped a component of the same class in the other prediction,
 in both directions. Rerunning the Metal predictor at `7f62c73` reproduced the
 saved masks, affines and probability arrays exactly.
 
+## SIAM v4
+
+`siam-v4` ports upstream `siam-pred -m 4` separately from `siam` v0.3, leaving the v0.3
+runner, weights, and defaults untouched. It runs natively in MLX on Metal without PyTorch
+or TorchIO and downloads only the safetensors checkpoints and metadata required for the
+selected resolution, fold count, and sub-regions.
+
+### Pinned references and terms
+
+| Component | Pin | SHA-256 / Terms |
+| --- | --- | --- |
+| Upstream SIAM source | `romainVala/SIAM` commit `0d3e032a8bd74ceb56683d9defab696406284abd` | Apache-2.0 (`LICENSE` `b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1`) |
+| Upstream nnU-Net reference | `MIC-DKFZ/nnUNet` commit `9920db74331c3a8a6813357c9ba4fde5e5104998` (`nnunetv2==2.9.0`) | Required by SIAM `pyproject.toml` for v4 safetensors support |
+| Hugging Face weights | `RomainValabregue/siam-model-v04` revision `e8f482dbae230d2b7276cfd1f9ec5942cb6ab781` | 102 files across 15 model folders (20.40 GB). No `LICENSE` file or model card; fetched selectively from upstream and never redistributed |
+| `SIAMpred/nn_prediction.py` | Commit `0d3e032` | `08e6831de1c3fe10acae609a38331e5c59903fc243972b87d0617208f5420ff5` |
+| `SIAMpred/paths.py` | Commit `0d3e032` | `54ed05f2e503fd01c267fb4a34656b35fffb1b0aed405e235ffd369cb39a0313` |
+| `SIAMpred/entry_point.py` | Commit `0d3e032` | `29f52ecbb8d259426dfa0587e9b50e90b2b1d994aad7c6086aa8c67e2675a3a0` |
+| `All_lab_Allen_remaps.csv` | Copied verbatim in `nnunet_mlx/siam_v4/labels/` | `281bedb0c61c566361cbd55aeea3570b691811835388f730e4a2f6f94b12c303` |
+| `All_lab_AssN_remaps.csv` | Copied verbatim in `nnunet_mlx/siam_v4/labels/` | `19090cfa63bccfd4754cd35d1bc274336caf645d0719a89463c16f9bbe69cc20` |
+
+### Supported modes, outputs, and exclusions
+
+- **Tissue stages:** default runs the 1 mm → 0.5 mm tissue cascade (`Dataset782_Ano4DS_vAllen_nolesP2`,
+  `3d_lowres` followed by `3d_cascade_fullres`, 5 folds each, 8 foreground classes: `GM`, `Thal`,
+  `deep_nuclei`, `WM`, `Cereb`, `CSF`, `Skull`, `Head`). `lowres=True` runs only the 1 mm stage
+  and prefixes outputs with `siamV04_res1mm_` so 1 mm and 0.5 mm cache receipts stay isolated.
+- **Sub-regions:** `regions=` accepts `"none"` (default), `"all"`, or a subset of `CSF`,
+  `GM_allen`, `GM_AssN`, `WM`, `Cereb`, `deep_nuclei`, `Thal`, `Head`, `Skull`, and `Lesion`.
+  `lowres=True` selects the 1 mm `P4` checkpoints for `CSF`, `Head`, and `deep_nuclei` (5 folds
+  each), while `Lesion` uses its 0.5 mm `P2` checkpoint in both modes. Regions with fewer than
+  1,000 tissue voxels skip sub-region inference and keep their tissue fallback ID in regrouped maps.
+- **Regrouping:** `regroup_regions=True` merges only the requested regions into
+  `All_lab_Allen_*` or `All_lab_AssN_*` plus `Lobes_GMAllen_*` / `Lobes_GMAssN_*`, keeping
+  `Lesion` separate and rejecting requests that select both `GM_allen` and `GM_AssN` together.
+- **Options:** supports `nb_fold`, `zoom` (`0`, `>0`, or `-1` automatic zoom), `zoom_highres_only`
+  (rejected with `lowres=True`), `save_probabilities` (`proba_*.nii.gz`), `save_highres`
+  (`r05_*.nii.gz`), `continue_existing` (cache-keyed by image, resolution, fold count, zoom,
+  and precision), and opt-in `precision="fast-fp16"`.
+- **Unsupported:** 3D Slicer scene export (`slicer_scene=True`) is kept separate from inference
+  and rejected until verified.
+
+### Parity verification
+
+All reference runs installed pinned SIAM `0d3e032` with pinned `nnunetv2@9920db74` and wrote
+each run to a fresh absolute output directory to prevent upstream reuse of earlier fold outputs.
+Local M5 Max CPU float32 served as the reference for 1 mm tissue-only, stage-2 conditioning,
+and TorchIO crop parity. An IEEE float32 CUDA oracle on DGX Spark (PyTorch 2.15.0+cu132,
+autocast and TF32 disabled) provided full-cascade and multi-region baselines; on the 1 mm
+1-fold PIR T1 volume, Spark CUDA-FP32 agreed with M5 Max CPU-FP32 on 5,898,236 of 5,898,240
+voxels (99.99993%), whereas upstream default CUDA AMP differed on 433 voxels (99.99266%).
+MLX ran on Apple M5 Max (macOS 27.2.1, Python 3.13.18, MLX 0.32.5, `MLX_ENABLE_TF32=0`,
+`HF_HUB_OFFLINE=1`). Every compared output matched exact shape, orientation, label set, and
+affine (`max_abs_diff = 0.0`).
+
+| Case and mode | Reference | Folds | Differing voxels | Agreement | Labels matched | Min foreground Dice | Probability error |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| Full-head T1 PIR anisotropic (192×192×160), 1 mm tissue | M5 CPU FP32 | 1 | 2 / 5,898,240 | 99.999966% | 9 / 9 | 0.999997 | mean 4.36e-8, p99.9 2.98e-8, max 3.60e-3 |
+| Full-head T1 PIR anisotropic, 1 mm tissue | M5 CPU FP32 | All (5) | 0 / 5,898,240 | 100.000000% | 9 / 9 | 1.000000 | mean 4.14e-8, p99.9 2.98e-8, max 3.87e-3 |
+| Full-head T1 PIR, 0.5 mm stage-2 conditioning tensor | Local nnU-Net 2.9 | — | ch1–8: 0 / 663,247,360 | Bit-exact one-hot | — | — | ch0 T1: max 9.54e-7, mean 2.97e-7 |
+| Full-head T1 PIR, 0.5 mm cascade (`--HR --save_proba`) | Spark CUDA FP32 | 1 | 3 / 5,898,240 (r05: 40 / 83,886,080) | 99.999949% | 9 / 9 | 0.999997 | mean 1.01e-7, p99.9 5.71e-7, ch-mean max 1.79e-7 |
+| Full-head T1 PIR, 0.5 mm cascade (`--save_proba`) | Spark CUDA FP32 | All (5) | 0 / 5,898,240 (Pre: 0 / 5,898,240) | 100.000000% | 9 / 9 | 1.000000 | mean 2.19e-8, p99.9 1.17e-7, max 1.93e-3 |
+| Full-head T1 PIR, 0.5 mm `--zoom 1.15 --zoom_highres_only` | Spark CUDA FP32 | 1 | 3 / 5,898,240 (Pre: 2 / 5,898,240) | 99.999949% | 9 / 9 | 0.999997 | — |
+| Full-head T1 PIR, 1 mm + `GM_allen` + Allen regroup | Spark CUDA FP32 | All (5+3) | `GM_allen`: 2 / 1,797,312; Allen: 2 / 5,898,240 | 99.999966% | 140 / 140 | 0.999933 | — |
+| Full-head T1 PIR, 0.5 mm + `GM_allen` + Allen regroup | Spark CUDA FP32 | All (5+5+3) | `GM_allen`: 4 / 1,797,312; Allen: 4 / 5,898,240 | 99.999932% | 140 / 140 | 0.999369 | — |
+| Full-head T1 PIR, 1 mm + all Allen regions + `Lesion` | Spark CUDA FP32 | 1 | Allen: 64 / 5,898,240; `Lesion`: 0 | 99.998915% | 358 / 358 | 0.999359 | — |
+| Full-head T1 PIR, 1 mm + all AssN regions + `Lesion` | Spark CUDA FP32 | 1 | AssN: 67 / 5,898,240; `Lesion`: 0 | 99.998864% | 352 / 352 | 0.999359 | — |
+| Full-head T1 PIR, 0.5 mm + all AssN regions + `Lesion` | Spark CUDA FP32 | 1 | AssN: 155 / 5,898,240 (7 regions: 0) | 99.997372% | 352 / 352 | 0.999267 | — |
+| Full-head T1 RAS anisotropic, 1 mm tissue | Spark CUDA FP32 | 1 | 2 / 5,898,240 | 99.999966% | 9 / 9 | 0.999999 | — |
+| Public T2 (`chris_t2`, 0.88 mm iso), 1 mm / `zoom=-1` / 0.5 mm | Spark CUDA FP32 | 1 | 3 / 4 / 7 of 9,144,320 | ≥99.999923% | 9 / 9 | ≥0.999987 | — |
+| Public Head CT (`CT_AVM`), 1 mm / 0.5 mm cascade | Spark CUDA FP32 | 1 | 70 / 556 of 9,540,608 | 99.999266% / 99.994172% | 9 / 9 | 0.999984 / 0.999708 | — |
+| Full-head T1 PIR, 0.5 mm opt-in `precision="fast-fp16"` | Spark CUDA FP32 | 1 | 353 / 5,898,240 | 99.994015% | 9 / 9 | 0.999696 | — |
+
+Region crops in pure NumPy/NiBabel matched upstream TorchIO `_prepare_region_case` with
+bit-exact SHA-256 digests and affine differences below 1e-6 across all eight tissue crops and
+`Lesion`. A synthetic superior-slab T1 verified tiny-region skipping (`Cereb`, `Thal` skipped
+with exact Allen tissue fallback IDs `5` and `245`). End-to-end cache isolation tests confirmed
+that 1 mm and 0.5 mm outputs, and changed `zoom` factors, never reuse each other's receipts in
+a shared output directory.
+
+### Benchmarks and profiling on Apple M5 Max
+
+Measured on Apple M5 Max (128 GB unified memory, macOS 27.2.1, Python 3.13.18, MLX 0.32.5,
+`MLX_ENABLE_TF32=0`, `HF_HUB_OFFLINE=1`, `save_probabilities=False`) on the PIR anisotropic
+full-head T1 (`192×192×160`). M1 Max was not benchmarked. Cold runs start in a fresh process;
+warm runs follow in the same process. Peak process footprint is the macOS `time -l` physical
+footprint high-water mark; peak MLX memory is the MLX allocator peak.
+
+| Recipe | Folds | Precision | Cold (s) | Warm (s) | Per-stage cold breakdown (s) | Peak MLX (GB) | Peak RSS (GB) | Peak footprint (GB) |
+| --- | --- | --- | ---: | ---: | --- | ---: | ---: | ---: |
+| 1 mm tissue-only | 1 | `fast-fp32` | 3.28 | 2.42 | load 0.16, pre 0.33, infer 2.47, export 0.05 | 6.69 | 1.83 | 15.70 |
+| 1 mm tissue-only | All (5) | `fast-fp32` | 10.62 | 9.77 | load 0.71, pre 0.32, infer 9.28, export 0.03 | 6.69 | 3.81 | 16.48 |
+| 0.5 mm tissue-only (optimized) | 1 | `fast-fp32` | 39.07 | 39.11 | stage 1: 2.22; stage 2: 36.55 (load 0.17, pre 4.96, infer 31.33, export 0.06) | 11.54 | 9.02 | 29.82 |
+| 0.5 mm tissue-only (pre-opt baseline) | All (5) | `fast-fp32` | 187.03 | 201.92 | stage 1: 9.87; stage 2: 176.84 (load 0.91, pre 5.51, infer 170.34, export 0.04) | 11.93 | 14.64 | 35.08 |
+| 0.5 mm + `GM_allen` | 1 | `fast-fp32` | 41.94 | 42.99 | stage 1: 2.22; stage 2: 37.88; `GM_allen`: 1.22 | 11.54 | 12.19 | 32.47 |
+| 0.5 mm + `GM_allen` | All (5+5+3) | `fast-fp32` | 207.58 | 211.62 | stage 1: 10.91; stage 2: 192.95; `GM_allen`: 3.12 | 11.93 | 14.93 | 35.08 |
+| 0.5 mm tissue-only (opt-in) | 1 | `fast-fp16` | 30.00 | 27.22 | stage 1: 2.89; stage 2: 26.81 | 12.10 | 12.10 | — |
+
+Across the full 0.5 mm cascade plus all nine AssN sub-regions and `Lesion` (1 fold, 116.74 s
+total), `Head_P2` (48 tiles) reached the highest single-stage MLX allocator peak at 13.62 GB
+(`Lesion_P2` peaked at 11.17 GB over 32 tiles). That 13.6 GB value is declared as
+`peak_memory_gb` in `siam_v4.MODEL`.
+
+Step-by-step memory profiling of the 75-tile 0.5 mm stage 2 showed two distinct costs:
+
+1. Building the 9-channel `(9, 509, 509, 320)` conditioning tensor via dense one-hot encoding
+   plus `np.concatenate` created a 6.22 GB transient host RSS spike. Writing the normalized
+   image and 8 binary class planes in place into one preallocated `float32` array reduced 1-fold
+   0.5 mm peak RSS from 12.17 to 9.02 GB (-3.15 GB), peak physical footprint from 32.19 to
+   29.82 GB (-2.38 GB), and cold wall time from 40.51 to 39.07 s with zero voxel differences.
+2. MLX's default free Metal buffer cache retained 25.69 GB during stage 2 while active MLX
+   allocations peaked at 11.54 GB. Capping `mx.set_cache_limit(4 GiB)` lowered peak footprint
+   from 29.90 to 18.61 GB (-11.29 GB), while adding 3.97 s (+11%) wall time and raising kernel
+   `sys` time from 2.5 to 22.3 s from Metal buffer reallocation. The pipeline retains the default
+   cache limit within each stage and calls `mx.clear_cache()` between stages after releasing
+   each stage's model bundle.
+
+### Reproducible commands
+
+```bash
+# Pre-download 1 mm + 0.5 mm tissue weights (4.1 GB) for offline use
+medmlx setup siam-v4 --progress
+
+# 1 mm tissue-only (offline once cached)
+HF_HUB_OFFLINE=1 medmlx run siam-v4 image_path=head_t1.nii.gz output_dir=out_1mm lowres=true regions=none
+
+# 0.5 mm tissue cascade with GM_allen and Allen atlas regrouping
+HF_HUB_OFFLINE=1 medmlx run siam-v4 image_path=head_t1.nii.gz output_dir=out_allen \
+  regions=GM_allen regroup_regions=true
+```
+
 ## Bounded allocation and current comparisons
 
 Label-only inference checks restoration geometry and resampling policy before
