@@ -207,3 +207,57 @@ def test_device_restoration_retains_the_largest_uint16_label() -> None:
     target = (10, 1, 1)
     expected = np.full(target, 65535, dtype=np.uint16)
     np.testing.assert_array_equal(_device_channels_last(logits, target), expected, strict=True)
+
+
+@pytest.mark.metal
+@pytest.mark.parametrize("dtype", [np.float32, np.float16])
+@pytest.mark.parametrize("background_override", [None, -1e4])
+@pytest.mark.parametrize(
+    ("source_shape", "target_shape", "slab_splits"),
+    [
+        pytest.param((4, 5, 6), (7, 8, 9), (1, 3, 4), id="upsample-slabs"),
+        pytest.param((7, 5, 6), (3, 4, 5), (2, 5, 7), id="downsample-slabs"),
+        pytest.param((4, 5, 6), (4, 5, 6), (2, 4), id="same-grid-bg-override"),
+    ],
+)
+def test_streaming_device_restorer_matches_materialized_device_and_bg_override(
+    source_shape: tuple[int, int, int],
+    target_shape: tuple[int, int, int],
+    slab_splits: tuple[int, ...],
+    dtype: type[np.float16] | type[np.float32],
+    background_override: float | None,
+) -> None:
+    """Compare slab-by-slab order-1 restoration against full-volume device restore."""
+    from nnunet_mlx.kernels.metal_restore import StreamingDeviceRestorer
+    from nnunet_mlx.runtime import import_mlx
+
+    mx, _ = import_mlx()
+    classes = 6
+    logits = np.random.default_rng(77).normal(size=(classes, *source_shape)).astype(dtype)
+    if background_override is not None:
+        logits[0, 0, :, :] = 10.0
+    dev_logits = mx.array(np.moveaxis(logits, 0, -1))
+    expected_full = resample_device_logits_argmax(
+        dev_logits, target_shape, SPACING, SPACING, CONTRACT,
+        background_override=background_override,
+    )
+    assert expected_full is not None
+    expected_host = logits.copy()
+    if background_override is not None:
+        expected_host[0] = np.asarray(background_override, dtype=dtype)
+    expected_ref = _reference(expected_host, target_shape)
+    assert np.array_equal(expected_full, expected_ref)
+
+    if source_shape == target_shape:
+        return
+    restorer = StreamingDeviceRestorer(
+        source_shape, target_shape, classes,
+        round_to_half=dtype is np.float16,
+        background_override=background_override,
+    )
+    start = 0
+    for stop in slab_splits:
+        restorer.push_slab(start, stop, dev_logits[start:stop])
+        start = stop
+    actual = restorer.finish()
+    assert np.array_equal(actual, expected_full)

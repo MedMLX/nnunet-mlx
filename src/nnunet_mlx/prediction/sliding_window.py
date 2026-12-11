@@ -352,6 +352,54 @@ def _cropped_slab(
     )
 
 
+def predict_restored_labels(
+    model: PredictionModel,
+    data_channels_first: InputArray,
+    *,
+    patch_size: Sequence[int],
+    num_classes: int,
+    target_shape: tuple[int, int, int],
+    mirroring_axes: Sequence[int] = (),
+    step_fraction: float = 0.5,
+    accumulation: str = "float32",
+    background_override: float | None = None,
+) -> npt.NDArray[np.uint16]:
+    """Stream order-1 restored uint16 labels for a single 3-D fold without full device logits."""
+    from nnunet_mlx.kernels.metal_restore import StreamingDeviceRestorer
+
+    if data_channels_first.ndim != 4 or len(patch_size) != 3:
+        raise ContractError("streaming label restoration requires three-dimensional class data")
+    patch, axes = _validate_request(data_channels_first, patch_size, num_classes, mirroring_axes)
+    padded, crop = _pad_minimum(data_channels_first, patch)
+    mx, _ = import_mlx()
+    upstream_fp16 = accumulation == "nnunet-fp16"
+    dtype = mx.float16 if upstream_fp16 else mx.float32
+    normalize = _slab_normalizer(dtype)
+    restorer = StreamingDeviceRestorer(
+        cast("tuple[int, int, int]", tuple(int(v) for v in data_channels_first.shape[1:])),
+        target_shape,
+        num_classes,
+        round_to_half=upstream_fp16,
+        background_override=background_override,
+    )
+
+    def finalize(start: int, stop: int, logits: array, normalizer: array) -> None:
+        placement = _cropped_slab(crop, start, stop)
+        if placement is None:
+            return
+        source, destination = placement
+        slab = normalize(logits[source], normalizer[source])
+        restorer.push_slab(destination.start, destination.stop, slab)
+        del slab
+
+    _accumulate_logits(
+        model, padded, patch=patch, axes=axes, num_classes=num_classes,
+        step_fraction=step_fraction, accumulation=accumulation, finalize=finalize,
+        finish_update_first=not axes and upstream_fp16,
+    )
+    return restorer.finish()
+
+
 def predict_labels(
     model: PredictionModel,
     data_channels_first: InputArray,
@@ -575,22 +623,33 @@ def _accumulate_logits(
     normalizer = mx.zeros((*window_shape, 1), dtype=dtype) if gather is None else None
     add_weighted_tile = mx.compile(_add_weighted_tile, shapeless=True)
     permutation = (*range(1, padded.ndim), 0)
-    volume = (mx.array(np.transpose(padded, permutation))
-              if isinstance(padded, np.ndarray) else mx.transpose(padded, permutation))
+    if isinstance(padded, np.ndarray):
+        host_input: HostArray | None = padded
+        volume: array | None = None
+    else:
+        host_input = None
+        volume = mx.transpose(padded, permutation)
     tiles = (
         tuple(slice(start, start + size) for start, size in zip(offsets, patch, strict=True))
         for offsets in product(*steps)
     )
     # Inspect host tiles without synchronizing or copying a device input.
     host_tiles = (
-        padded if axes and isinstance(padded, np.ndarray) and _can_share_mirrored_forward(model)
+        host_input if axes and host_input is not None and _can_share_mirrored_forward(model)
         else None
     )
 
     def forward(slices: tuple[slice, ...]) -> array:
         """Submit one input tile and its mirrored views."""
+        if host_input is not None:
+            tile = mx.array(
+                np.ascontiguousarray(np.transpose(host_input[(slice(None), *slices)], permutation))
+            )[None]
+        else:
+            assert volume is not None
+            tile = volume[slices][None]
         prediction = mirrored_prediction(
-            model, volume[slices][None], axes, mx, num_classes=num_classes,
+            model, tile, axes, mx, num_classes=num_classes,
             constant_input=host_tiles is not None and _spatially_constant(host_tiles[:, *slices]),
         )
         mx.async_eval(prediction)

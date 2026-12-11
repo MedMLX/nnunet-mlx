@@ -57,6 +57,7 @@ type _LayerInput = array | tuple[array, array]
 # layer allocates. Smaller stages stay lazy and keep queued execution: a 256x256x192
 # Stage-0 tensor at 32 float32 channels is 1,536 MiB, while Stage 1 is 384 MiB.
 _SETTLE_BYTES = 512 << 20
+_PLAIN_SETTLE_BYTES = 128 << 20
 
 
 def _convolution(spatial_dims: int):
@@ -838,17 +839,22 @@ class PlainConvUNet(MlxModule):
 
     def __call__(self, values: array) -> array:
         """Encode channels-last inputs and decode the highest-resolution logits."""
+        materialize = not bool(getattr(self, "training", True)) and self.spec.spatial_dims == 3
         recompute = self.activation_checkpointing if self.training else 0
         skips: list[array] = []
         hidden = values
         for index in range(self._stages):
             stage = cast(MlxModule, getattr(self, f"enc{index}"))
             hidden = _run_stage(stage, hidden, recompute=index < recompute)
+            if materialize and hidden.nbytes >= _PLAIN_SETTLE_BYTES:
+                _mx().eval(hidden)
             skips.append(hidden)
         return _decode(
             self,
             skips,
             self._decoders,
+            materialize=materialize,
+            settle_bytes=_PLAIN_SETTLE_BYTES,
             recompute=recompute,
         )
 
@@ -1271,6 +1277,7 @@ def _decode(
     *,
     final_upsample: ArrayTransform | None = None,
     materialize: bool = False,
+    settle_bytes: int = _SETTLE_BYTES,
     recompute: int = 0,
 ) -> array:
     """Pop encoder ``skips`` from deepest to shallowest and return the final head.
@@ -1294,7 +1301,9 @@ def _decode(
         if fused is not None and upsample is not final_upsample:
             hidden = fused(upsample, hidden, skip)
             del skip
-        elif materialize and skip.nbytes >= _SETTLE_BYTES and type(decoder) is StackedConvs:
+            if materialize and hidden.nbytes >= settle_bytes:
+                _mx().eval(hidden)
+        elif materialize and skip.nbytes >= settle_bytes and type(decoder) is StackedConvs:
             # Drain smaller decoder stages first, then finish the upsample and
             # each decoder layer before the next allocates.
             _mx().eval(hidden)
@@ -1317,6 +1326,8 @@ def _decode(
             else:
                 hidden = decoder(_mx().concatenate((hidden, skip), axis=-1))
             del skip
+            if materialize and hidden.nbytes >= settle_bytes:
+                _mx().eval(hidden)
         if index < decoders - 1:
             _eval_stage(hidden, enabled=materialize)
     return _apply_segmentation_head(owner, getattr(owner, f"seg{decoders - 1}"), hidden)

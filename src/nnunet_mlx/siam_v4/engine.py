@@ -26,6 +26,7 @@ from nnunet_mlx.prediction.export import (
     completion_receipt_path,
     file_signature,
     infer_prediction,
+    predict_streaming_restored_segmentation,
     restore_device_segmentation,
     restore_inference,
     restore_prediction,
@@ -266,7 +267,7 @@ def _infer_stage_prediction(
     highres_mask_info: tuple[Path, tuple[int, ...]] | None,
 ) -> tuple[RestoredPrediction, float]:
     """Run sliding-window inference and restoration, honoring ``force_no_background``."""
-    mx, _ = import_mlx()
+    import_mlx()
     need_host_logits = save_probabilities or save_highres_path is not None
     if not force_no_background and not need_host_logits:
         inference, device_restore_s = infer_prediction(
@@ -283,6 +284,18 @@ def _infer_stage_prediction(
         return restored, device_restore_s
 
     if force_no_background and not need_host_logits:
+        if bundle.semantics.has_regions:
+            raise ContractError("force_no_background is incompatible with region-based models")
+        streamed = predict_streaming_restored_segmentation(
+            predictor,
+            network_input,
+            properties,
+            bundle.plans,
+            bundle.semantics,
+            background_override=BG_LOGIT,
+        )
+        if streamed is not None:
+            return streamed, 0.0
         crop_shape = cast(
             tuple[int, int, int],
             tuple(
@@ -304,24 +317,17 @@ def _infer_stage_prediction(
             classes=bundle.semantics.output_channels,
         ):
             device_logits = predictor.predict_device_logits_from_preprocessed_data(network_input)
-            mx.synchronize()
-            bg_fill = mx.full(
-                (*device_logits.shape[:3], 1), BG_LOGIT, dtype=device_logits.dtype
-            )
-            device_logits = mx.slice_update(
-                device_logits, bg_fill, start_indices=mx.array([0]), axes=(3,)
-            )
-            mx.eval(device_logits)
-            mx.synchronize()
             restore_started = perf_counter()
             restored_dev = restore_device_segmentation(
-                device_logits, properties, bundle.plans, bundle.semantics
+                device_logits, properties, bundle.plans, bundle.semantics,
+                background_override=BG_LOGIT,
             )
             device_restore_s = perf_counter() - restore_started
             if restored_dev is not None:
                 return restored_dev, device_restore_s
             host_logits = device_logits_to_host(device_logits)
             del device_logits
+            host_logits[0] = np.asarray(BG_LOGIT, dtype=host_logits.dtype)
             return (
                 restore_prediction(
                     host_logits, properties, bundle.plans, bundle.semantics,

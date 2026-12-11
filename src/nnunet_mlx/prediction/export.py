@@ -38,7 +38,11 @@ from nnunet_mlx.prediction.inference import (
     logits_to_probabilities,
     probabilities_to_segmentation,
 )
-from nnunet_mlx.prediction.sliding_window import InputArray, predict_labels
+from nnunet_mlx.prediction.sliding_window import (
+    InputArray,
+    predict_labels,
+    predict_restored_labels,
+)
 from nnunet_mlx.storage.imageio import (
     image_reader_output_sidecar,
     validate_segmentation_export,
@@ -299,6 +303,48 @@ def predict_same_grid_segmentation(
     )
 
 
+def predict_streaming_restored_segmentation(
+    predictor: ArrayPredictor,
+    data: InputArray,
+    properties: Mapping[str, object],
+    plans: PlansContract,
+    semantics: LabelSemantics,
+    *,
+    background_override: float | None = None,
+) -> RestoredPrediction | None:
+    """Stream order-1 restored labels for one 3-D class fold without full device logits."""
+    if (
+        len(predictor.models) != 1
+        or len(predictor.patch_size) != 3
+        or semantics.has_regions
+        or semantics.output_channels > np.iinfo(np.uint16).max
+    ):
+        return None
+    shape_before = _shape(properties.get("shape_before_cropping"), name="shape_before_cropping")
+    crop_shape = _crop_shape(properties)
+    bounding_box = _bounding_box(properties.get("bbox_used_for_cropping"), shape_before)
+    if data.shape[1:] == crop_shape:
+        if background_override is not None:
+            return None
+        return predict_same_grid_segmentation(predictor, data, properties, plans, semantics)
+    current, original = _prediction_resampling_spacings(properties, plans)
+    if not device_class_restore_supported(
+        data.shape[1:], crop_shape, current, original,
+        plans.configuration.probability_resampling, classes=semantics.output_channels,
+    ):
+        return None
+    cropped = predict_restored_labels(
+        predictor.models[0], data, patch_size=predictor.patch_size,
+        num_classes=predictor.num_outputs, target_shape=crop_shape,
+        mirroring_axes=predictor.mirroring_axes, step_fraction=predictor.step_fraction,
+        accumulation=predictor.accumulation, background_override=background_override,
+    )
+    return RestoredPrediction(
+        segmentation=_uncrop_segmentation(cropped, shape_before, bounding_box, plans),
+        probabilities=None,
+    )
+
+
 def infer_prediction(
     predictor: ArrayPredictor, data: InputArray, properties: Mapping[str, object],
     plans: PlansContract, semantics: LabelSemantics, *, host_logits: bool,
@@ -317,7 +363,9 @@ def infer_prediction(
         plans.configuration.probability_resampling, classes=semantics.output_channels,
     ):
         return predictor.predict_logits_from_preprocessed_data(data), 0.0
-    streamed = predict_same_grid_segmentation(predictor, data, properties, plans, semantics)
+    streamed = predict_streaming_restored_segmentation(
+        predictor, data, properties, plans, semantics,
+    )
     if streamed is not None:
         return streamed, 0.0
     # Fold averaging synchronizes the device logits before the restoration timer.
@@ -346,6 +394,8 @@ def restore_device_segmentation(
     properties: Mapping[str, object],
     plans: PlansContract,
     semantics: LabelSemantics,
+    *,
+    background_override: float | None = None,
 ) -> RestoredPrediction | None:
     """Restore class labels from Metal-resident channels-last ``(*spatial,C)`` logits.
 
@@ -365,6 +415,7 @@ def restore_device_segmentation(
     cropped = resample_device_logits_argmax(
         logits, crop_shape, current_spacing, spacing_transposed,
         plans.configuration.probability_resampling,
+        background_override=background_override,
     )
     if cropped is None:
         return None

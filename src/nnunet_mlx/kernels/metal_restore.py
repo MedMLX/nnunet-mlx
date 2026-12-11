@@ -82,18 +82,20 @@ _FUSED_ARGMAX_SOURCE = r"""
     int z_offset = parameters[8];
     int y_offset = parameters[9];
     int x_offset = parameters[10];
+    int slab_z_base = parameters[11];
+    int target_z_base = parameters[12];
 
     int x = int(element % uint(target_x));
     int y = int((element / uint(target_x)) % uint(target_y));
-    int z = int(element / uint(target_x * target_y));
+    int z = target_z_base + int(element / uint(target_x * target_y));
 
     int z_index = z_offset + z;
     int y_index = y_offset + y;
     int x_index = x_offset + x;
-    int z0 = lower_indices[z_index];
+    int z0 = lower_indices[z_index] - slab_z_base;
     int y0 = lower_indices[y_index];
     int x0 = lower_indices[x_index];
-    int z1 = upper_indices[z_index];
+    int z1 = upper_indices[z_index] - slab_z_base;
     int y1 = upper_indices[y_index];
     int x1 = upper_indices[x_index];
     long plane = long(source_y) * long(source_x);
@@ -130,17 +132,22 @@ _FUSED_ARGMAX_SOURCE = r"""
     float best = -INFINITY;
     ushort label = 0;
     for (int channel = 0; channel < classes; ++channel) {
-        long offset = long(channel) * channel_stride;
-        DoubleSingle sum = {0.0f, 0.0f};
-        sum = ds_add(sum, weighted_value(logits[offset + i000 * voxel_stride], wz0, wy0, wx0));
-        sum = ds_add(sum, weighted_value(logits[offset + i001 * voxel_stride], wz0, wy0, wx1));
-        sum = ds_add(sum, weighted_value(logits[offset + i010 * voxel_stride], wz0, wy1, wx0));
-        sum = ds_add(sum, weighted_value(logits[offset + i011 * voxel_stride], wz0, wy1, wx1));
-        sum = ds_add(sum, weighted_value(logits[offset + i100 * voxel_stride], wz1, wy0, wx0));
-        sum = ds_add(sum, weighted_value(logits[offset + i101 * voxel_stride], wz1, wy0, wx1));
-        sum = ds_add(sum, weighted_value(logits[offset + i110 * voxel_stride], wz1, wy1, wx0));
-        sum = ds_add(sum, weighted_value(logits[offset + i111 * voxel_stride], wz1, wy1, wx1));
-        float value = ROUND_TO_HALF ? ds_round_to_half(sum) : sum.high + sum.low;
+        float value;
+        if (OVERRIDE_BG && channel == 0) {
+            value = ROUND_TO_HALF ? float(half(bg_override[0])) : bg_override[0];
+        } else {
+            long offset = long(channel) * channel_stride;
+            DoubleSingle sum = {0.0f, 0.0f};
+            sum = ds_add(sum, weighted_value(logits[offset + i000 * voxel_stride], wz0, wy0, wx0));
+            sum = ds_add(sum, weighted_value(logits[offset + i001 * voxel_stride], wz0, wy0, wx1));
+            sum = ds_add(sum, weighted_value(logits[offset + i010 * voxel_stride], wz0, wy1, wx0));
+            sum = ds_add(sum, weighted_value(logits[offset + i011 * voxel_stride], wz0, wy1, wx1));
+            sum = ds_add(sum, weighted_value(logits[offset + i100 * voxel_stride], wz1, wy0, wx0));
+            sum = ds_add(sum, weighted_value(logits[offset + i101 * voxel_stride], wz1, wy0, wx1));
+            sum = ds_add(sum, weighted_value(logits[offset + i110 * voxel_stride], wz1, wy1, wx0));
+            sum = ds_add(sum, weighted_value(logits[offset + i111 * voxel_stride], wz1, wy1, wx1));
+            value = ROUND_TO_HALF ? ds_round_to_half(sum) : sum.high + sum.low;
+        }
         if (value > best) {
             best = value;
             label = ushort(channel);
@@ -160,9 +167,11 @@ _VOXEL_ARGMAX_SOURCE = r"""
     uint best = 0;
     uint second = 0;
     ushort winner = 0;
+    uint bg_bits = OVERRIDE_BG ? bg_override_bits[0] : 0u;
     for (uint channel = 0; channel < classes; ++channel) {
-        ulong offset = first + channel * stride;
-        uint bits = uint(logits[offset]);
+        uint bits = (
+            (OVERRIDE_BG && channel == 0) ? bg_bits : uint(logits[first + channel * stride])
+        );
         // Order finite IEEE scores by bits so float32 subnormals survive Metal comparison.
         uint magnitude = bits & (sign - 1);
         uint ordered = bits & sign ? sign - magnitude : sign + magnitude;
@@ -315,6 +324,8 @@ def resample_device_logits_argmax(
     current_spacing: Sequence[float],
     new_spacing: Sequence[float],
     contract: ResamplingContract,
+    *,
+    background_override: float | None = None,
 ) -> npt.NDArray[np.uint16] | None:
     """Restore labels from Metal-resident channels-last ``(X,Y,Z,C)`` float32/16 logits.
 
@@ -344,7 +355,8 @@ def resample_device_logits_argmax(
             return None
         source_size = math.prod(source_shape)
         if (
-            magnitude <= _CERTIFICATE_MAX_BITS
+            background_override is None
+            and magnitude <= _CERTIFICATE_MAX_BITS
             and classes >= _CERTIFICATE_MIN_CLASSES
             and math.prod(target_shape) >= _CERTIFICATE_MIN_EXPANSION * source_size
         ):
@@ -355,14 +367,24 @@ def resample_device_logits_argmax(
         return None
     output = _launch(
         logits, classes, target_shape, channels_last=True, certificate_margin=certificate_margin,
+        background_override=background_override,
     )
     mx.eval(output)
     return np.ascontiguousarray(np.asarray(output, dtype=np.uint16))
 
 
+def _bg_override_bits(value: float | None, *, half: bool) -> int:
+    """Return IEEE-754 uint16/uint32 bits for optional background channel substitution."""
+    if value is None:
+        return 0
+    arr = np.asarray(value, dtype=np.float16 if half else np.float32)
+    return int(arr.view(np.uint16 if half else np.uint32).item())
+
+
 def _launch(
     logits: array, classes: int, target_shape: tuple[int, int, int], *, channels_last: bool,
     certificate_margin: float = 0.0,
+    background_override: float | None = None,
 ) -> array:
     """Launch fused class-logit resampling and label reduction for the target grid."""
     mx, _ = import_mlx()
@@ -371,23 +393,34 @@ def _launch(
         tuple(int(value) for value in (logits.shape[:3] if channels_last else logits.shape[1:])),
     )
     if source_shape == target_shape:
-        return _voxel_argmax(logits, source_shape, classes, channels_last=channels_last)
+        return _voxel_argmax(
+            logits, source_shape, classes, channels_last=channels_last,
+            background_override=background_override,
+        )
     output_size = math.prod(target_shape)
     coordinate_arrays, offsets = _coordinate_metadata(source_shape, target_shape)
     parameters = mx.array(
-        [classes, *source_shape, *target_shape, output_size, *offsets],
+        [classes, *source_shape, *target_shape, output_size, *offsets, 0, 0],
         dtype=mx.int32,
     )
     certificates = parameters
-    if certificate_margin:
+    if certificate_margin and background_override is None:
         certificates = _voxel_argmax(
             logits, source_shape, classes, channels_last=channels_last, margin=certificate_margin,
         )
+    bg_override = mx.array(
+        [0.0 if background_override is None else float(background_override)],
+        dtype=mx.float32,
+    )
     return _fused_kernel()(
-        inputs=[logits, parameters, *(mx.array(item) for item in coordinate_arrays), certificates],
+        inputs=[
+            logits, parameters, *(mx.array(item) for item in coordinate_arrays),
+            certificates, bg_override,
+        ],
         template=[
             ("CHANNELS_LAST", channels_last), ("ROUND_TO_HALF", logits.dtype == mx.float16),
-            ("CHECK_CERTIFICATES", bool(certificate_margin)),
+            ("CHECK_CERTIFICATES", bool(certificate_margin and background_override is None)),
+            ("OVERRIDE_BG", background_override is not None),
         ],
         grid=(output_size, 1, 1),
         threadgroup=(min(_THREADGROUP_SIZE, output_size), 1, 1),
@@ -398,23 +431,145 @@ def _launch(
 
 def _voxel_argmax(
     logits: array, shape: tuple[int, int, int], classes: int,
-    *, channels_last: bool, margin: float = 0.0,
+    *, channels_last: bool, margin: float = 0.0, background_override: float | None = None,
 ) -> array:
     """Select source labels, marking insufficient leads with the maximum uint16."""
     mx, _ = import_mlx()
     half = logits.dtype == mx.float16
     count = math.prod(shape)
+    bg_bits = _bg_override_bits(background_override, half=half)
     return _voxel_argmax_kernel()(
         inputs=[
             logits.view(mx.uint16 if half else mx.uint32),
-            mx.array([classes, count], dtype=mx.int32), mx.array([margin], dtype=mx.float32),
+            mx.array([classes, count], dtype=mx.int32),
+            mx.array([margin], dtype=mx.float32),
+            mx.array([bg_bits], dtype=mx.uint32),
         ],
         template=[
             ("CHANNELS_LAST", channels_last), ("ROUND_TO_HALF", half), ("CERTIFY", bool(margin)),
+            ("OVERRIDE_BG", background_override is not None),
         ],
         grid=(count, 1, 1), threadgroup=(min(_THREADGROUP_SIZE, count), 1, 1),
         output_shapes=[shape], output_dtypes=[mx.uint16],
     )[0]
+
+
+class StreamingDeviceRestorer:
+    """Restore ``uint16`` labels slab-by-slab from streaming channels-last logit slabs.
+
+    Produces the exact bits of ``resample_device_logits_argmax`` for order-1 trilinear
+    resampling without allocating a full-volume ``device_logits`` buffer.
+    """
+
+    def __init__(
+        self,
+        source_shape: tuple[int, int, int],
+        target_shape: tuple[int, int, int],
+        classes: int,
+        *,
+        round_to_half: bool,
+        background_override: float | None = None,
+    ) -> None:
+        mx, _ = import_mlx()
+        self.source_shape = source_shape
+        self.target_shape = target_shape
+        self.classes = classes
+        self.round_to_half = round_to_half
+        self.background_override = background_override
+        coordinate_arrays, offsets = _coordinate_metadata(source_shape, target_shape)
+        self._coord_mx = tuple(mx.array(item) for item in coordinate_arrays)
+        self._offsets = offsets
+        self._z0 = np.asarray(coordinate_arrays[0][: target_shape[0]], dtype=np.int32)
+        self._z1 = np.asarray(coordinate_arrays[1][: target_shape[0]], dtype=np.int32)
+        self._bg_override = mx.array(
+            [0.0 if background_override is None else float(background_override)],
+            dtype=mx.float32,
+        )
+        self._next_tz = 0
+        self._carry_start = 0
+        self._carry_plane: array | None = None
+        self._output = np.empty(target_shape, dtype=np.uint16)
+
+    def push_slab(self, s0: int, s1: int, slab: array) -> None:
+        """Consume evaluated source depth slab ``[s0, s1)`` and restore ready target Z planes."""
+        import mlx.core as core
+
+        mx, _ = import_mlx()
+        if s1 <= s0:
+            return
+        if self.round_to_half:
+            score_words = slab.view(mx.uint16)
+            magnitude = cast("int", mx.max(mx.bitwise_and(score_words, 0x7fff)).item())
+            if magnitude >= _HALF_INFINITY_BITS:
+                raise ContractError("fused restoration requires finite float16 logits")
+        else:
+            if not bool(mx.all(mx.isfinite(slab)).item()):
+                raise ContractError("sliding-window inference produced non-finite logits")
+            if not bool(mx.all(core.abs(slab) <= _MAXIMUM_FUSED_MAGNITUDE).item()):
+                raise ContractError("fused restoration logits exceed the stable magnitude range")
+
+        if self._carry_plane is not None and self._carry_start == s0 - 1:
+            combined = mx.concatenate((self._carry_plane, slab), axis=0)
+            slab_base = self._carry_start
+        else:
+            combined = slab
+            slab_base = s0
+        mx.eval(combined)
+
+        tz_start = self._next_tz
+        tz_end = tz_start
+        target_z = self.target_shape[0]
+        while (
+            tz_end < target_z
+            and int(self._z0[tz_end]) >= slab_base
+            and int(self._z1[tz_end]) < s1
+        ):
+            tz_end += 1
+
+        if tz_end > tz_start:
+            tz_count = tz_end - tz_start
+            out_shape = (tz_count, self.target_shape[1], self.target_shape[2])
+            out_size = math.prod(out_shape)
+            parameters = mx.array(
+                [
+                    self.classes, int(combined.shape[0]),
+                    self.source_shape[1], self.source_shape[2],
+                    tz_count, self.target_shape[1], self.target_shape[2], out_size,
+                    *self._offsets, slab_base, tz_start,
+                ],
+                dtype=mx.int32,
+            )
+            labels = _fused_kernel()(
+                inputs=[combined, parameters, *self._coord_mx, parameters, self._bg_override],
+                template=[
+                    ("CHANNELS_LAST", True),
+                    ("ROUND_TO_HALF", self.round_to_half),
+                    ("CHECK_CERTIFICATES", False),
+                    ("OVERRIDE_BG", self.background_override is not None),
+                ],
+                grid=(out_size, 1, 1),
+                threadgroup=(min(_THREADGROUP_SIZE, out_size), 1, 1),
+                output_shapes=[out_shape],
+                output_dtypes=[mx.uint16],
+            )[0]
+            mx.eval(labels)
+            self._output[tz_start:tz_end] = np.asarray(labels, dtype=np.uint16)
+            del labels
+            self._next_tz = tz_end
+
+        self._carry_plane = mx.contiguous(slab[-1:])
+        mx.eval(self._carry_plane)
+        self._carry_start = s1 - 1
+        del combined
+
+    def finish(self) -> npt.NDArray[np.uint16]:
+        """Verify all target Z planes were restored and release the carried boundary plane."""
+        self._carry_plane = None
+        if self._next_tz != self.target_shape[0]:
+            raise ContractError(
+                f"streaming restoration completed {self._next_tz} of {self.target_shape[0]} planes"
+            )
+        return self._output
 
 
 def _within_fused_range(values: HostArray) -> bool:
@@ -444,7 +599,8 @@ def _voxel_argmax_kernel() -> MetalKernel:
     """Build the ordered score scan used for same-grid labels and certificates."""
     mx, _ = import_mlx()
     return mx.fast.metal_kernel(
-        name="nnunet_mlx_voxel_argmax", input_names=["logits", "parameters", "margin"],
+        name="nnunet_mlx_voxel_argmax",
+        input_names=["logits", "parameters", "margin", "bg_override_bits"],
         output_names=["output"], header=_HALF_SCORE_HEADER, source=_VOXEL_ARGMAX_SOURCE,
     )
 
@@ -465,6 +621,7 @@ def _fused_kernel() -> MetalKernel:
             "upper_weights_high",
             "upper_weights_low",
             "certificates",
+            "bg_override",
         ],
         output_names=["output"],
         header=_DOUBLE_SINGLE_HEADER,
