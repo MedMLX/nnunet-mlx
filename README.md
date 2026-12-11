@@ -1,18 +1,18 @@
 <div align="center">
 
-# nnunet-mlx
+# nnU-Net
 
 Train and run nnU-Net models on Apple Silicon with native MLX.
 
-[![PyPI](https://img.shields.io/pypi/v/nnunet-mlx)](https://pypi.org/project/nnunet-mlx/)
-[![Python](https://img.shields.io/pypi/pyversions/nnunet-mlx)](https://pypi.org/project/nnunet-mlx/)
+[![PyPI](https://img.shields.io/pypi/v/nnunet-mlx?color=555555)](https://pypi.org/project/nnunet-mlx/)
+[![Python](https://img.shields.io/pypi/pyversions/nnunet-mlx?color=555555)](https://pypi.org/project/nnunet-mlx/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/nnunet-mlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/nnunet-mlx/blob/v0.11.0/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-555555)](https://github.com/MedMLX/nnunet-mlx/blob/v0.11.0/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
-[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/nnunet-liver-mlx)
+[![Hugging Face](https://img.shields.io/badge/Hugging_Face-weights-555555)](https://huggingface.co/MedMLX/nnunet-liver-mlx)
 [![MedMLX](https://img.shields.io/badge/MedMLX-runtime-A51C30)](https://github.com/MedMLX/medmlx)
 
-[Liver model weights](https://huggingface.co/MedMLX/nnunet-liver-mlx) · [Upstream](https://github.com/MIC-DKFZ/nnUNet) · [MedMLX](https://github.com/MedMLX/medmlx)
+[Model guide](https://medmlx.org/models/nnunet-mlx/) · [Liver model weights](https://huggingface.co/MedMLX/nnunet-liver-mlx) · [Original model](https://github.com/MIC-DKFZ/nnUNet)
 
 <img src="https://raw.githubusercontent.com/MedMLX/nnunet-mlx/main/docs/example.png" alt="nnU-Net segmentations of a liver CT and a brain tumor MRI" width="100%">
 
