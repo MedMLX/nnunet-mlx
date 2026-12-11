@@ -92,6 +92,50 @@ class _ScaledModel:
         return values * self.scale
 
 
+@pytest.mark.metal
+@pytest.mark.parametrize("accumulation", ["float32", "nnunet-fp16"])
+@pytest.mark.parametrize("target", [(9, 7, 8), (14, 5, 11), (3, 8, 7)])
+def test_file_backed_fold_labels_preserve_grid_and_ties(
+    tiny_model_plans: dict[str, object], monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    accumulation: str, target: tuple[int, int, int],
+) -> None:
+    """Compare cropped, transposed labels across slab boundaries with in-memory restoration."""
+    import tempfile
+
+    import mlx.core as mx
+
+    from nnunet_mlx.prediction import export
+    from nnunet_mlx.prediction.inference import ArrayPredictor
+
+    plans = PlansContract.from_payload(tiny_model_plans, configuration="3d_fullres")
+    semantics = parse_dataset_label_semantics({"labels": {"background": 0, "a": 1, "b": 2}})
+    data = np.random.default_rng(312).normal(size=(3, 9, 7, 8)).astype(np.float32)
+    data[2, 3:6] = data[1, 3:6]
+    properties = {
+        "spacing": [1.0, 1.0, 1.0],
+        "shape_before_cropping": tuple(n + 3 for n in target),
+        "shape_after_cropping_and_before_resampling": target,
+        "bbox_used_for_cropping": [[1, n + 1] for n in target],
+    }
+    runner = ArrayPredictor(
+        tuple(_ScaledModel(scale) for scale in (1.0, -0.9, 0.01)), patch_size=(4, 5, 6),
+        num_outputs=3, accumulation=accumulation, mirroring_axes=(1,),
+    )
+    expected = export.restore_device_segmentation(
+        runner.predict_device_logits_from_preprocessed_data(data), properties, plans, semantics,
+    )
+    assert expected is not None
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(mx, "get_memory_limit", lambda: 1)
+    monkeypatch.setattr(export, "_ENSEMBLE_SLAB_BYTES", 1)
+    actual, _ = export.infer_prediction(
+        runner, data, properties, plans, semantics, host_logits=False,
+    )
+    assert isinstance(actual, export.RestoredPrediction)
+    np.testing.assert_array_equal(actual.segmentation, expected.segmentation, strict=True)
+    assert not list(tmp_path.iterdir())
+
+
 @pytest.mark.oracle
 @pytest.mark.metal
 @pytest.mark.parametrize("save_probabilities", [False, True])
@@ -103,6 +147,7 @@ class _ScaledModel:
 )
 def test_fp16_prediction_restores_like_the_pinned_predictor(
     spacing: tuple[float, float, float], threshold: float, save_probabilities: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Average two folds in float16 and restore upstream's labels on host and Metal.
 
@@ -198,6 +243,22 @@ def test_fp16_prediction_restores_like_the_pinned_predictor(
             return_probabilities=False,
         )
         np.testing.assert_array_equal(device.segmentation, expected_segmentation)
+        if max(spacing) / min(spacing) <= threshold:
+            import mlx.core as mx
+
+            from nnunet_mlx.prediction import export as prediction_export
+            from nnunet_mlx.prediction.inference import ArrayPredictor
+
+            monkeypatch.setattr(mx, "get_memory_limit", lambda: 1)
+            monkeypatch.setattr(prediction_export, "_ENSEMBLE_SLAB_BYTES", 1)
+            runner = ArrayPredictor(
+                models, patch_size=(8, 8, 8), num_outputs=3, accumulation="nnunet-fp16",
+            )
+            mapped, _ = prediction_export.infer_prediction(
+                runner, values, properties, candidate_plans, semantics, host_logits=False,
+            )
+            assert isinstance(mapped, prediction_export.RestoredPrediction)
+            np.testing.assert_array_equal(mapped.segmentation, expected_segmentation)
     np.testing.assert_array_equal(host.segmentation, expected_segmentation)
 
 

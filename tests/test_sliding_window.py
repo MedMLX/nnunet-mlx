@@ -32,6 +32,41 @@ class PointwiseModel:
 
 
 @pytest.mark.metal
+@pytest.mark.parametrize("depth, step", [(11, 0.5), (8, 1.0), (5, 0.25)])
+def test_ordered_multiclass_tiles_match_dense_sums(
+    depth: int, step: float, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Carry each overlap once and round products before adding the next class score."""
+    from itertools import product
+
+    from nnunet_mlx.prediction import sliding_window as sw
+
+    mx, _ = import_mlx()
+    shape = (depth, 6, 7)
+    patch = (4, 5, 6)
+    classes = 33
+    rng = np.random.default_rng(117)
+    weights = sw.gaussian_importance(patch)[..., None]
+    sums = np.zeros((*shape, classes), dtype=np.float32)
+    counts = np.zeros((*shape, 1), dtype=np.float32)
+    tiles: list[array] = []
+    for start in product(*sw.compute_steps(shape, patch, step_fraction=step)):
+        window = tuple(slice(i, i + n) for i, n in zip(start, patch, strict=True))
+        scores = rng.standard_normal((*patch, classes), dtype=np.float32)
+        sums[window] += scores * weights
+        counts[window] += weights
+        tiles.append(mx.array(scores[None]))
+    predictions = iter(tiles)
+    monkeypatch.setattr(sw, "_FINALIZE_SLAB_BUDGET_BYTES", 1)
+    actual = predict_logits(
+        lambda _: next(predictions), np.zeros((1, *shape), dtype=np.float32),
+        patch_size=patch, num_classes=classes, step_fraction=step,
+    )
+    expected = np.moveaxis(sums / counts, -1, 0)
+    np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
+
+
+@pytest.mark.metal
 @pytest.mark.parametrize("classes", [3, 30])
 def test_mirrored_running_sum_preserves_order_bitwise(classes: int) -> None:
     """Materializing each running sum retains the original ordered FP32 arithmetic."""

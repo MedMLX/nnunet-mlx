@@ -387,25 +387,77 @@ def _launch(
     background_override: float | None = None,
 ) -> array:
     """Launch fused class-logit resampling and label reduction for the target grid."""
-    mx, _ = import_mlx()
     source_shape = cast(
         "tuple[int, int, int]",
         tuple(int(value) for value in (logits.shape[:3] if channels_last else logits.shape[1:])),
     )
     if source_shape == target_shape:
-        return _voxel_argmax(
+        return voxel_argmax(
             logits, source_shape, classes, channels_last=channels_last,
             background_override=background_override,
         )
-    output_size = math.prod(target_shape)
     coordinate_arrays, offsets = _coordinate_metadata(source_shape, target_shape)
+    return _interpolate(
+        logits, classes, source_shape, target_shape, coordinate_arrays, offsets,
+        channels_last=channels_last, certificate_margin=certificate_margin,
+        background_override=background_override,
+    )
+
+
+def restore_mapped_logits(
+    logits: HostArray, target_shape: tuple[int, int, int], *, slab_bytes: int,
+) -> npt.NDArray[np.uint16] | None:
+    """Interpolate finite DHWC fold means in bounded slabs on an admitted linear grid.
+
+    Coordinate weights come from the complete grids. Each target interval loads
+    the source planes its linear taps touch, including the upper boundary tap.
+    The caller handles float32 magnitudes outside the fused arithmetic range.
+    """
+    if logits.dtype == np.float32 and not _within_fused_range(logits):
+        return None
+    mx, _ = import_mlx()
+    depth, height, width, classes = logits.shape
+    planes = max(2, slab_bytes // (height * width * classes * logits.itemsize))
+    z = _axis_metadata(depth, target_shape[0])
+    y = _axis_metadata(height, target_shape[1])
+    x = _axis_metadata(width, target_shape[2])
+    labels = np.empty(target_shape, dtype=np.uint16)
+    first = 0
+    while first < target_shape[0]:
+        lower = int(z[0][first])
+        stop = int(np.searchsorted(z[1], lower + planes))
+        upper = int(z[1][stop - 1]) + 1
+        local_z = [a[first:stop] for a in z]
+        local_z[0] = local_z[0] - lower
+        local_z[1] = local_z[1] - lower
+        coordinates = tuple(np.concatenate(items) for items in zip(local_z, y, x, strict=True))
+        count = stop - first
+        result = _interpolate(
+            mx.array(logits[lower:upper]), classes, (upper - lower, height, width),
+            (count, target_shape[1], target_shape[2]), coordinates,
+            (0, count, count + target_shape[1]), channels_last=True, certificate_margin=0.0,
+        )
+        labels[first:stop] = np.asarray(result)
+        first = stop
+    return labels
+
+
+def _interpolate(
+    logits: array, classes: int, source_shape: tuple[int, int, int],
+    target_shape: tuple[int, int, int], coordinate_arrays: tuple[HostArray, ...],
+    offsets: tuple[int, int, int], *, channels_last: bool, certificate_margin: float,
+    background_override: float | None = None,
+) -> array:
+    """Interpolate one grid interval using precomputed global sampling weights."""
+    mx, _ = import_mlx()
+    output_size = math.prod(target_shape)
     parameters = mx.array(
         [classes, *source_shape, *target_shape, output_size, *offsets, 0, 0],
         dtype=mx.int32,
     )
     certificates = parameters
     if certificate_margin and background_override is None:
-        certificates = _voxel_argmax(
+        certificates = voxel_argmax(
             logits, source_shape, classes, channels_last=channels_last, margin=certificate_margin,
         )
     bg_override = mx.array(
@@ -429,7 +481,7 @@ def _launch(
     )[0]
 
 
-def _voxel_argmax(
+def voxel_argmax(
     logits: array, shape: tuple[int, int, int], classes: int,
     *, channels_last: bool, margin: float = 0.0, background_override: float | None = None,
 ) -> array:

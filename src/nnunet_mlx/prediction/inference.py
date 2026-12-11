@@ -15,6 +15,7 @@ from nnunet_mlx.prediction.sliding_window import (
     InputArray,
     predict_host_logits,
     queue_single_tile_slices,
+    visit_fold_slabs,
 )
 from nnunet_mlx.runtime import validate_inference_execution
 
@@ -192,6 +193,49 @@ def _device_all_finite(volume: array) -> bool:
         if not bool(mx.all(mx.isfinite(volume[start : start + chunk])).item()):
             return False
     return True
+
+
+def accumulate_mapped_folds(
+    predictor: ArrayPredictor, data: InputArray, totals: HostArray,
+    *, labels: npt.NDArray[np.uint16] | None,
+) -> None:
+    """Accumulate ordered folds on Metal, staging only the running sums in mapped DHWC storage.
+
+    Each normalized fold is rounded before addition. On the last fold, reduce
+    same-grid labels immediately or write the rounded mean for interpolation.
+    """
+    from nnunet_mlx.kernels.metal_restore import voxel_argmax
+    from nnunet_mlx.runtime import import_mlx
+
+    mx, _ = import_mlx()
+    folds = len(predictor.models)
+    count = mx.array(folds, dtype=mx.float32)
+    divide = _device_fold_divider(mx.float16 if totals.dtype == np.float16 else mx.float32)
+
+    def update(index: int, destination: slice, slab: array) -> None:
+        finite = mx.all(mx.isfinite(slab))
+        total = mx.array(totals[destination]) + slab if index else slab
+        last = index + 1 == folds
+        if last:
+            total = divide(total, count)
+        mx.eval(finite, total)
+        if not bool(finite.item()):
+            raise ContractError("sliding-window inference produced non-finite logits")
+        if last and not bool(mx.all(mx.isfinite(total)).item()):
+            raise ContractError("fold averaging produced non-finite logits")
+        if last and labels is not None:
+            shape = (total.shape[0], total.shape[1], total.shape[2])
+            reduced = voxel_argmax(total, shape, predictor.num_outputs, channels_last=True)
+            labels[destination] = np.asarray(reduced)
+        else:
+            totals[destination] = np.asarray(total)
+
+    visit_fold_slabs(
+        predictor.models, data, patch_size=predictor.patch_size,
+        num_classes=predictor.num_outputs, mirroring_axes=predictor.mirroring_axes,
+        step_fraction=predictor.step_fraction, accumulation=predictor.accumulation,
+        consume=update,
+    )
 
 
 def device_logits_to_host(logits: array) -> LogitArray:

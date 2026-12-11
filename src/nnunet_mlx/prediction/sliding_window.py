@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from functools import lru_cache
+from functools import lru_cache, partial
 from importlib import import_module
 from itertools import combinations, product
 from math import ceil, prod
@@ -296,7 +296,6 @@ def predict_device_logits(
     fold raise ``ContractError``. The first fold's caller checks finiteness.
     """
     patch, axes = _validate_request(data_channels_first, patch_size, num_classes, mirroring_axes)
-    padded, crop = _pad_minimum(data_channels_first, patch)
     mx, _ = import_mlx()
     dtype = mx.float16 if accumulation == "nnunet-fp16" else mx.float32
     volume = (
@@ -304,16 +303,10 @@ def predict_device_logits(
         else mx.zeros((*data_channels_first.shape[1:], num_classes), dtype=dtype)
     )
     finite = None if add_to is None else mx.array(True)
-    normalize = _slab_normalizer(volume.dtype)
 
-    def finalize(start: int, stop: int, logits: array, normalizer: array) -> None:
+    def store(destination: slice, slab: array) -> None:
         """Write a completed slab directly into the cropped output grid."""
         nonlocal finite
-        placement = _cropped_slab(crop, start, stop)
-        if placement is None:
-            return
-        source, destination = placement
-        slab = normalize(logits[source], normalizer[source])
         # Evaluate before replacing the slice, releasing views of the total so
         # the update can reuse its storage instead of copying a complete volume.
         if finite is not None:
@@ -329,14 +322,52 @@ def predict_device_logits(
         del slab
         mx.eval(volume)
 
+    _visit_device_slabs(
+        model, data_channels_first, patch=patch, axes=axes, num_classes=num_classes,
+        step_fraction=step_fraction, accumulation=accumulation, dtype=volume.dtype, consume=store,
+    )
+    if finite is not None and not bool(finite.item()):
+        raise ContractError("sliding-window inference produced non-finite logits")
+    return volume
+
+
+def visit_fold_slabs(
+    models: Sequence[PredictionModel], data: InputArray, *, patch_size: Sequence[int],
+    num_classes: int, mirroring_axes: Sequence[int], step_fraction: float, accumulation: str,
+    consume: Callable[[int, slice, array], None],
+) -> None:
+    """Emit cropped scores in fold order without allocating a complete logit volume."""
+    patch, axes = _validate_request(data, patch_size, num_classes, mirroring_axes)
+    mx, _ = import_mlx()
+    dtype = mx.float16 if accumulation == "nnunet-fp16" else mx.float32
+    for index, model in enumerate(models):
+        _visit_device_slabs(
+            model, data, patch=patch, axes=axes, num_classes=num_classes,
+            step_fraction=step_fraction, accumulation=accumulation, dtype=dtype,
+            consume=partial(consume, index),
+        )
+
+
+def _visit_device_slabs(
+    model: PredictionModel, data: InputArray, *, patch: tuple[int, ...],
+    axes: tuple[int, ...], num_classes: int, step_fraction: float, accumulation: str,
+    dtype: Dtype, consume: Callable[[slice, array], None],
+) -> None:
+    """Visit normalized channels-last slabs of a validated input in ascending crop order."""
+    padded, crop = _pad_minimum(data, patch)
+    normalize = _slab_normalizer(dtype)
+
+    def finalize(start: int, stop: int, logits: array, normalizer: array) -> None:
+        placement = _cropped_slab(crop, start, stop)
+        if placement is not None:
+            source, destination = placement
+            consume(destination, normalize(logits[source], normalizer[source]))
+
     _accumulate_logits(
         model, padded, patch=patch, axes=axes, num_classes=num_classes,
         step_fraction=step_fraction, accumulation=accumulation, finalize=finalize,
         finish_update_first=not axes and accumulation == "nnunet-fp16",
     )
-    if finite is not None and not bool(finite.item()):
-        raise ContractError("sliding-window inference produced non-finite logits")
-    return volume
 
 
 def _cropped_slab(
@@ -603,24 +634,11 @@ def _accumulate_logits(
     mx, _ = import_mlx()
     upstream_fp16 = accumulation == "nnunet-fp16"
     dtype = mx.float16 if upstream_fp16 else mx.float32
-    window_shape = (patch[0], *spatial[1:])
-    logits = mx.zeros((*window_shape, num_classes), dtype=dtype)
-    origin = 0
-    ring = 0
     depth = patch[0]
     plane_bytes = prod(spatial[1:]) * num_classes * (2 if upstream_fp16 else 4)
     finalize_chunk = max(1, _FINALIZE_SLAB_BUDGET_BYTES // plane_bytes)
     weights = nnunet_fp16_gaussian(patch) if upstream_fp16 else gaussian_importance(patch)
-    gather = None
     gaussian = mx.array(weights)[..., None]
-    if (
-        gather_validation_weights and len(patch) == 3 and not axes and not upstream_fp16
-        and max(spatial) < (1 << 31) and prod(window_shape) < (1 << 31)
-    ):
-        from nnunet_mlx.kernels.metal_gaussian_slab import gaussian_slab_weights
-
-        gather = gaussian_slab_weights(steps, spatial, patch, gaussian)
-    normalizer = mx.zeros((*window_shape, 1), dtype=dtype) if gather is None else None
     add_weighted_tile = mx.compile(_add_weighted_tile, shapeless=True)
     permutation = (*range(1, padded.ndim), 0)
     if isinstance(padded, np.ndarray):
@@ -655,6 +673,42 @@ def _accumulate_logits(
         mx.async_eval(prediction)
         return prediction
 
+    if spatial == patch:
+        # Even a single tile must keep the multiply, accumulator rounding and
+        # final division. Its Gaussian already is the complete denominator.
+        scores = forward(next(tiles))[0]
+        zero = mx.array(0, dtype=dtype)
+        for first in range(0, depth, finalize_chunk):
+            stop = min(depth, first + finalize_chunk)
+            weight = gaussian[first:stop]
+            finalize(first, stop, add_weighted_tile(zero, scores[first:stop], weight), weight)
+        return
+
+    if (
+        not upstream_fp16 and not axes and not gather_validation_weights
+        and len(patch) == 3 and len(steps[2]) == 2 and len(steps[1]) <= 2
+        and num_classes >= 32 and max(spatial) < (1 << 31)
+        and spatial[2] * num_classes < (1 << 32)
+    ):
+        from nnunet_mlx.kernels.metal_paired_tiles import accumulate_paired_tiles
+
+        accumulate_paired_tiles(
+            steps, spatial, patch, num_classes, gaussian, finalize_chunk, forward, finalize,
+        )
+        return
+
+    window_shape = (depth, *spatial[1:])
+    logits = mx.zeros((*window_shape, num_classes), dtype=dtype)
+    origin = ring = 0
+    gather = None
+    if (
+        gather_validation_weights and len(patch) == 3 and not axes and not upstream_fp16
+        and max(spatial) < (1 << 31) and prod(window_shape) < (1 << 31)
+    ):
+        from nnunet_mlx.kernels.metal_gaussian_slab import gaussian_slab_weights
+
+        gather = gaussian_slab_weights(steps, spatial, patch, gaussian)
+    normalizer = mx.zeros((*window_shape, 1), dtype=dtype) if gather is None else None
     # Graph construction for the next tile overlaps this tile's accumulation.
     # Unmirrored FP16 streaming instead finishes this tile first, so its
     # scores do not overlap the next forward's peak.

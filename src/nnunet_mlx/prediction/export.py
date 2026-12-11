@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import numpy.typing as npt
+from medmlx_core.volume_workspace import VolumeWorkspace
 
 from nnunet_mlx import __version__
 from nnunet_mlx.contracts import parse_mapping, parse_number
@@ -29,11 +30,13 @@ from nnunet_mlx.kernels.metal_restore import (
     device_class_restore_supported,
     resample_class_logits_argmax_optimized,
     resample_device_logits_argmax,
+    restore_mapped_logits,
 )
 from nnunet_mlx.plans import PlansContract
 from nnunet_mlx.prediction.inference import (
     ArrayPredictor,
     LogitArray,
+    accumulate_mapped_folds,
     device_logits_to_host,
     logits_to_probabilities,
     probabilities_to_segmentation,
@@ -60,6 +63,7 @@ type FloatArray = npt.NDArray[np.float32]
 PREDICTION_CONTRACT_VERSION = 5
 COMPLETION_RECEIPT_SCHEMA_VERSION = 3
 _PROBABILITY_CHUNK_BYTES = 16 * 1024 * 1024
+_ENSEMBLE_SLAB_BYTES = 256 << 20
 
 
 @dataclass(frozen=True, slots=True)
@@ -368,6 +372,8 @@ def infer_prediction(
     )
     if streamed is not None:
         return streamed, 0.0
+    if len(predictor.models) > 1 and _map_fold_scores(predictor, data):
+        return _predict_mapped_ensemble(predictor, data, properties, plans, semantics)
     # Fold averaging synchronizes the device logits before the restoration timer.
     device_logits = predictor.predict_device_logits_from_preprocessed_data(data)
     restoring = perf_counter()
@@ -375,6 +381,43 @@ def infer_prediction(
     restoration_s = perf_counter() - restoring
     return (restored if restored is not None else device_logits_to_host(device_logits),
             restoration_s)
+
+
+def _map_fold_scores(predictor: ArrayPredictor, data: InputArray) -> bool:
+    """Reserve most of the MLX budget for the current network, tile buffers and restoration."""
+    from nnunet_mlx.runtime import import_mlx
+
+    mx, _ = import_mlx()
+    headroom = max(0, mx.get_memory_limit() - mx.get_active_memory())
+    itemsize = 2 if predictor.accumulation == "nnunet-fp16" else 4
+    total_bytes = prod(data.shape[1:]) * predictor.num_outputs * itemsize
+    # The score volume can coexist with a second copy during slice updates.
+    # Leave at least three quarters of the headroom for the model and stitching.
+    return total_bytes > headroom // 8
+
+
+def _predict_mapped_ensemble(
+    predictor: ArrayPredictor, data: InputArray, properties: Mapping[str, object],
+    plans: PlansContract, semantics: LabelSemantics,
+) -> tuple[RestoredPrediction, float]:
+    """Restore a large class ensemble while the per-case score map is open."""
+    shape_before, target, bounding_box = _crop_geometry(properties)
+    labels = np.empty(target, dtype=np.uint16) if data.shape[1:] == target else None
+    dtype = np.float16 if predictor.accumulation == "nnunet-fp16" else np.float32
+    with VolumeWorkspace() as workspace:
+        totals = workspace.empty((*data.shape[1:], predictor.num_outputs), dtype=dtype)
+        accumulate_mapped_folds(predictor, data, totals, labels=labels)
+        restoring = perf_counter()
+        if labels is None:
+            labels = restore_mapped_logits(totals, target, slab_bytes=_ENSEMBLE_SLAB_BYTES)
+            if labels is None:
+                restored = restore_prediction(
+                    np.moveaxis(totals, -1, 0), properties, plans, semantics,
+                    return_probabilities=False,
+                )
+                return restored, perf_counter() - restoring
+        segmentation = _uncrop_segmentation(labels, shape_before, bounding_box, plans)
+    return RestoredPrediction(segmentation, None), perf_counter() - restoring
 
 
 def restore_inference(
