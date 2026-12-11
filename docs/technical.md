@@ -519,10 +519,20 @@ The glioma case goes through the runner's reorientation: the same 879 voxels dif
 whether its LPS output or the canonical prediction is compared, so restoring the input
 grid adds no differences.
 
-On an Apple M5 Max (MLX 0.32.4), the five-fold full-head T1 run takes 22 s (20 tiles,
-2.2 s preprocessing, 19.7 s sliding window) with a 16.0 GB MLX peak; the PyTorch CPU
-reference takes 1,328 s. Peak memory follows the field of view: a 400 mm head and
-shoulders CT reached 27.3 GB.
+On an Apple M5 Max (MLX 0.32.5), the five-fold full-head T1 run (40 tiles,
+eight per fold) takes 32 s warm (33 s cold) with an 8.7 GB MLX peak; the
+PyTorch CPU reference takes 1,328 s. At `4859387` the same run peaked at
+15.3 GB because each 256×256×192 forward ran as one graph and held 12.5 GB.
+Stages fed at least 512 MiB now bound their entry and exit, blocks whose output
+also reaches 512 MiB settle layer by layer, and residual normalization fuses
+the shortcut add and LeakyReLU alongside coalesced 3-D transpose-conv
+unpacking, sequential 2×2×2 pooling, and a compiled 1×1×1 head. Together these
+lower one forward to 7.0 GB and run 3–4% faster than `4859387` in paired
+fold-0 runs while leaving all 5,898,240 labels unchanged. Peak memory grows
+with the field of view. A 400×400×300 mm CT (300 tiles) peaked at 23.7 GB in
+245 s at `4859387` and drops to 14.3 GB in 234 s with chunked 256 MiB ring
+finalization, synchronized in-place device slab updates, and compiled in-place
+fold averaging, leaving all 14,257,800 labels unchanged.
 
 ### Five-fold CPU comparisons, 2026-11-17
 

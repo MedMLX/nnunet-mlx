@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
-from functools import partial
+from collections.abc import Callable, Iterable, Sequence
+from functools import lru_cache, partial
+from math import prod
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
@@ -18,7 +19,7 @@ from nnunet_mlx.prediction.sliding_window import (
 from nnunet_mlx.runtime import validate_inference_execution
 
 if TYPE_CHECKING:
-    from mlx.core import array
+    from mlx.core import Dtype, array
 
     from nnunet_mlx.model.types import PredictionModel
 
@@ -145,7 +146,7 @@ def average_fold_device_logits(
         first, data_channels_first, patch_size=patch_size, num_classes=num_outputs,
         mirroring_axes=mirroring_axes, step_fraction=step_fraction, accumulation=accumulation,
     )
-    if not bool(mx.all(mx.isfinite(total)).item()):
+    if not _device_all_finite(total):
         raise ContractError("sliding-window inference produced non-finite logits")
     if not remaining:
         return total
@@ -155,14 +156,42 @@ def average_fold_device_logits(
             mirroring_axes=mirroring_axes, step_fraction=step_fraction,
             accumulation=accumulation, add_to=total,
         )
-    result = (total.astype(mx.float32) / mx.array(len(models), dtype=mx.float32)).astype(
-        total.dtype
-    )
-    finite = mx.all(mx.isfinite(result))
-    mx.eval(result, finite)
-    if not bool(finite.item()):
+    # Wait for the final fold's completion handlers to drop references to total
+    # so the compiled float32 division can reuse its buffer instead of allocating
+    # full-volume float32 and bool temporaries.
+    mx.synchronize()
+    divide = _device_fold_divider(total.dtype)
+    total = divide(total, mx.array(len(models), dtype=mx.float32))
+    mx.eval(total)
+    if not _device_all_finite(total):
         raise ContractError("fold averaging produced non-finite logits")
-    return result
+    return total
+
+
+@lru_cache(maxsize=2)
+def _device_fold_divider(dtype: Dtype) -> Callable[[array, array], array]:
+    """Compile float32 fold division and cast back without a full float32 buffer."""
+    from nnunet_mlx.runtime import import_mlx
+
+    mx, _ = import_mlx()
+
+    def divide(total: array, count: array) -> array:
+        return (total.astype(mx.float32) / count).astype(dtype)
+
+    return mx.compile(divide, shapeless=True)
+
+
+def _device_all_finite(volume: array) -> bool:
+    """Check finiteness in bounded first-axis slabs to avoid a full-volume bool mask."""
+    from nnunet_mlx.runtime import import_mlx
+
+    mx, _ = import_mlx()
+    plane_bytes = prod(volume.shape[1:]) * volume.itemsize
+    chunk = max(1, (256 << 20) // max(1, plane_bytes))
+    for start in range(0, int(volume.shape[0]), chunk):
+        if not bool(mx.all(mx.isfinite(volume[start : start + chunk])).item()):
+            return False
+    return True
 
 
 def device_logits_to_host(logits: array) -> LogitArray:

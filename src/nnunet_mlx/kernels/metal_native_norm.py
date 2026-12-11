@@ -64,15 +64,43 @@ _AFFINE_SOURCE = r"""
     uint i = thread_position_in_grid.x;
     if (i >= B * S * C) return;
     uint c = i % C;
-    uint j = (i / (S * C)) * C + c;
+    uint j = (B == 1) ? c : ((i / (S * C)) * C + c);
     float value = INPUT_BIAS ? values[i] + input_bias[c] : values[i];
     float normalized = metal::fma(value - mean[j], scale[j], bias[c]);
+    if (HAS_RESIDUAL) normalized += residual[i];
     result[i] = LEAKY ? metal::max(slope[0] * normalized, normalized) : normalized;
+"""
+
+_AFFINE4_SOURCE = r"""
+    uint i = thread_position_in_grid.x;
+    uint c4 = C / 4;
+    if (i >= B * S * c4) return;
+    uint cg = i % c4;
+    uint c = cg * 4;
+    uint j = (B == 1) ? c : ((i / (S * c4)) * C + c);
+    ulong base = ulong(i) * 4;
+    float4 value = float4(values[base], values[base + 1], values[base + 2], values[base + 3]);
+    if (INPUT_BIAS) {
+        value += float4(input_bias[c], input_bias[c + 1], input_bias[c + 2], input_bias[c + 3]);
+    }
+    float4 m = float4(mean[j], mean[j + 1], mean[j + 2], mean[j + 3]);
+    float4 s = float4(scale[j], scale[j + 1], scale[j + 2], scale[j + 3]);
+    float4 b = float4(bias[c], bias[c + 1], bias[c + 2], bias[c + 3]);
+    float4 normalized = metal::fma(value - m, s, b);
+    if (HAS_RESIDUAL) {
+        normalized += float4(
+            residual[base], residual[base + 1], residual[base + 2], residual[base + 3]
+        );
+    }
+    if (LEAKY) {
+        normalized = metal::max(slope[0] * normalized, normalized);
+    }
+    ((device float4*)result)[i] = normalized;
 """
 
 
 @lru_cache(maxsize=1)
-def _kernels() -> tuple[MetalKernel, MetalKernel]:
+def _kernels() -> tuple[MetalKernel, MetalKernel, MetalKernel]:
     """Build the native instance-normalization reduction and output kernels."""
     mx, _ = import_mlx()
     sums = mx.fast.metal_kernel(
@@ -83,11 +111,17 @@ def _kernels() -> tuple[MetalKernel, MetalKernel]:
     )
     affine = mx.fast.metal_kernel(
         name="nnunet_native_norm_affine",
-        input_names=["values", "mean", "scale", "bias", "input_bias", "slope"],
+        input_names=["values", "mean", "scale", "bias", "input_bias", "residual", "slope"],
         output_names=["result"],
         source=_AFFINE_SOURCE,
     )
-    return sums, affine
+    affine4 = mx.fast.metal_kernel(
+        name="nnunet_native_norm_affine4",
+        input_names=["values", "mean", "scale", "bias", "input_bias", "residual", "slope"],
+        output_names=["result"],
+        source=_AFFINE4_SOURCE,
+    )
+    return sums, affine, affine4
 
 
 def instance_norm(
@@ -97,12 +131,14 @@ def instance_norm(
     eps: float,
     *,
     input_bias: array | None = None,
+    residual: array | None = None,
     negative_slope: float | None = None,
 ) -> array:
     """Normalize float32 channels-last ``values`` per sample and channel.
 
     ``input_bias`` (per channel) is added to ``values`` first, as a convolution
-    bias would be; ``negative_slope`` applies LeakyReLU to the result.
+    bias would be; optional ``residual`` is added after normalization and
+    ``negative_slope`` applies LeakyReLU to the result.
 
     The first pass gives a provisional mean ``m``. The second sums ``d = x - m``
     and ``d * d`` in one read; with ``D = mean(d)``, the corrected mean is
@@ -115,13 +151,16 @@ def instance_norm(
     mx, _ = import_mlx()
     if values.dtype != mx.float32:
         raise ContractError("native instance normalization requires float32 input")
-    sums_kernel, affine_kernel = _kernels()
+    if residual is not None and (residual.shape != values.shape or residual.dtype != mx.float32):
+        raise ContractError("instance normalization residual must match values shape and float32")
+    sums_kernel, affine_kernel, affine4_kernel = _kernels()
     batch, channels = values.shape[0], values.shape[-1]
     spatial = values.size // (batch * channels)
     partitions = (spatial + _ROWS - 1) // _ROWS
     grid = (batch * partitions * channels, 1, 1)
-    # Unused inputs still need a buffer; the INPUT_BIAS and LEAKY flags skip their reads.
+    # Unused inputs still need a buffer; the template flags skip their reads.
     offsets = mx.zeros((1,), dtype=mx.float32) if input_bias is None else input_bias
+    skip = mx.zeros((1,), dtype=mx.float32) if residual is None else residual
     slope = mx.array([0.0 if negative_slope is None else negative_slope], dtype=mx.float32)
 
     def partial_sums(mean: array, *, centered: bool) -> array:
@@ -153,16 +192,20 @@ def instance_norm(
     if weight is not None:
         scale = weight * scale
     shift = mx.zeros((channels,), dtype=mx.float32) if bias is None else bias
-    return affine_kernel(
-        inputs=[values, mean, scale, shift, offsets, slope],
+    vectorized = channels % 4 == 0
+    kernel = affine4_kernel if vectorized else affine_kernel
+    out_grid = (values.size // 4 if vectorized else values.size, 1, 1)
+    return kernel(
+        inputs=[values, mean, scale, shift, offsets, skip, slope],
         template=[
             ("B", batch),
             ("S", spatial),
             ("C", channels),
             ("INPUT_BIAS", input_bias is not None),
+            ("HAS_RESIDUAL", residual is not None),
             ("LEAKY", negative_slope is not None),
         ],
-        grid=(values.size, 1, 1),
+        grid=out_grid,
         threadgroup=(256, 1, 1),
         output_shapes=[values.shape],
         output_dtypes=[mx.float32],

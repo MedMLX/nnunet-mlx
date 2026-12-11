@@ -418,3 +418,73 @@ def test_host_fold_mean_keeps_finite_half_results_under_strict_numpy_policy(
     assert actual.dtype == np.float16
     assert actual[0, 4, 4, 4] == (0 if subnormal else 6400)
     np.testing.assert_array_equal(actual.view(np.uint16), expected.view(np.uint16))
+
+
+@pytest.mark.metal
+@pytest.mark.parametrize("shape", [(9, 3, 5), (2, 5, 5)])
+@pytest.mark.parametrize("accumulation", ["float32", "nnunet-fp16"])
+def test_chunked_wrapped_ring_finalizers_match_single_chunk_bitwise(
+    monkeypatch: pytest.MonkeyPatch,
+    shape: tuple[int, int, int],
+    accumulation: str,
+) -> None:
+    """Chunking wrapped ring spans preserves bits across host, device and label paths."""
+    import numpy.typing as npt
+
+    from nnunet_mlx.prediction import sliding_window as sw
+    from nnunet_mlx.prediction.inference import average_fold_device_logits
+
+    data = real_image_input(shape, 1)
+    patch = (4, 5, 5)
+    models = (PointwiseModel(1.0), PointwiseModel(-0.6))
+
+    def run_all() -> tuple[
+        sw.LogitArray,
+        npt.NDArray[np.generic],
+        npt.NDArray[np.uint16],
+        npt.NDArray[np.uint16],
+    ]:
+        host = sw.predict_host_logits(
+            models[0], data, patch_size=patch, num_classes=2,
+            step_fraction=0.5, accumulation=accumulation,
+        )
+        device = host_array(
+            average_fold_device_logits(
+                models, data, patch_size=patch, num_outputs=2,
+                step_fraction=0.5, accumulation=accumulation,
+            ),
+            copy=True,
+        )
+        labels = sw.predict_labels(
+            models[0], data, patch_size=patch, num_classes=2,
+            step_fraction=0.5, accumulation=accumulation,
+        )
+        streamed = np.empty_like(labels)
+        cursor = 0
+
+        def consume(offset: int, slab: npt.NDArray[np.uint16]) -> None:
+            nonlocal cursor
+            assert offset == cursor
+            cursor += slab.shape[0]
+            streamed[offset:cursor] = slab
+
+        sw.visit_validation_label_slabs(
+            models[0], data, patch_size=patch, num_classes=2, consume=consume,
+        )
+        assert cursor == data.shape[1]
+        return host, device, labels, streamed
+
+    monkeypatch.setattr(sw, "_FINALIZE_SLAB_BUDGET_BYTES", 1 << 62)
+    single_host, single_device, single_labels, single_streamed = run_all()
+    monkeypatch.setattr(sw, "_FINALIZE_SLAB_BUDGET_BYTES", 1)
+    chunk_host, chunk_device, chunk_labels, chunk_streamed = run_all()
+
+    view_type = np.uint16 if accumulation == "nnunet-fp16" else np.uint32
+    np.testing.assert_array_equal(
+        chunk_host.view(view_type), single_host.view(view_type), strict=True,
+    )
+    np.testing.assert_array_equal(
+        chunk_device.view(view_type), single_device.view(view_type), strict=True,
+    )
+    np.testing.assert_array_equal(chunk_labels, single_labels, strict=True)
+    np.testing.assert_array_equal(chunk_streamed, single_streamed, strict=True)

@@ -28,11 +28,17 @@ if TYPE_CHECKING:
     grid=st.tuples(*(st.integers(1, 4) for _ in range(3))),
     kernel_extents=st.tuples(*(st.integers(1, 3) for _ in range(3))),
     batch=st.integers(1, 3),
+    out_channels=st.sampled_from((3, 4)),
     has_bias=st.booleans(),
 )
-@example(dims=3, grid=(2, 3, 4), kernel_extents=(3, 1, 2), batch=2, has_bias=True)
+@example(dims=3, grid=(2, 3, 4), kernel_extents=(3, 1, 2), batch=2, out_channels=4, has_bias=True)
 def test_nonoverlapping_transpose_places_every_kernel_tap(
-    dims: int, grid: tuple[int, ...], kernel_extents: tuple[int, ...], batch: int, has_bias: bool,
+    dims: int,
+    grid: tuple[int, ...],
+    kernel_extents: tuple[int, ...],
+    batch: int,
+    out_channels: int,
+    has_bias: bool,
 ) -> None:
     """Compare both decoder layouts with an independent strided placement of each tap."""
     from nnunet_mlx.model.network import NonOverlappingConvTranspose3d
@@ -42,20 +48,24 @@ def test_nonoverlapping_transpose_places_every_kernel_tap(
     spatial, kernel = grid[:dims], kernel_extents[:dims]
     rng = np.random.default_rng(214)
     data = rng.integers(-5, 6, size=(batch, *spatial, 2)).astype(np.float32)
-    weight = rng.integers(-7, 8, size=(3, *kernel, 2)).astype(np.float32)
-    bias = np.array([1, -1, 2] if has_bias else [0, 0, 0], dtype=np.float32)
+    weight = rng.integers(-7, 8, size=(out_channels, *kernel, 2)).astype(np.float32)
+    bias = (
+        rng.integers(-3, 4, size=(out_channels,)).astype(np.float32)
+        if has_bias else np.zeros((out_channels,), dtype=np.float32)
+    )
     layer = (
         NonOverlappingConvTranspose2d(
-            nn.ConvTranspose2d(2, 3, kernel, stride=kernel, bias=has_bias),
+            nn.ConvTranspose2d(2, out_channels, kernel, stride=kernel, bias=has_bias),
         )
-        if dims == 2 else NonOverlappingConvTranspose3d(2, 3, kernel_size=kernel, bias=has_bias)
+        if dims == 2
+        else NonOverlappingConvTranspose3d(2, out_channels, kernel_size=kernel, bias=has_bias)
     )
     layer.eval()
     layer.weight = mx.array(weight)
     if has_bias:
         layer.bias = mx.array(bias)
     extent = tuple(size * stride for size, stride in zip(spatial, kernel, strict=True))
-    expected = np.empty((batch, *extent, 3), dtype=np.float32)
+    expected = np.empty((batch, *extent, out_channels), dtype=np.float32)
     for tap in np.ndindex(kernel):
         placement = tuple(slice(offset, None, k) for offset, k in zip(tap, kernel, strict=True))
         expected[:, *placement, :] = data @ weight[:, *tap, :].T + bias
@@ -234,3 +244,109 @@ def test_nax_3d_unet_matches_fallback_across_multichannel_stem_and_decoder(
     monkeypatch.setenv("MEDMLX_NAX_CONV", "0")
     fallback_out = host_array(model(values), copy=True)
     np.testing.assert_allclose(nax_out, fallback_out, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.metal
+@pytest.mark.parametrize("bottleneck", [False, True])
+@pytest.mark.parametrize("fast_fp16", [False, True])
+def test_settled_residual_inference_matches_lazy_bitwise(
+    monkeypatch: pytest.MonkeyPatch,
+    bottleneck: bool,
+    fast_fp16: bool,
+) -> None:
+    """Settling every tensor must match lazy residual inference bit for bit.
+
+    Covers basic and bottleneck blocks, identity/pooled/projected shortcuts,
+    fast-fp16, a ``final_upsample`` override, and both crop and pad in
+    ``_match_spatial``.
+    """
+    from nnunet_mlx.model import network
+
+    mx, _ = import_mlx()
+    mx.random.seed(911)
+    spec = ResidualEncoderUNetSpec(
+        input_channels=1,
+        num_classes=3,
+        stem_channels=4,
+        features=(8, 8, 16),
+        kernel_sizes=((3, 3, 3), (3, 3, 3), (3, 3, 3)),
+        strides=((1, 1, 1), (2, 2, 2), (2, 2, 2)),
+        encoder_blocks=(2, 2, 1),
+        decoder_convs=(2, 2),
+        conv_bias=True,
+        bottleneck_channels=(4, 4, 8) if bottleneck else None,
+    )
+    model = network.ResidualEncoderUNet(spec)
+    model.eval()
+    if fast_fp16:
+        network.configure_fast_fp16(model)
+    values = mx.array(np.random.default_rng(911).normal(size=(1, 8, 8, 8, 1)).astype(np.float32))
+    base_upsample = cast("Callable[[array], array]", model.final_upsample())
+
+    def mismatched_upsample(tensor: array) -> array:
+        """Expand axis 1 and shrink axis 2 so ``_match_spatial`` both crops and pads."""
+        raised = base_upsample(tensor)
+        padded = mx.pad(raised, [(0, 0), (1, 2), (0, 0), (0, 0), (0, 0)])
+        return padded[:, :, 1:-2, :, :]
+
+    for override in (None, mismatched_upsample):
+        monkeypatch.setattr(network, "_SETTLE_BYTES", 1 << 62)
+        lazy = host_array(
+            model.forward_with_final_upsample(values, final_upsample=override),
+            copy=True,
+        )
+        monkeypatch.setattr(network, "_SETTLE_BYTES", 0)
+        settled = host_array(
+            model.forward_with_final_upsample(values, final_upsample=override),
+            copy=True,
+        )
+        assert np.all(np.isfinite(settled))
+        np.testing.assert_array_equal(settled.view(np.uint32), lazy.view(np.uint32), strict=True)
+
+
+@pytest.mark.metal
+@pytest.mark.parametrize("channels", [6, 8])
+def test_fused_residual_inference_kernels_match_unfused_bitwise(channels: int) -> None:
+    """Fused residual norm, 2x2x2 pool, unpack transpose and 1x1x1 head match MLX bit for bit."""
+    from nnunet_mlx.kernels.metal_native_norm import instance_norm
+    from nnunet_mlx.model.network import ResidualEncoderUNet
+
+    mx, nn = import_mlx()
+    rng = np.random.default_rng(912 + channels)
+    values = mx.array(rng.normal(size=(2, 4, 6, 4, channels)).astype(np.float32))
+    residual = mx.array(rng.normal(size=(2, 4, 6, 4, channels)).astype(np.float32))
+    weight = mx.array(rng.normal(size=(channels,)).astype(np.float32))
+    bias = mx.array(rng.normal(size=(channels,)).astype(np.float32))
+    input_bias = mx.array(rng.normal(size=(channels,)).astype(np.float32))
+
+    expected_norm = nn.leaky_relu(
+        instance_norm(values, weight, bias, 1e-5, input_bias=input_bias) + residual,
+        negative_slope=0.01,
+    )
+    actual_norm = instance_norm(
+        values, weight, bias, 1e-5, input_bias=input_bias, residual=residual, negative_slope=0.01,
+    )
+    np.testing.assert_array_equal(
+        host_array(actual_norm).view(np.uint32),
+        host_array(expected_norm).view(np.uint32),
+        strict=True,
+    )
+
+    mx.random.seed(913 + channels)
+    spec = ResidualEncoderUNetSpec(
+        input_channels=1,
+        num_classes=5,
+        features=(channels, channels * 2),
+        kernel_sizes=((3, 3, 3), (3, 3, 3)),
+        strides=((1, 1, 1), (2, 2, 2)),
+        encoder_blocks=(1, 1),
+        decoder_convs=(1,),
+        conv_bias=True,
+    )
+    model = ResidualEncoderUNet(spec)
+    patch = mx.array(rng.normal(size=(1, 8, 8, 8, 1)).astype(np.float32))
+    model.train()
+    unfused = host_array(model(patch), copy=True)
+    model.eval()
+    fused = host_array(model(patch), copy=True)
+    np.testing.assert_array_equal(fused.view(np.uint32), unfused.view(np.uint32), strict=True)

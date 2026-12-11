@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import weakref
 from collections.abc import Callable
+from functools import lru_cache
+from math import prod
 from typing import TYPE_CHECKING, cast
 
 from medmlx_core.nax_conv import (
@@ -29,6 +31,7 @@ from medmlx_core.small_channel_conv import (
 from nnunet_mlx.errors import ContractError
 from nnunet_mlx.kernels.metal_conv3d_32 import conv3d_32, conv3d_to_16
 from nnunet_mlx.kernels.metal_native_norm import instance_norm
+from nnunet_mlx.kernels.metal_residual_ops import avg_pool3d_2x2x2, unpack_conv_transpose_3d
 from nnunet_mlx.kernels.metal_single_channel_conv import single_channel_conv3d
 from nnunet_mlx.model.topology import PlainConvUNetSpec, ResidualEncoderUNetSpec, SpatialShape
 from nnunet_mlx.runtime import import_mlx
@@ -46,6 +49,14 @@ else:
 type NetworkSpec = PlainConvUNetSpec | ResidualEncoderUNetSpec
 type Network = PlainConvUNet | ResidualEncoderUNet
 type ArrayTransform = Callable[[array], array]
+type _LayerInput = array | tuple[array, array]
+
+# During 3-D residual inference, stages whose input reaches this threshold are
+# bounded at stage entry/exit, and blocks whose output also reaches it settle
+# layer by layer so consumed buffers return to the allocator before the next
+# layer allocates. Smaller stages stay lazy and keep queued execution: a 256x256x192
+# Stage-0 tensor at 32 float32 channels is 1,536 MiB, while Stage 1 is 384 MiB.
+_SETTLE_BYTES = 512 << 20
 
 
 def _convolution(spatial_dims: int):
@@ -94,12 +105,13 @@ class SpatialInstanceNorm(MlxModule):
         values: array,
         *,
         input_bias: array | None = None,
+        residual: array | None = None,
         negative_slope: float | None = None,
     ) -> array:
-        """Normalize ``values + input_bias``, then apply LeakyReLU if a slope is given.
+        """Normalize ``values + input_bias``, add optional ``residual`` and apply LeakyReLU.
 
-        Both extras run inside the normalization kernels and give the same bits
-        as a separate bias addition before and ``leaky_relu`` after.
+        All three extras run inside the normalization kernels and give the same
+        bits as separate bias addition, residual addition and ``leaky_relu``.
         """
         if values.ndim < 3:
             raise ValueError("instance normalization requires a spatial dimension")
@@ -111,12 +123,14 @@ class SpatialInstanceNorm(MlxModule):
             if input_bias is not None:
                 values = values + input_bias
             normalized = self._differentiable_normalize(values)
+            if residual is not None:
+                normalized = normalized + residual
             if negative_slope is not None:
                 normalized = _nn.leaky_relu(normalized, negative_slope=negative_slope)
             return normalized
         return instance_norm(
             values, getattr(self, "weight", None), getattr(self, "bias", None), self.eps,
-            input_bias=input_bias, negative_slope=negative_slope,
+            input_bias=input_bias, residual=residual, negative_slope=negative_slope,
         )
 
     @property
@@ -139,8 +153,16 @@ class SpatialInstanceNorm(MlxModule):
 
 def nonoverlapping_conv_transpose(
     values: array, weight: array, bias: array | None, *, compute_fp16: bool = False,
+    settle: bool = False, fused_unpack: bool = False,
 ) -> array:
-    """Project each voxel, then interleave its disjoint kernel block with the spatial axes."""
+    """Project each voxel, then interleave its disjoint kernel block with the spatial axes.
+
+    ``fused_unpack`` reorders the tiny weight so channels stay contiguous after
+    ``matmul`` and interleaves, casts and adds bias in one Metal kernel (for
+    inference, bit-identical to the unfused sequence). ``settle`` evaluates the
+    unpacked output so the projection returns to the allocator before the caller
+    proceeds.
+    """
     mx = _mx()
     batch, *spatial, channels = values.shape
     outputs, *kernel, _ = weight.shape
@@ -153,6 +175,28 @@ def nonoverlapping_conv_transpose(
     )
     active_values = values.astype(mx.float16) if fp16_compute else values
     active_weight = weight.astype(mx.float16) if fp16_compute else weight
+    if (
+        fused_unpack
+        and dims == 3
+        and outputs % 4 == 0
+        and values.dtype == mx.float32
+        and active_weight.dtype in (mx.float32, mx.float16)
+        and (bias is None or bias.dtype == mx.float32)
+    ):
+        weight_t = mx.reshape(mx.transpose(active_weight, (1, 2, 3, 0, 4)), (-1, channels)).T
+        projected = mx.matmul(mx.reshape(active_values, (-1, channels)), weight_t)
+        result = unpack_conv_transpose_3d(
+            projected,
+            bias,
+            batch=int(batch),
+            spatial=(int(spatial[0]), int(spatial[1]), int(spatial[2])),
+            kernel=(int(kernel[0]), int(kernel[1]), int(kernel[2])),
+            out_channels=int(outputs),
+        )
+        if settle:
+            del projected
+            mx.eval(result)
+        return result
     weight_t = mx.reshape(active_weight, (-1, channels)).T
     projected = mx.matmul(mx.reshape(active_values, (-1, channels)), weight_t)
     blocks = mx.reshape(projected, (batch, *spatial, outputs, *kernel))
@@ -161,6 +205,9 @@ def nonoverlapping_conv_transpose(
     permutation = (0, *(axis for pair in pairs for axis in pair), dims + 1)
     extent = tuple(size * stride for size, stride in zip(spatial, kernel, strict=True))
     result = mx.reshape(mx.transpose(blocks, permutation), (batch, *extent, outputs))
+    if settle:
+        del projected, blocks
+        mx.eval(result)
     if fp16_compute:
         result = result.astype(mx.float32)
     return result if bias is None else result + bias
@@ -203,6 +250,14 @@ class NonOverlappingConvTranspose3d(MlxModule):
         """Expand input voxels by matmul and add optional channel bias."""
         return nonoverlapping_conv_transpose(
             values, self.weight, getattr(self, "bias", None), compute_fp16=self.compute_fp16,
+            fused_unpack=not self.training,
+        )
+
+    def settled(self, values: array) -> array:
+        """Apply the layer for inference, evaluating the unpacked output to free projection."""
+        return nonoverlapping_conv_transpose(
+            values, self.weight, getattr(self, "bias", None), compute_fp16=self.compute_fp16,
+            settle=True, fused_unpack=not self.training,
         )
 
 
@@ -274,6 +329,95 @@ class ConvNorm(MlxModule):
         if negative_slope is None:
             return normalized
         return _nn.leaky_relu(normalized, negative_slope=negative_slope)
+
+    def settled(self, inputs: list[_LayerInput]) -> array:
+        """Apply the layer to the only entry of ``inputs`` and evaluate the result.
+
+        ``inputs`` gives up its entry, and a native 3-D layer evaluates its
+        convolution before normalization starts. Input buffers nothing else
+        references therefore return to the allocator before the normalized
+        output is allocated. The bits equal ``__call__``.
+        """
+        mx = _mx()
+        conv, norm = self.conv, self.norm
+        if (
+            isinstance(conv, _nn.Conv3d)
+            and type(norm) is SpatialInstanceNorm
+            and not norm.differentiable
+        ):
+            convolved = _unbiased_convolution(conv, inputs.pop(), compute_fp16=self.compute_fp16)
+            mx.eval(convolved)
+            result = norm.normalize(
+                convolved,
+                input_bias=conv.bias if "bias" in conv else None,
+                negative_slope=self._leaky_slope if self._activates else None,
+            )
+            del convolved
+        else:
+            result = self._conv_norm(inputs.pop())
+        mx.eval(result)
+        return result
+
+    def with_residual(self, values: array, residual: array, *, negative_slope: float) -> array:
+        """Apply conv-norm, add ``residual``, and apply LeakyReLU in one norm pass when eligible."""
+        conv, norm = self.conv, self.norm
+        if (
+            isinstance(conv, _nn.Conv3d)
+            and type(norm) is SpatialInstanceNorm
+            and not norm.differentiable
+            and residual.dtype == _mx().float32
+        ):
+            convolved = _unbiased_convolution(conv, values, compute_fp16=self.compute_fp16)
+            if convolved.shape != residual.shape:
+                raise ContractError("residual convolution and shortcut must share a shape")
+            return norm.normalize(
+                convolved,
+                input_bias=conv.bias if "bias" in conv else None,
+                residual=residual,
+                negative_slope=negative_slope,
+            )
+        normalized = self._conv_norm(values)
+        if normalized.shape != residual.shape:
+            raise ContractError("residual convolution and shortcut must share a shape")
+        return _nn.leaky_relu(normalized + residual, negative_slope=negative_slope)
+
+    def settled_with_residual(
+        self, inputs: list[_LayerInput], residual: list[array], *, negative_slope: float,
+    ) -> array:
+        """Inference form of ``with_residual`` that evaluates conv before fused norm+add+act."""
+        mx = _mx()
+        conv, norm = self.conv, self.norm
+        if (
+            isinstance(conv, _nn.Conv3d)
+            and type(norm) is SpatialInstanceNorm
+            and not norm.differentiable
+            and residual[0].dtype == mx.float32
+        ):
+            convolved = _unbiased_convolution(conv, inputs.pop(), compute_fp16=self.compute_fp16)
+            skip = residual.pop()
+            if convolved.shape != skip.shape:
+                raise ContractError("residual convolution and shortcut must share a shape")
+            mx.eval(convolved)
+            result = norm.normalize(
+                convolved,
+                input_bias=conv.bias if "bias" in conv else None,
+                residual=skip,
+                negative_slope=negative_slope,
+            )
+            del convolved, skip
+            mx.eval(result)
+            return result
+        hidden = self.settled(inputs)
+        skip = residual.pop()
+        if hidden.shape != skip.shape:
+            raise ContractError("residual convolution and shortcut must share a shape")
+        total = hidden + skip
+        del hidden, skip
+        mx.eval(total)
+        result = _nn.leaky_relu(total, negative_slope=negative_slope)
+        del total
+        mx.eval(result)
+        return result
 
 
 _PACKED_WEIGHT_CACHE = PackedWeightCache()
@@ -639,6 +783,17 @@ class StackedConvs(MlxModule):
             values = self._block(index)(values)
         return values
 
+    def settled(self, inputs: list[_LayerInput]) -> array:
+        """Apply the blocks to the only entry of ``inputs``, evaluating each in turn.
+
+        The inference form of ``concatenated`` for large tensors: every block
+        finishes, and releases its input, before the next block allocates.
+        """
+        cell: list[_LayerInput] = [_settled_layer(self._block(0), inputs)]
+        for index in range(1, self._count):
+            cell.append(_settled_layer(self._block(index), cell))
+        return cast("array", cell.pop())
+
     def _block(self, index: int) -> ConvNormAct:
         """Return the convolution block at ``index``."""
         return getattr(self, f"block{index}")
@@ -746,18 +901,87 @@ class ResidualBlock(MlxModule):
             stride=stride,
             spec=spec,
         )
+        self._in_channels = in_channels
+        self._out_channels = out_channels
+        self._stride = stride
+        self._stride_volume = prod(stride)
         self._leaky_slope = spec.leaky_slope
+
+    def output_bytes(self, values: array) -> int:
+        """Estimate output bytes for ``values`` to gate per-layer inference settling."""
+        return (values.nbytes * self._out_channels) // (self._in_channels * self._stride_volume)
+
+    def _shortcut(self, values: array) -> array:
+        """Apply the pooled and/or projected residual shortcut."""
+        if self.pool is not None:
+            if (
+                not self.training
+                and type(self.pool) is _nn.AvgPool3d
+                and self._stride == (2, 2, 2)
+                and values.ndim == 5
+                and values.dtype == _mx().float32
+                and values.shape[-1] % 4 == 0
+                and all(size >= 2 and size % 2 == 0 for size in values.shape[1:4])
+            ):
+                residual = avg_pool3d_2x2x2(values)
+            else:
+                residual = self.pool(values)
+        else:
+            residual = values
+        return self.proj(residual) if self.proj is not None else residual
 
     def __call__(self, values: array) -> array:
         """Apply the residual convolutions and activate their sum with the shortcut."""
-        residual = self.pool(values) if self.pool is not None else values
-        residual = self.proj(residual) if self.proj is not None else residual
-        hidden = self.conv2(self.conv1(values))
-        if self.conv3 is not None:
-            hidden = self.conv3(hidden)
+        residual = self._shortcut(values)
+        if self.conv3 is None:
+            hidden = self.conv1(values)
+            last = self.conv2
+        else:
+            hidden = self.conv2(self.conv1(values))
+            last = self.conv3
+        if type(last) is ConvNorm:
+            return last.with_residual(hidden, residual, negative_slope=self._leaky_slope)
+        hidden = last(hidden)
         if hidden.shape != residual.shape:
             raise ContractError("residual convolution and shortcut must share a shape")
         return _nn.leaky_relu(hidden + residual, negative_slope=self._leaky_slope)
+
+    def settled(self, values: array) -> array:
+        """Run the block for inference with fused residual normalization and bounded live tensors.
+
+        Each convolution and normalization is evaluated before the next layer
+        allocates, and the final normalization fuses the shortcut addition and
+        LeakyReLU in one pass. The returned activation is evaluated and matches
+        ``__call__`` bit for bit.
+        """
+        if self.pool is not None or self.proj is not None:
+            residual = self._shortcut(values)
+            _mx().eval(residual)
+        else:
+            residual = values
+        cell: list[_LayerInput] = [_settled_layer(self.conv1, [values])]
+        del values
+        if self.conv3 is None:
+            last = self.conv2
+        else:
+            cell.append(_settled_layer(self.conv2, cell))
+            last = self.conv3
+        if type(last) is ConvNorm:
+            res_cell = [residual]
+            del residual
+            return last.settled_with_residual(
+                cell, res_cell, negative_slope=self._leaky_slope,
+            )
+        hidden = _settled_layer(last, cell)
+        if hidden.shape != residual.shape:
+            raise ContractError("residual convolution and shortcut must share a shape")
+        total = hidden + residual
+        del hidden, residual
+        _mx().eval(total)
+        result = _nn.leaky_relu(total, negative_slope=self._leaky_slope)
+        del total
+        _mx().eval(result)
+        return result
 
 
 def _build_residual_skip(
@@ -819,6 +1043,27 @@ class ResidualStack(MlxModule):
         """Apply the residual blocks in order."""
         for index in range(self._count):
             values = getattr(self, f"block{index}")(values)
+        return values
+
+    def settled(self, inputs: list[array]) -> array:
+        """Apply the blocks for inference, evaluating each block fed a large tensor.
+
+        ``inputs`` holds the stage input, which is taken out so the caller keeps
+        no reference to it. Blocks whose input is below ``_SETTLE_BYTES`` stay
+        lazy and keep queued execution. The bits equal ``__call__``.
+        """
+        values = inputs.pop()
+        for index in range(self._count):
+            block = getattr(self, f"block{index}")
+            if (
+                type(block) is ResidualBlock
+                and values.nbytes >= _SETTLE_BYTES
+                and block.output_bytes(values) >= _SETTLE_BYTES
+            ):
+                values = block.settled(values)
+                _mx().eval(values)
+            else:
+                values = block(values)
         return values
 
 
@@ -888,7 +1133,20 @@ class ResidualEncoderUNet(MlxModule):
         skips: list[array] = []
         for index in range(self._stages):
             stage = cast(MlxModule, getattr(self, f"res{index}"))
-            hidden = _run_stage(stage, hidden, recompute=index < recompute)
+            if (
+                materialize
+                and hidden.nbytes >= _SETTLE_BYTES
+                and type(stage) is ResidualStack
+            ):
+                # One graph for the whole encoder keeps every activation of a
+                # large patch allocated until its command buffer completes.
+                _mx().eval(hidden)
+                stage_input = [hidden]
+                del hidden
+                hidden = stage.settled(stage_input)
+                _mx().eval(hidden)
+            else:
+                hidden = _run_stage(stage, hidden, recompute=index < recompute)
             skips.append(hidden)
         return _decode(
             self,
@@ -1035,6 +1293,20 @@ def _decode(
         fused = getattr(decoder, "upsample_concat", None)
         if fused is not None and upsample is not final_upsample:
             hidden = fused(upsample, hidden, skip)
+            del skip
+        elif materialize and skip.nbytes >= _SETTLE_BYTES and type(decoder) is StackedConvs:
+            # Drain smaller decoder stages first, then finish the upsample and
+            # each decoder layer before the next allocates.
+            _mx().eval(hidden)
+            raise_ = (
+                upsample.settled if isinstance(upsample, NonOverlappingConvTranspose3d)
+                else upsample
+            )
+            hidden = _match_spatial(raise_(hidden), skip)
+            _mx().eval(hidden)
+            parts: list[_LayerInput] = [(hidden, skip)]
+            del hidden, skip
+            hidden = decoder.settled(parts)
         else:
             hidden = _match_spatial(upsample(hidden), skip)
             if type(decoder) is StackedConvs:
@@ -1044,10 +1316,48 @@ def _decode(
                 hidden = forward((hidden, skip))
             else:
                 hidden = decoder(_mx().concatenate((hidden, skip), axis=-1))
-        del skip
+            del skip
         if index < decoders - 1:
             _eval_stage(hidden, enabled=materialize)
-    return getattr(owner, f"seg{decoders - 1}")(hidden)
+    return _apply_segmentation_head(owner, getattr(owner, f"seg{decoders - 1}"), hidden)
+
+
+@lru_cache(maxsize=2)
+def _pointwise_matmul(*, has_bias: bool) -> Callable[..., array]:
+    """Compile 1x1x1 head projection and optional bias into one fused epilogue."""
+    mx = _mx()
+    if has_bias:
+        def forward_biased(values: array, weight_t: array, bias: array) -> array:
+            return mx.matmul(values, weight_t) + bias
+
+        return mx.compile(forward_biased, shapeless=True)
+
+    def forward_unbiased(values: array, weight_t: array) -> array:
+        return mx.matmul(values, weight_t)
+
+    return mx.compile(forward_unbiased, shapeless=True)
+
+
+def _apply_segmentation_head(owner: MlxModule, head: MlxModule, values: array) -> array:
+    """Apply the final 1x1x1 head via compiled matmul+bias during 3-D inference."""
+    mx = _mx()
+    if (
+        not owner.training
+        and type(head) is _nn.Conv3d
+        and values.ndim == 5
+        and values.dtype == mx.float32
+        and head.weight.dtype == mx.float32
+        and tuple(head.weight.shape[1:4]) == (1, 1, 1)
+        and _all_ones(head.stride)
+        and head.padding == (0, 0, 0)
+        and _all_ones(head.dilation)
+    ):
+        c_out, _, _, _, c_in = head.weight.shape
+        weight_t = mx.reshape(head.weight, (int(c_out), int(c_in))).T
+        if "bias" in head:
+            return _pointwise_matmul(has_bias=True)(values, weight_t, head.bias)
+        return _pointwise_matmul(has_bias=False)(values, weight_t)
+    return cast(ArrayTransform, head)(values)
 
 
 def configure_training_forward(
@@ -1085,6 +1395,24 @@ def _metal_residual_inference_materialization(model: ResidualEncoderUNet) -> boo
     # Use inference-only boundaries for repeatable large 3-D residual graphs on Metal.
     """Enable stage materialization for 3D residual inference."""
     return not bool(getattr(model, "training", True)) and model.spec.spatial_dims == 3
+
+
+def _settled_layer(layer: ConvNorm, inputs: list[_LayerInput]) -> array:
+    """Apply ``layer`` to the only entry of ``inputs`` and evaluate its output.
+
+    A layer swapped for an inference-arithmetic subclass runs through its own
+    ``__call__`` on the concatenated input.
+    """
+    if type(layer) in (ConvNorm, ConvNormAct):
+        return layer.settled(inputs)
+    mx = _mx()
+    values = inputs.pop()
+    if isinstance(values, tuple):
+        values = mx.concatenate(values, axis=-1)
+    result = layer(values)
+    del values
+    mx.eval(result)
+    return result
 
 
 def _eval_stage(value: array, *, enabled: bool) -> None:

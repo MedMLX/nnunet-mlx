@@ -22,8 +22,8 @@ MODEL = {
     "run": "nnunet_mlx.named_models.siam:run",
     "summary": "Contrast-agnostic full-head tissue segmentation of one MRI or CT volume "
                "(SIAM v0.3, with an anomaly label).",
-    # Measured MLX peak for a full-head T1 (five folds, 20 tiles, M5 Max); grows with FOV.
-    "peak_memory_gb": 16.0,
+    # Measured MLX peak for a full-head T1 (five folds, 40 tiles, M5 Max); grows with FOV.
+    "peak_memory_gb": 8.7,
     "labels": {
         "1": "GM", "2": "WM", "3": "CSF", "4": "CSFv", "5": "cerGM", "6": "Thal",
         "7": "Pal", "8": "Put", "9": "Caud", "10": "Accu", "11": "Amyg", "12": "Hippo",

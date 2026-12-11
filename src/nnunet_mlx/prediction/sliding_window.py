@@ -29,6 +29,7 @@ type InputArray = HostArray | array
 type LogitArray = npt.NDArray[np.float16] | npt.NDArray[np.float32]
 
 _MIRROR_OUTPUT_BUDGET_BYTES = 256 * 1024**2
+_FINALIZE_SLAB_BUDGET_BYTES = 256 * 1024**2
 
 
 def compute_steps(
@@ -217,6 +218,7 @@ def predict_host_logits(
             normalized = normalize(logits[source], normalizer[source])
             perm = (normalized.ndim - 1, *range(normalized.ndim - 1))
             channels_first = mx.contiguous(mx.transpose(normalized, perm))
+            del normalized
             all_finite = all_finite & mx.all(mx.isfinite(channels_first))
             mx.eval(channels_first, all_finite)
             while pending:
@@ -227,6 +229,7 @@ def predict_host_logits(
             _accumulate_logits(
                 model, padded, patch=patch, axes=axes, num_classes=num_classes,
                 step_fraction=step_fraction, accumulation=accumulation, finalize=finalize,
+                finish_update_first=not axes and upstream_fp16,
             )
         finally:
             while pending:
@@ -319,6 +322,9 @@ def predict_device_logits(
             mx.eval(slab, finite)
         else:
             mx.eval(slab)
+        # Wait for prior Metal completion handlers to drop views of the volume
+        # so the slice update reuses its buffer instead of copying the whole grid.
+        mx.synchronize()
         volume[destination] = slab
         del slab
         mx.eval(volume)
@@ -326,6 +332,7 @@ def predict_device_logits(
     _accumulate_logits(
         model, padded, patch=patch, axes=axes, num_classes=num_classes,
         step_fraction=step_fraction, accumulation=accumulation, finalize=finalize,
+        finish_update_first=not axes and accumulation == "nnunet-fp16",
     )
     if finite is not None and not bool(finite.item()):
         raise ContractError("sliding-window inference produced non-finite logits")
@@ -532,10 +539,11 @@ def _accumulate_logits(
     Tiles run in ``itertools.product`` order, first spatial axis outermost. After
     the last tile starting at first-axis offset ``s_i``, no later tile touches
     planes before ``s_(i+1)``, so ``finalize(start, stop, logits, normalizer)``
-    receives those padded planes as channels-last ``(stop-start,*rest,C)`` and
-    ``(stop-start,*rest,1)`` views. Score storage therefore spans one patch
-    along that axis instead of the whole volume, while every voxel receives the
-    same additions in the same order as a full-volume accumulator.
+    receives those padded planes in ascending, bounded contiguous chunks as
+    channels-last ``(stop-start,*rest,C)`` and ``(stop-start,*rest,1)`` views.
+    Score storage therefore spans one patch along that axis instead of the whole
+    volume, while every voxel receives the same additions in the same order as a
+    full-volume accumulator.
 
     ``finalize`` must evaluate whatever it derives and keep no reference to
     the views: the window is replaced when it returns.
@@ -552,6 +560,8 @@ def _accumulate_logits(
     origin = 0
     ring = 0
     depth = patch[0]
+    plane_bytes = prod(spatial[1:]) * num_classes * (2 if upstream_fp16 else 4)
+    finalize_chunk = max(1, _FINALIZE_SLAB_BUDGET_BYTES // plane_bytes)
     weights = nnunet_fp16_gaussian(patch) if upstream_fp16 else gaussian_importance(patch)
     gather = None
     gaussian = mx.array(weights)[..., None]
@@ -586,9 +596,9 @@ def _accumulate_logits(
         mx.async_eval(prediction)
         return prediction
 
-    # Overlap graph construction with accumulation for mirrored or logit output.
-    # Unmirrored FP16 label streaming finishes this tile first so its scores
-    # do not overlap the next forward's peak.
+    # Graph construction for the next tile overlaps this tile's accumulation.
+    # Unmirrored FP16 streaming instead finishes this tile first, so its
+    # scores do not overlap the next forward's peak.
     slices = next(tiles)
     queued = [forward(slices)]
     while True:
@@ -623,46 +633,62 @@ def _accumulate_logits(
             mx.eval(*(item for _, item in pending_updates))
             for window_slice, updated in pending_updates:
                 logits[window_slice] = updated
+                # A name outliving the loop would keep the last part through the next forward.
+                del updated
             del pending_updates
+        following = spatial[0] if upcoming is None else upcoming[0].start
+        # When continuing in the same depth band, the ring updates in place so
+        # it can overlap with the next tile's stem once pending_updates freed scores.
+        submit = mx.eval if (finish_update_first and following > origin) else mx.async_eval
         if normalizer is None:
-            mx.async_eval(logits)
+            submit(logits)
         else:
             for window_slice, tile_slice in parts:
                 normalizer = cast(IndexedUpdates, normalizer.at)[window_slice].add(
                     gaussian[tile_slice]
                 )
-            mx.async_eval(logits, normalizer)
-        if upcoming is not None and finish_update_first:
-            queued.append(forward(upcoming))
-        following = spatial[0] if upcoming is None else upcoming[0].start
-        if upcoming is not None:
-            slices = upcoming
-        if following == origin:
-            continue
-        completed = following - origin
-        completed_logits, zero_slices = _ring_completed_window(logits, ring, completed, depth)
-        if normalizer is not None:
-            completed_weights, _ = _ring_completed_window(normalizer, ring, completed, depth)
-            finalize(origin, following, completed_logits, completed_weights)
-            del completed_weights
-        else:
-            assert gather is not None
-            finalize(origin, following, completed_logits, gather(origin, following))
-        del completed_logits
+            submit(logits, normalizer)
+        if following > origin:
+            completed = following - origin
+            spans, zero_slices = _ring_completed_spans(ring, completed, depth)
+            logical = origin
+            for span_start, span_stop in spans:
+                for phys_start in range(span_start, span_stop, finalize_chunk):
+                    phys_stop = min(phys_start + finalize_chunk, span_stop)
+                    count = phys_stop - phys_start
+                    chunk = slice(phys_start, phys_stop)
+                    chunk_logits = logits[chunk]
+                    if normalizer is not None:
+                        chunk_weights = normalizer[chunk]
+                        finalize(logical, logical + count, chunk_logits, chunk_weights)
+                        del chunk_weights
+                    else:
+                        assert gather is not None
+                        finalize(
+                            logical, logical + count, chunk_logits,
+                            gather(logical, logical + count),
+                        )
+                    del chunk_logits
+                    logical += count
+            if upcoming is None:
+                break
+            # Reuse the ring buffer in place: zero only the finalized planes so the
+            # carried overlap stays in position without allocating or copying a window.
+            for window_slice in zero_slices:
+                logits[window_slice] = 0
+                if normalizer is not None:
+                    normalizer[window_slice] = 0
+            if normalizer is None:
+                mx.eval(logits)
+            else:
+                mx.eval(logits, normalizer)
+            ring = 0 if completed >= depth else (ring + completed) % depth
+            origin = following
         if upcoming is None:
             break
-        # Reuse the ring buffer in place: zero only the finalized planes so the
-        # carried overlap stays in position without allocating or copying a window.
-        for window_slice in zero_slices:
-            logits[window_slice] = 0
-            if normalizer is not None:
-                normalizer[window_slice] = 0
-        if normalizer is None:
-            mx.eval(logits)
-        else:
-            mx.eval(logits, normalizer)
-        ring = 0 if completed >= depth else (ring + completed) % depth
-        origin = following
+        slices = upcoming
+        if finish_update_first:
+            queued.append(forward(upcoming))
 
 
 def _ring_slices(
@@ -678,19 +704,19 @@ def _ring_slices(
     )
 
 
-def _ring_completed_window(
-    buffer: array, ring: int, completed: int, depth: int,
-) -> tuple[array, tuple[slice, ...]]:
-    """Return the finalized slab and the physical slices to clear before advancing."""
+def _ring_completed_spans(
+    ring: int, completed: int, depth: int,
+) -> tuple[tuple[tuple[int, int], ...], tuple[slice, ...]]:
+    """Return contiguous ``(start, stop)`` ring spans for completed planes and slices to clear."""
     if ring + completed <= depth:
-        span = slice(ring, ring + completed)
-        return buffer[span], (span,)
+        span = (ring, ring + completed)
+        clear = (slice(None),) if completed >= depth else (slice(*span),)
+        return (span,), clear
     first = depth - ring
     second = completed - first
-    mx, _ = import_mlx()
-    slab = mx.concatenate((buffer[ring:], buffer[:second]), axis=0)
+    spans = ((ring, depth), (0, second))
     clear = (slice(None),) if completed >= depth else (slice(ring, depth), slice(0, second))
-    return slab, clear
+    return spans, clear
 
 
 def _validate_request(
