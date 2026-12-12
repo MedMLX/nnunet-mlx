@@ -37,7 +37,12 @@ from medmlx_core.small_channel_conv import (
 )
 
 from nnunet_mlx.errors import ContractError
-from nnunet_mlx.kernels.metal_conv3d_32 import bottleneck_conv3d, conv3d_32, conv3d_to_16
+from nnunet_mlx.kernels.metal_conv3d_32 import (
+    bottleneck_conv3d,
+    conv3d_32,
+    conv3d_to_16,
+    wide_conv3d,
+)
 from nnunet_mlx.kernels.metal_native_norm import instance_norm, instance_norm_parameters
 from nnunet_mlx.kernels.metal_residual_ops import (
     avg_pool3d_2x2x2,
@@ -597,6 +602,38 @@ def _convolve_for_norm(
     return _unbiased_convolution(conv, values, compute_fp16=compute_fp16), None
 
 
+def _use_wide_strips(conv: Conv3d) -> bool:
+    """Only the M1 generation has been qualified for these register tiles."""
+    return (
+        not conv.training
+        and str(_mx().device_info().get("architecture", "")).startswith("applegpu_g13")
+        and not tf32_active()
+    )
+
+
+def _wide_conv_applies(conv: Conv3d, values: _LayerInput) -> bool:
+    """Use direct FP32 strips on the measured liver and pancreas stages."""
+    first = values[0] if isinstance(values, tuple) else values
+    if first.shape not in (
+        (1, 96, 96, 96, 64), (1, 48, 48, 48, 128), (1, 24, 24, 24, 256),
+        (1, 64, 64, 64, 64), (1, 32, 32, 32, 128),
+    ):
+        return False
+    channels = first.shape[-1]
+    inputs = channels
+    if isinstance(values, tuple):
+        if first.shape != values[1].shape or first.dtype != values[1].dtype:
+            return False
+        inputs *= 2
+    mx = _mx()
+    return (
+        conv.weight.shape == (channels, 3, 3, 3, inputs)
+        and first.dtype == conv.weight.dtype == mx.float32
+        and _all_ones(conv.stride) and _all_ones(conv.dilation) and _all_ones(conv.padding)
+        and _use_wide_strips(conv)
+    )
+
+
 def _unbiased_convolution(
     conv: Conv3d, values: array | tuple[array, array], *, compute_fp16: bool = False
 ) -> array:
@@ -613,6 +650,8 @@ def _unbiased_convolution(
     """
     mx = _mx()
     weight = conv.weight
+    if not compute_fp16 and _wide_conv_applies(conv, values):
+        return wide_conv3d(values, weight)
     if (
         not compute_fp16 and weight.shape[:4] == (16, 1, 3, 3)
         and _in_plane_conv_applies(conv, values)
@@ -729,14 +768,19 @@ def _convolve_part(conv: Conv3d, values: array, weight: array) -> array:
         if result is not None:
             return result
     if (
-        values.shape in ((1, 48, 48, 48, 32), (1, 128, 128, 128, 32))
+        values.shape in (
+            (1, 48, 48, 48, 32), (1, 128, 128, 128, 32), (1, 192, 192, 192, 32),
+        )
         and weight.shape == (32, 3, 3, 3, 32)
         and values.dtype == weight.dtype == mx.float32
         and _all_ones(conv.stride)
         and _all_ones(conv.dilation)
         and _all_ones(conv.padding)
     ):
-        return conv3d_32(values, weight)
+        if values.shape[3] >= 128 and _use_wide_strips(conv):
+            return wide_conv3d(values, weight)
+        if values.shape[3] != 192:
+            return conv3d_32(values, weight)
     return mx.conv3d(values, weight, conv.stride, conv.padding, conv.dilation)
 
 

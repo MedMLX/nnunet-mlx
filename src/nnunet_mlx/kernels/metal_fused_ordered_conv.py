@@ -106,6 +106,7 @@ uint rowbase[TM];
 bool rowok[TM];
 int3 origins[TM];
 bool interior[TM];
+uint valid_taps[TM];
 #pragma unroll
 for (int i = 0; i < TM; ++i) {
     uint row = row0 + i * 8 + fm;
@@ -117,7 +118,18 @@ for (int i = 0; i < TM; ++i) {
     int z = int((row / (OW * OH)) % OD) * SD - PD;
     uint b = row / (OW * OH * OD);
     rowbase[i] = ((b * C * DP + uint(z)) * HP + uint(y)) * WP + uint(x);
-    if constexpr (VIRTUAL_PADDING) {
+    // Each channel block visits the same spatial taps. For footprints
+    // that fit in one uint, check the image bounds only once per row.
+    if constexpr (VIRTUAL_PADDING && KT <= 32) {
+        uint mask = 0;
+        #pragma unroll
+        for (uint t = 0; t < KT; ++t) {
+            int3 p = int3(x, y, z) + int3(t % KW, (t / KW) % KH, t / (KW * KH));
+            if (uint(p.x) < WP && uint(p.y) < HP && uint(p.z) < DP)
+                mask |= 1u << t;
+        }
+        valid_taps[i] = mask;
+    } else if constexpr (VIRTUAL_PADDING) {
         origins[i] = int3(x, y, z);
         interior[i] = x >= 0 && y >= 0 && z >= 0
             && x + KW <= WP && y + KH <= HP && z + KD <= DP;
@@ -141,7 +153,10 @@ auto offset_of = [&](uint k) -> uint {
     return channel * CS + tap_offset((k / CB) % KT);
 };
 auto sample = [&](uint row, uint offset, uint k) -> float {
-    if constexpr (VIRTUAL_PADDING) {
+    if constexpr (VIRTUAL_PADDING && KT <= 32) {
+        uint tap = (k / CB) % KT;
+        if (!(valid_taps[row] & (1u << tap))) return 0.0f;
+    } else if constexpr (VIRTUAL_PADDING) {
         if (!interior[row]) {
             uint tap = (k / CB) % KT;
             int3 texel = origins[row] + int3(tap % KW, (tap / KW) % KH, tap / (KH * KW));

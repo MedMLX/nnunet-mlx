@@ -14,19 +14,20 @@ if TYPE_CHECKING:
 
 
 _SOURCE = r"""
-    // One SIMD group computes 16 neighboring X positions and all output channels.
-    uint strip_start = (thread_position_in_grid.x / 32) * 16;
+    // Each SIMD group owns ROWS fragments of eight neighboring X positions.
+    uint strip_start = (thread_position_in_grid.x / 32) * (8 * ROWS);
     if (strip_start >= B * D * H * W) return;
     uint x0 = strip_start % W;
+    uint channel = threadgroup_position_in_grid.z * COLS;
     uint yz = strip_start / W;
     uint y0 = yz % H, z0 = (yz / H) % D, batch = yz / (H * D);
     uint lane = thread_index_in_simdgroup;
     // Coordinates of this lane's two adjacent elements in an Apple 8x8 MMA fragment.
     uint row = ((lane / 4) & 4) + ((lane / 2) % 4);
     uint col = ((lane / 4) & 2) * 2 + (lane % 2) * 2;
-    metal::simdgroup_float8x8 acc[2][COUT / 8];
-    for (int m = 0; m < 2; ++m)
-        for (int n = 0; n < COUT / 8; ++n)
+    metal::simdgroup_float8x8 acc[ROWS][COLS / 8];
+    for (int m = 0; m < ROWS; ++m)
+        for (int n = 0; n < COLS / 8; ++n)
             acc[m][n] = metal::simdgroup_float8x8(0.0f);
 
     // MLX 0.32.5 processes all spatial taps for each block of 16 input channels.
@@ -43,9 +44,9 @@ _SOURCE = r"""
                     int tap = (kz * 3 + ky) * 3 + kx;
                     #pragma clang loop unroll(full)
                     for (int k = block; k < block + 16; k += 8) {
-                        metal::simdgroup_float8x8 a[2], b[COUT / 8];
+                        metal::simdgroup_float8x8 a[ROWS], b[COLS / 8];
                         #pragma clang loop unroll(full)
-                        for (int m = 0; m < 2; ++m) {
+                        for (int m = 0; m < ROWS; ++m) {
                             int x = int(x0 + 8 * m + row) + kx - 1;
                             float2 v(0.0f);
                             if (uint(z) < D && uint(y) < H && uint(x) < W) {
@@ -57,16 +58,16 @@ _SOURCE = r"""
                             a[m].thread_elements()[1] = v.y;
                         }
                         #pragma clang loop unroll(full)
-                        for (int n = 0; n < COUT / 8; ++n) {
+                        for (int n = 0; n < COLS / 8; ++n) {
                             float2 w = *(device const float2*)(
-                                packed + (tap * CIN + k + row) * COUT + 8 * n + col);
+                                packed + (tap * CIN + k + row) * COUT + channel + 8 * n + col);
                             b[n].thread_elements()[0] = w.x;
                             b[n].thread_elements()[1] = w.y;
                         }
                         #pragma clang loop unroll(full)
-                        for (int m = 0; m < 2; ++m) {
+                        for (int m = 0; m < ROWS; ++m) {
                             #pragma clang loop unroll(full)
-                            for (int n = 0; n < COUT / 8; ++n)
+                            for (int n = 0; n < COLS / 8; ++n)
                                 simdgroup_multiply_accumulate(acc[m][n], a[m], b[n], acc[m][n]);
                         }
                     }
@@ -74,9 +75,9 @@ _SOURCE = r"""
             }
         }
     }
-    for (int m = 0; m < 2; ++m) {
-        for (int n = 0; n < COUT / 8; ++n) {
-            uint base = (strip_start + 8 * m) * COUT + 8 * n;
+    for (int m = 0; m < ROWS; ++m) {
+        for (int n = 0; n < COLS / 8; ++n) {
+            uint base = (strip_start + 8 * m) * COUT + channel + 8 * n;
             simdgroup_store(acc[m][n], result + base, COUT);
         }
     }
@@ -105,6 +106,16 @@ def conv3d_32(values: array, weight: array) -> array:
     return _conv3d(values, weight)
 
 
+def wide_conv3d(values: array | tuple[array, array], weight: array) -> array:
+    """Convolve one or two FP32 feature maps in tiles of 32 output channels.
+
+    The qualified stages have 32, 64, 128 or 256 channels per map. Strips cover
+    32 or 24 positions along X without crossing into the next row.
+    """
+    first = values[0] if isinstance(values, tuple) else values
+    return _conv3d(values, weight, rows=4 if first.shape[3] % 32 == 0 else 3)
+
+
 def conv3d_to_16(values: array | tuple[array, array], weight: array) -> array:
     """Convolve 16 or 32 NDHWC float32 channels to 16 without bias.
 
@@ -115,7 +126,7 @@ def conv3d_to_16(values: array | tuple[array, array], weight: array) -> array:
     return _conv3d(values, weight)
 
 
-def _conv3d(values: array | tuple[array, array], weight: array) -> array:
+def _conv3d(values: array | tuple[array, array], weight: array, *, rows: int = 2) -> array:
     """Run the full-resolution SIMD-group kernel for a qualified layout."""
     mx, _ = import_mlx()
     if isinstance(values, tuple):
@@ -125,13 +136,14 @@ def _conv3d(values: array | tuple[array, array], weight: array) -> array:
         first = second = mx.contiguous(values)
     batch, depth, height, width, part = first.shape
     outputs = weight.shape[0]
+    cols = min(outputs, 32)
     packed = mx.transpose(weight, (1, 2, 3, 4, 0))
     return _kernel()(
         inputs=[first, second, packed],
         template=[("B", batch), ("D", depth), ("H", height), ("W", width),
                   ("CIN", weight.shape[-1]), ("PART", part), ("KD", weight.shape[1]),
-                  ("COUT", outputs)],
-        grid=(batch * depth * height * width * 2, 1, 1),
+                  ("COUT", outputs), ("ROWS", rows), ("COLS", cols)],
+        grid=(batch * depth * height * width // (8 * rows) * 32, 1, outputs // cols),
         threadgroup=(128, 1, 1),
         output_shapes=[(batch, depth, height, width, outputs)],
         output_dtypes=[mx.float32],

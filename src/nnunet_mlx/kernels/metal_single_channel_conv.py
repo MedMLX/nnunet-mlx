@@ -5,6 +5,7 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import TYPE_CHECKING
 
+from medmlx_core.nax_conv import nax_available
 from medmlx_core.small_channel_conv import small_channel_conv3d
 
 from nnunet_mlx.errors import ContractError
@@ -33,10 +34,10 @@ def single_channel_conv3d(values: array, weight: array) -> array:
 
 
 _STEM = r"""
-// Two lanes split the 32 channels of each of 256 consecutive output voxels.
+// Each group produces 256 consecutive voxels with one or two lanes per voxel.
 const uint g = threadgroup_position_in_grid.x, lane = thread_index_in_threadgroup;
-const uint v = g * 256 + lane / 2;
-const uint c = (lane % 2) * 16;
+const uint v = g * 256 + lane / LANES;
+const uint c = (lane % LANES) * (32 / LANES);
 const uint x = v % 128, y = (v / 128) % 128, z = v / (128 * 128);
 float taps[27];
 #pragma clang loop unroll(full)
@@ -45,7 +46,7 @@ for (int t = 0; t < 27; ++t) {
     taps[t] = i < 128 && j < 128 && k < 128 ? src[(k * 128 + j) * 128 + i] : 0.0f;
 }
 #pragma clang loop unroll(full)
-for (int i = 0; i < 16; i += 4) {
+for (int i = 0; i < 32 / LANES; i += 4) {
     float4 acc(0.0f);
     #pragma clang loop unroll(full)
     for (int t = 0; t < 27; ++t) {
@@ -84,8 +85,13 @@ def stem_with_sums(values: array, weight: array, bias: array) -> tuple[array, ar
     ):
         raise ContractError("expected a single FP32 128³ channel, 32 filters and 32 offsets")
     packed = mx.contiguous(mx.reshape(weight, (32, 27)).T)
+    # This shader admits only 384 threads per group on M1 Max. Preserve the
+    # 256-voxel sum partition by computing a whole voxel per lane there.
+    lanes = 2 if nax_available(mx) else 1
+    threads = 256 * lanes
     result, sums = _stem_kernel()(
-        inputs=[values, packed, bias], grid=(8192 * 512, 1, 1), threadgroup=(512, 1, 1),
+        inputs=[values, packed, bias], template=[("LANES", lanes)],
+        grid=(8192 * threads, 1, 1), threadgroup=(threads, 1, 1),
         output_shapes=[(1, 128, 128, 128, 32), (1, 8192, 32, 1)],
         output_dtypes=[mx.float32, mx.float32],
     )

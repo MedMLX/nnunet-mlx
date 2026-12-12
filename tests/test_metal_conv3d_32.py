@@ -6,13 +6,19 @@ import numpy as np
 import pytest
 from nnunet_reference.arrays import host_array
 
-from nnunet_mlx.kernels.metal_conv3d_32 import bottleneck_conv3d, conv3d_32, conv3d_to_16
+from nnunet_mlx.kernels.metal_conv3d_32 import (
+    bottleneck_conv3d,
+    conv3d_32,
+    conv3d_to_16,
+    wide_conv3d,
+)
 from nnunet_mlx.runtime import import_mlx
 
 
 @pytest.mark.metal
 @pytest.mark.parametrize(
-    ("inputs", "outputs", "width"), [(32, 32, 32), (32, 32, 48), (16, 16, 32), (32, 16, 32)],
+    ("inputs", "outputs", "width"),
+    [(32, 32, 32), (32, 32, 48), (32, 32, 128), (32, 32, 192), (16, 16, 32), (32, 16, 32)],
 )
 def test_tiled_conv3d_matches_native_bits_for_strided_inputs_and_weights(
     inputs: int, outputs: int, width: int,
@@ -22,11 +28,16 @@ def test_tiled_conv3d_matches_native_bits_for_strided_inputs_and_weights(
     rng = np.random.default_rng(291)
     features = mx.array(rng.standard_normal((2, 5, 7, width, inputs * 2), dtype=np.float32))
     weights = mx.array(rng.standard_normal((outputs, 3, 3, 3, inputs * 2), dtype=np.float32))
-    convolve = conv3d_32 if outputs == 32 else conv3d_to_16
     for start in (0, inputs):
         values = features[..., start:start + inputs]
         weight = weights[..., start:start + inputs]
-        actual = host_array(convolve(values, weight), copy=True)
+        if width >= 128:
+            result = wide_conv3d(values, weight)
+        elif outputs == 32:
+            result = conv3d_32(values, weight)
+        else:
+            result = conv3d_to_16(values, weight)
+        actual = host_array(result, copy=True)
         expected = host_array(mx.conv3d(values, weight, 1, 1), copy=True)
         np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
 
@@ -43,3 +54,25 @@ def test_bottleneck_matches_native_bits_for_strided_views() -> None:
     actual = host_array(result, copy=True)
     expected = host_array(mx.conv3d(values, weight, 2, 1), copy=True)
     np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
+
+
+@pytest.mark.metal
+@pytest.mark.parametrize(
+    ("width", "channels"), [(96, 64), (64, 64), (48, 128), (32, 128), (24, 256)]
+)
+def test_wide_conv_matches_native_bits_for_encoder_and_decoder(width: int, channels: int) -> None:
+    """Check the channel tile boundary and transitions between decoder buffers."""
+    mx, _ = import_mlx()
+    rng = np.random.default_rng(125)
+    values = mx.array(rng.standard_normal((1, 8, 9, width, channels * 2), dtype=np.float32))
+    weight = mx.array(rng.standard_normal((channels, 3, 3, 3, channels * 2), dtype=np.float32))
+    first, second = values[..., :channels], values[..., channels:]
+    first_weight = weight[..., :channels]
+    for actual, expected in (
+        (wide_conv3d(first, first_weight), mx.conv3d(first, first_weight, 1, 1)),
+        (wide_conv3d((first, second), weight), mx.conv3d(values, weight, 1, 1)),
+    ):
+        np.testing.assert_array_equal(
+            host_array(actual, copy=True).view(np.uint32),
+            host_array(expected, copy=True).view(np.uint32),
+        )
