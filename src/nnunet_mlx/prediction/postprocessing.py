@@ -223,11 +223,12 @@ def _parse_label_or_region(item: object, *, source: Path) -> LabelOrRegion:
 def region_or_label_to_mask(segmentation: IntArray, region_or_label: LabelOrRegion) -> BoolArray:
     """``nnunetv2.evaluation.evaluate_predictions.region_or_label_to_mask``."""
 
-    if isinstance(region_or_label, int):
-        return cast(BoolArray, segmentation == region_or_label)
-    mask = np.zeros(segmentation.shape, dtype=np.bool_)
-    for label in region_or_label:
-        mask[segmentation == label] = True
+    labels = (region_or_label,) if isinstance(region_or_label, int) else region_or_label
+    if not labels:
+        return np.zeros_like(segmentation, dtype=np.bool_)
+    mask = np.asarray(segmentation == labels[0], dtype=np.bool_)
+    for label in labels[1:]:
+        mask |= segmentation == label
     return mask
 
 
@@ -261,9 +262,12 @@ def remove_all_but_largest_component_from_segmentation(
         label for item in items for label in ((item,) if isinstance(item, int) else item)
     })
     mask = region_or_label_to_mask(segmentation, labels)
-    mask_keep = remove_all_but_largest_component(mask)
-    result = segmentation.copy()
-    result[mask & ~mask_keep] = background_label
+    # The retained voxels are a subset of mask. XOR leaves just the voxels to remove
+    # and releases the retained mask before allocating the independent output volume.
+    np.logical_xor(mask, remove_all_but_largest_component(mask), out=mask)
+    # Match upstream's independent copy in the source volume's memory order.
+    result = np.copy(segmentation)
+    result[mask] = background_label
     return result
 
 

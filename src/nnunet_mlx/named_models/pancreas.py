@@ -14,9 +14,13 @@ MODEL = {
     "readiness": READINESS,
     "run": "nnunet_mlx.named_models.pancreas:run",
     # Measured MLX peak for a 768x768x101 abdominal CT with mirroring; larger inputs need more.
-    "peak_memory_gb": 14.5,
+    "peak_memory_gb": 7.2,
     "summary": "PancCTMultiTalentV2 pancreas and cancer segmentation on Metal.",
     "labels": {"1": "pancreas", "2": "cancer"},
+    "example_arguments": {
+        "image_path": "abdomen_ct.nii.gz",
+        "output_dir": "pancreas_out",
+    },
 }
 
 

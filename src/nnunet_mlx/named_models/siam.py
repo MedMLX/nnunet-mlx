@@ -29,12 +29,17 @@ MODEL = {
         "7": "Pal", "8": "Put", "9": "Caud", "10": "Accu", "11": "Amyg", "12": "Hippo",
         "13": "Dura", "14": "vascular", "15": "Skull", "16": "Head", "17": "Anomalies",
     },
+    "example_arguments": {
+        "image_path": "head_t1.nii.gz",
+        "output_dir": "siam_out",
+    },
 }
 
 
 def run(
     *, image_path: PathLike, output_dir: PathLike, weights_path: PathLike | None = None,
     overwrite: bool = False, voxel_size: float | None = None, fold: int | None = None,
+    precision: str = "fast-fp32",
 ) -> RunResult:
     """Segment head tissues of one MRI or CT volume as SIAM v0.3 does.
 
@@ -55,6 +60,7 @@ def run(
             Upstream uses it to scale small heads, such as newborns (about 1.4 times the
             true spacing), towards adult size. The mask keeps the input geometry.
         fold: Optional single fold; by default every fold in the model folder is used.
+        precision: ``"fast-fp32"`` (default), or opt-in ``"fast-fp16"`` / ``"source-fp32"``.
     """
     from importlib import import_module
     from tempfile import TemporaryDirectory
@@ -77,7 +83,7 @@ def run(
         raise InvalidInputError("voxel_size must be a spacing in mm between 0 and 10")
     (source_path,), _ = medmlx.check_request(
         [image_path], output_dir=output_dir, overwrite=overwrite,
-        folds=None if fold is None else [fold], use_mirroring=False,
+        folds=None if fold is None else [fold], precision=precision, use_mirroring=False,
     )
     nibabel = import_module("nibabel")
     orientations = import_module("nibabel.orientations")
@@ -104,7 +110,8 @@ def run(
         return medmlx.segment_case(
             weights_path=folder, image_paths=[source_path], output_dir=output_dir,
             folds=folds, overwrite=overwrite,
-            grid_of="image_path", source_profile=SIAM_SOURCE_PROFILE, use_mirroring=False,
+            grid_of="image_path", source_profile=SIAM_SOURCE_PROFILE,
+            precision=precision, use_mirroring=False,
         )
     # torchio.ToCanonical, used upstream, is this nibabel reorientation: voxels are
     # permuted and flipped, never interpolated, and saved as float32.
@@ -124,7 +131,7 @@ def run(
             weights_path=folder, image_paths=[staged_input], output_dir=Path(staging) / "out",
             folds=folds,
             overwrite=False, grid_of="image_path", source_profile=SIAM_SOURCE_PROFILE,
-            use_mirroring=False,
+            precision=precision, use_mirroring=False,
         )
         staged = nibabel.load(result["outputs"]["mask"])
         labels = np.asarray(staged.dataobj)

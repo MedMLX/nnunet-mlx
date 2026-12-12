@@ -555,6 +555,26 @@ component overlapped a component of the same class in the other prediction,
 in both directions. Rerunning the Metal predictor at `7f62c73` reproduced the
 saved masks, affines and probability arrays exactly.
 
+### Opt-in `fast-fp16` qualification (M5 Max, MLX 0.32.5)
+
+`siam()` keeps `precision="fast-fp32"` as the default and accepts opt-in
+`precision="fast-fp16"` (five folds, `MLX_ENABLE_TF32=0`, no mirroring):
+
+| Case | Wall `fp32` → `fp16` (s) | MLX peak `fp32` → `fp16` | Reference | Differing labels / voxels | Lowest foreground Dice | `Anomalies` Dice | Max / mean prob diff |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| OpenNeuro ds000001 full-head T1 (40 tiles) | 28.2 / 29.2 → 20.0 / 18.2 (cold/warm) | 8.67 → 8.22 GB | 5-fold CPU | 220 / 5,898,240 (99.9963%) | 0.99967 (`vascular`) | 1.0000 (17/17) | 0.00929 / 4.51e-06 |
+| Isotropic skull-stripped glioma T1 (5 tiles) | 5.6 / 4.0 → 4.0 / 2.5 (cold/warm) | 6.81 → 6.82 GB | 5-fold CPU | 3,002 / 8,928,000 (99.9664%) | 0.99793 (`vascular`) | 0.99831 (6 diff) | 0.02828 / 3.53e-05 |
+| Wide CT OOD crop, 400×400×300 mm (300 tiles) | 224.9 → 148.8 | 14.32 → 14.36 GB | Metal `fp32` | 273,995 / 14,257,800 (98.08%) | 0.95509 (`CSF`) | 0.96346 | — |
+
+On both MRI cases, label-only and saved-probability exports gave identical
+disagreement counts and every `Anomalies` six-connected component matched in
+both directions (`3/3` on full-head T1, `31/31` on glioma). Across all 17
+classes on the glioma case, `fast-fp16` had 22 missed reference components and
+30 unmatched candidate components (vs 0 in `fast-fp32`), and the out-of-domain
+body CT crop drifted further at uncertain tissue boundaries; `fast-fp32`
+therefore stays the default (`1 / 5,898,240` differing voxels on full-head T1
+and `13 / 8,928,000` on glioma vs the saved CPU references on MLX 0.32.5).
+
 ## SIAM v4
 
 `siam-v4` ports upstream `siam-pred -m 4` separately from `siam` v0.3, leaving the v0.3
@@ -636,11 +656,12 @@ a shared output directory.
 
 ### Benchmarks and profiling on Apple M5 Max
 
-Measured on Apple M5 Max (128 GB unified memory, macOS 27.2.1, Python 3.13.18, MLX 0.32.5,
-`MLX_ENABLE_TF32=0`, `HF_HUB_OFFLINE=1`, `save_probabilities=False`) on the PIR anisotropic
-full-head T1 (`192×192×160`). M1 Max was not benchmarked. Cold runs start in a fresh process;
-warm runs follow in the same process. Peak process footprint is the macOS `time -l` physical
-footprint high-water mark; peak MLX memory is the MLX allocator peak.
+Initial `siam-v4` baselines were measured at `6a16d74` on Apple M5 Max (128 GB unified memory,
+macOS 27.2.1, Python 3.13.18, MLX 0.32.5, `MLX_ENABLE_TF32=0`, `HF_HUB_OFFLINE=1`,
+`save_probabilities=False`) on the PIR anisotropic full-head T1 (`192×192×160`). M1 Max was
+not benchmarked. Cold runs start in a fresh process; warm runs follow in the same process. Peak
+process footprint is the macOS `time -l` physical footprint high-water mark; peak MLX memory is
+the MLX allocator peak.
 
 | Recipe | Folds | Precision | Cold (s) | Warm (s) | Per-stage cold breakdown (s) | Peak MLX (GB) | Peak RSS (GB) | Peak footprint (GB) |
 | --- | --- | --- | ---: | ---: | --- | ---: | ---: | ---: |
@@ -652,10 +673,24 @@ footprint high-water mark; peak MLX memory is the MLX allocator peak.
 | 0.5 mm + `GM_allen` | All (5+5+3) | `fast-fp32` | 207.58 | 211.62 | stage 1: 10.91; stage 2: 192.95; `GM_allen`: 3.12 | 11.93 | 14.93 | 35.08 |
 | 0.5 mm tissue-only (opt-in) | 1 | `fast-fp16` | 30.00 | 27.22 | stage 1: 2.89; stage 2: 26.81 | 12.10 | 12.10 | — |
 
-Across the full 0.5 mm cascade plus all nine AssN sub-regions and `Lesion` (1 fold, 116.74 s
-total), `Head_P2` (48 tiles) reached the highest single-stage MLX allocator peak at 13.62 GB
-(`Lesion_P2` peaked at 11.17 GB over 32 tiles). That 13.6 GB value is declared as
-`peak_memory_gb` in `siam_v4.MODEL`.
+At `6a16d74`, across the full 0.5 mm cascade plus all nine AssN sub-regions and `Lesion`
+(1 fold, 116.74 s total), `Head_P2` (48 tiles) reached the highest single-stage MLX allocator
+peak at 13.62 GB (`Lesion_P2` peaked at 11.17 GB over 32 tiles).
+
+With the residual-inference memory bounds, fused residual normalization, coalesced transpose-conv
+unpacking, and chunked ring finalization in `a3cde1c`, every tested `siam-v4` stage drops below
+10 GB MLX peak with zero voxel differences against `6a16d74` (1 fold, full-head T1, M5 Max,
+MLX 0.32.5, `MLX_ENABLE_TF32=0`, `HF_HUB_OFFLINE=1`):
+
+| Stage (1 fold, full-head T1) | Precision | Peak MLX `6a16d74` → `a3cde1c` | Stage wall `6a16d74` → `a3cde1c` | Tile infer `6a16d74` → `a3cde1c` | Voxel diffs vs `6a16d74` |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 mm tissue-only (4 tiles) | `fast-fp32` | 6.69 → 4.90 GB (-26.7%) | 2.34 → 2.04 s warm | 1.85 → 1.55 s | 0 / 5,898,240 |
+| 0.5 mm tissue cascade (75 tiles) | `fast-fp32` | 11.54 → 9.67 GB (-16.2%) | 38.48 → 38.60 s warm (stage 2) | 33.50 → 32.87 s | 0 / 5,898,240 |
+| `Head_P2` (48 tiles) | `fast-fp32` | 13.62 → 9.89 GB (-27.4%) | 26.43 → 25.05 s cold | 23.69 → 22.61 s | 0 / 4,685,184 |
+| `Lesion_P2` (32 tiles, 224³ patch) | `fast-fp32` | 11.17 → 7.39 GB (-33.8%) | 27.65 → 25.42 s cold | 24.31 → 22.25 s | 0 / 5,898,240 |
+| 0.5 mm tissue cascade (75 tiles) | `fast-fp16` | 12.10 → 9.67 GB (-20.0%) | 27.22 → 25.33 s warm (total) | 18.77 s (stage 2 warm) | 354 / 5,898,240 vs `fp32` |
+
+`Head_P2`'s 9.89 GB peak is declared as `peak_memory_gb = 9.9` in `siam_v4.MODEL`.
 
 Step-by-step memory profiling of the 75-tile 0.5 mm stage 2 showed two distinct costs:
 
@@ -1103,3 +1138,21 @@ equal bit patterns, which are also those of the November 13 Metal outputs. The
 comparisons with the pinned CPU predictor above are therefore unchanged: no label
 disagreements, liver and cancer Dice 1.0, maximum absolute probability difference
 9.39e-4 and mean 6.86e-10.
+
+
+## Liver CT peak memory estimates
+
+The `nnunet-liver` declaration exposes a header-only estimate of peak MLX allocations
+for the released model on M5 Max. It covers cubic inference patches of 64, 96, 128
+and 160 voxels and both fast precision modes. Explicit weight folders use the
+model-wide reference because their plans and architecture can differ.
+
+The estimate uses the full input extent before the nonzero crop. It converts the CT
+header shape and spacing to the released network grid (0.767578125 × 0.767578125 ×
+1 mm in XYZ) and pads each axis to at least the patch edge. For padded dimensions
+`X, Y, Z` and edge `E`, predicted bytes are
+`fixed + tile_coefficient * E³ + (4 * Z + 16 * E) * X * Y`. The last term models
+the resident scan and rolling blend slabs. Fixed and tile coefficients were fitted
+by least squares on 3D-IRCADb case 11 and a central crop of the same CT. Mirrored
+inference adds the median calibration residual for the corresponding precision.
+The MLX counter measures device allocations and excludes CPU-side storage.

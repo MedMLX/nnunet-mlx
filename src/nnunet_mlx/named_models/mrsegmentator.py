@@ -17,6 +17,11 @@ MODEL = {
     "readiness": READINESS,
     "run": "nnunet_mlx.named_models.mrsegmentator:run",
     "summary": "MRSegmentator 1.2 base weights with native Metal execution.",
+    "example_arguments": {
+        "image_path": "mri.nii.gz",
+        "weights_path": "mrsegmentator_weights",
+        "output_dir": "mrsegmentator_out",
+    },
 }
 
 

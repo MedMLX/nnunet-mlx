@@ -150,10 +150,13 @@ def compile_inference_model[I, O](model: Callable[[I], O]) -> Callable[[I], O]:
 
     if not inference_compilation_eligible(model):
         raise ContractError(f"inference compilation is not qualified for {type(model).__name__}")
-    mx, _ = import_mlx()
-    if isinstance(getattr(model, "spec", None), ResidualEncoderUNetSpec):
-        from nnunet_mlx.model import network
+    from nnunet_mlx.model import network
 
+    mx, _ = import_mlx()
+    if type(model) is network.PlainConvUNet:
+        plain = cast(network.PlainConvUNet, model)
+        return cast(Callable[[I], O], mx.compile(plain.lazy_logits, inputs=plain.state))
+    if isinstance(getattr(model, "spec", None), ResidualEncoderUNetSpec):
         return cast(
             Callable[[I], O],
             network.compile_residual_inference_model(cast(network.ResidualEncoderUNet, model)),

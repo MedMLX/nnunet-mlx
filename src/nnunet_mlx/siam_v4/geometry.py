@@ -16,6 +16,7 @@ from typing import Protocol, cast
 
 import numpy as np
 import numpy.typing as npt
+from medmlx_core.postprocess import binary_mask_slices
 from medmlx_core.volumes import save_nifti
 
 from nnunet_mlx.errors import ContractError
@@ -336,19 +337,13 @@ def crop_region_xyz(
     if image_xyz.shape != mask_xyz.shape or image_xyz.ndim != 3:
         raise ContractError("crop_region_xyz requires matching 3-D image and mask")
     mask_bool = np.asarray(mask_xyz, dtype=bool)
-    if not np.any(mask_bool):
+    box = binary_mask_slices(mask_bool)
+    if box is None:
         raise ContractError("cannot crop an empty region mask")
-    i_any = np.any(mask_bool, axis=(1, 2))
-    j_any = np.any(mask_bool, axis=(0, 2))
-    k_any = np.any(mask_bool, axis=(0, 1))
-    i0, i1 = int(np.flatnonzero(i_any)[0]), int(np.flatnonzero(i_any)[-1]) + 1
-    j0, j1 = int(np.flatnonzero(j_any)[0]), int(np.flatnonzero(j_any)[-1]) + 1
-    k0, k1 = int(np.flatnonzero(k_any)[0]), int(np.flatnonzero(k_any)[-1]) + 1
-
-    cropped_img = np.ascontiguousarray(image_xyz[i0:i1, j0:j1, k0:k1], dtype=np.float32)
-    cropped_mask = np.ascontiguousarray(mask_bool[i0:i1, j0:j1, k0:k1], dtype=np.uint8)
+    cropped_img = np.ascontiguousarray(image_xyz[box], dtype=np.float32)
+    cropped_mask = np.ascontiguousarray(mask_bool[box], dtype=np.uint8)
     new_affine = np.asarray(affine, dtype=np.float64).copy()
-    new_affine[:3, 3] = _apply_affine_point(new_affine, (i0, j0, k0))
+    new_affine[:3, 3] = _apply_affine_point(new_affine, tuple(s.start for s in box))
 
     # Step 2: tio.Pad(4) + Step 3: tio.EnsureShapeMultiple(2)
     # Combined low/high pad per axis: low = 4 + (1 if size % 2 else 0), high = 4.

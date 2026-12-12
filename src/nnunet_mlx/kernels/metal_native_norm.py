@@ -99,6 +99,48 @@ _AFFINE4_SOURCE = r"""
 """
 
 
+_HEAD_SOURCE = r"""
+    // Project eight activated voxels at a time. Keep the same FP32 products
+    // as matmul, with five zero columns to fill the Metal matrix fragment.
+    uint lane = thread_index_in_simdgroup;
+    uint row = ((lane / 4) & 4) + ((lane / 2) % 4);
+    uint col = ((lane / 4) & 2) * 2 + (lane % 2) * 2;
+    uint voxel = (thread_position_in_grid.x / 32) * 8 + row;
+    metal::simdgroup_float8x8 acc(0.0f);
+    #pragma clang loop unroll(full)
+    for (uint k = 0; k < 32; k += 8) {
+        metal::simdgroup_float8x8 a, b;
+        simdgroup_load(b, weight + k, 32, ulong2(0), true);
+        uint c = k + col;
+        float2 value = *reinterpret_cast<const device float2*>(values + voxel * 32 + c);
+        float2 offset = *reinterpret_cast<const device float2*>(input_bias + c);
+        float2 m = *reinterpret_cast<const device float2*>(mean + c);
+        float2 s = *reinterpret_cast<const device float2*>(scale + c);
+        float2 shift = *reinterpret_cast<const device float2*>(bias + c);
+        float2 v = metal::fma((value + offset) - m, s, shift);
+        v = metal::max(slope[0] * v, v);
+        a.thread_elements()[0] = v.x;
+        a.thread_elements()[1] = v.y;
+        simdgroup_multiply_accumulate(acc, a, b, acc);
+    }
+    if (col < 3) {
+        result[voxel * 3 + col] = acc.thread_elements()[0] + head_bias[col];
+        if (col == 0) result[voxel * 3 + 1] = acc.thread_elements()[1] + head_bias[1];
+    }
+"""
+
+
+@lru_cache(maxsize=1)
+def _head_kernel() -> MetalKernel:
+    mx, _ = import_mlx()
+    return mx.fast.metal_kernel(
+        name="nnunet_norm_head",
+        input_names=["values", "mean", "scale", "bias", "input_bias", "slope",
+                     "weight", "head_bias"],
+        output_names=["result"], source=_HEAD_SOURCE, compile_options={"math_mode": "safe"},
+    )
+
+
 @lru_cache(maxsize=1)
 def _kernels() -> tuple[MetalKernel, MetalKernel, MetalKernel]:
     """Build the native instance-normalization reduction and output kernels."""
@@ -124,44 +166,21 @@ def _kernels() -> tuple[MetalKernel, MetalKernel, MetalKernel]:
     return sums, affine, affine4
 
 
-def instance_norm(
-    values: array,
-    weight: array | None,
-    bias: array | None,
-    eps: float,
-    *,
-    input_bias: array | None = None,
-    residual: array | None = None,
-    negative_slope: float | None = None,
-) -> array:
-    """Normalize float32 channels-last ``values`` per sample and channel.
-
-    ``input_bias`` (per channel) is added to ``values`` first, as a convolution
-    bias would be; optional ``residual`` is added after normalization and
-    ``negative_slope`` applies LeakyReLU to the result.
-
-    The first pass gives a provisional mean ``m``. The second sums ``d = x - m``
-    and ``d * d`` in one read; with ``D = mean(d)``, the corrected mean is
-    ``m + D`` and the biased variance ``mean(d * d) - D * D``. This is the
-    centered two-pass result without a third full read, and keeps the eager
-    implementation's correction of the first float32 mean. Rounding can make the
-    variance slightly negative for constant channels, so it is clamped at zero.
-    Missing ``weight``/``bias`` mean a non-affine layer.
-    """
+def instance_norm_parameters(
+    values: array, weight: array | None, bias: array | None, eps: float, *,
+    input_bias: array | None, raw_sums: array | None,
+) -> tuple[array, array, array]:
+    """Compute the corrected mean, affine scale and shift without writing a feature volume."""
     mx, _ = import_mlx()
     if values.dtype != mx.float32:
         raise ContractError("native instance normalization requires float32 input")
-    if residual is not None and (residual.shape != values.shape or residual.dtype != mx.float32):
-        raise ContractError("instance normalization residual must match values shape and float32")
-    sums_kernel, affine_kernel, affine4_kernel = _kernels()
+    sums_kernel = _kernels()[0]
     batch, channels = values.shape[0], values.shape[-1]
     spatial = values.size // (batch * channels)
     partitions = (spatial + _ROWS - 1) // _ROWS
     grid = (batch * partitions * channels, 1, 1)
     # Unused inputs still need a buffer; the template flags skip their reads.
     offsets = mx.zeros((1,), dtype=mx.float32) if input_bias is None else input_bias
-    skip = mx.zeros((1,), dtype=mx.float32) if residual is None else residual
-    slope = mx.array([0.0 if negative_slope is None else negative_slope], dtype=mx.float32)
 
     def partial_sums(mean: array, *, centered: bool) -> array:
         """Launch partial sums for raw values or values centered on the mean."""
@@ -182,8 +201,12 @@ def instance_norm(
             output_dtypes=[mx.float32],
         )[0]
 
-    unused = mx.zeros((batch, channels), dtype=mx.float32)
-    provisional = mx.sum(partial_sums(unused, centered=False), axis=(1, 3)) / spatial
+    if raw_sums is None:
+        unused = mx.zeros((batch, channels), dtype=mx.float32)
+        raw_sums = partial_sums(unused, centered=False)
+    elif raw_sums.shape != (batch, partitions, channels, 1) or raw_sums.dtype != mx.float32:
+        raise ContractError("instance normalization requires FP32 sums for each spatial partition")
+    provisional = mx.sum(raw_sums, axis=(1, 3)) / spatial
     totals = mx.sum(partial_sums(provisional, centered=True), axis=1) / spatial
     correction = totals[..., 0]
     mean = provisional + correction
@@ -192,6 +215,66 @@ def instance_norm(
     if weight is not None:
         scale = weight * scale
     shift = mx.zeros((channels,), dtype=mx.float32) if bias is None else bias
+    return mean, scale, shift
+
+
+def instance_norm(
+    values: array,
+    weight: array | None,
+    bias: array | None,
+    eps: float,
+    *,
+    input_bias: array | None = None,
+    raw_sums: array | None = None,
+    projection: tuple[array, array] | None = None,
+    residual: array | None = None,
+    negative_slope: float | None = None,
+) -> array:
+    """Normalize float32 channels-last ``values`` per sample and channel.
+
+    ``input_bias`` (per channel) is added to ``values`` first, as a convolution
+    bias would be; optional ``residual`` is added after normalization and
+    ``negative_slope`` applies LeakyReLU to the result.
+
+    With ``projection``, apply the three-class head immediately after activation.
+    A convolution may supply the first pass in ``raw_sums``, including
+    ``input_bias`` and preserving the 256-row partition order.
+
+    The first pass gives a provisional mean ``m``. The second sums ``d = x - m``
+    and ``d * d`` in one read; with ``D = mean(d)``, the corrected mean is
+    ``m + D`` and the biased variance ``mean(d * d) - D * D``. This is the
+    centered two-pass result without a third full read, and keeps the eager
+    implementation's correction of the first float32 mean. Rounding can make the
+    variance slightly negative for constant channels, so it is clamped at zero.
+    Missing ``weight``/``bias`` mean a non-affine layer.
+    """
+    mx, _ = import_mlx()
+    if residual is not None and (residual.shape != values.shape or residual.dtype != mx.float32):
+        raise ContractError("instance normalization residual must match values shape and float32")
+    mean, scale, shift = instance_norm_parameters(
+        values, weight, bias, eps, input_bias=input_bias, raw_sums=raw_sums,
+    )
+    _, affine_kernel, affine4_kernel = _kernels()
+    batch, channels = values.shape[0], values.shape[-1]
+    spatial = values.size // (batch * channels)
+    offsets = mx.zeros((1,), dtype=mx.float32) if input_bias is None else input_bias
+    skip = mx.zeros((1,), dtype=mx.float32) if residual is None else residual
+    slope = mx.array([0.0 if negative_slope is None else negative_slope], dtype=mx.float32)
+    if projection is not None:
+        head_weight, head_bias = projection
+        if (
+            values.shape != (1, 128, 128, 128, 32) or negative_slope is None or residual is not None
+            or input_bias is None or input_bias.shape != (32,) or input_bias.dtype != mx.float32
+            or head_weight.shape != (3, 1, 1, 1, 32) or head_bias.shape != (3,)
+            or head_weight.dtype != mx.float32 or head_bias.dtype != mx.float32
+        ):
+            raise ContractError("expected a three-class FP32 projection on 128³ activated features")
+        padded = mx.pad(mx.reshape(head_weight, (3, 32)), [(0, 5), (0, 0)])
+        return _head_kernel()(
+            inputs=[values, mean, scale, shift, offsets, slope, padded, head_bias],
+            grid=(spatial * 4, 1, 1), threadgroup=(128, 1, 1),
+            output_shapes=[(1, 128, 128, 128, 3)], output_dtypes=[mx.float32],
+        )[0]
     vectorized = channels % 4 == 0
     kernel = affine4_kernel if vectorized else affine_kernel
     out_grid = (values.size // 4 if vectorized else values.size, 1, 1)

@@ -20,6 +20,15 @@ MODEL = {
     "peak_memory_gb": 7.5,
     "summary": "Zenodo 11582627 Dataset002_BRATS19 with its original BAMF labels.",
     "labels": {"1": "edema", "2": "nonenhancing", "3": "empty", "4": "enhancing"},
+    "example_arguments": {
+        "image_paths": {
+            "t1": "t1.nii.gz",
+            "t1ce": "t1ce.nii.gz",
+            "t2": "t2.nii.gz",
+            "flair": "flair.nii.gz",
+        },
+        "output_dir": "brats_out",
+    },
 }
 
 # Network channel order, as named in the checkpoint's dataset.json.

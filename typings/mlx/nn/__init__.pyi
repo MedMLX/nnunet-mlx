@@ -46,9 +46,9 @@ class Module:
 class Conv2d(Module):
     weight: array
     bias: array
-    stride: tuple[int, ...]
-    padding: tuple[int, ...]
-    dilation: tuple[int, ...]
+    stride: tuple[int, int]
+    padding: tuple[int, int]
+    dilation: int | tuple[int, int]
     groups: int
     def __init__(
         self,

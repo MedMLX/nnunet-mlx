@@ -20,6 +20,7 @@ from nnunet_mlx.plans import ResamplingContract, SegmentationTieBreak
 
 if TYPE_CHECKING:
     from mlx.core import array
+    from scipy.sparse import csr_matrix
 
 
 type FloatArray = npt.NDArray[np.float32]
@@ -187,15 +188,21 @@ def _resize_volume_slabs(
     Half logits round from float64 to half before storage in the float32 result.
     """
     sample = _map_coordinates()
-    source: HostArray = _cubic_coefficients(channel) if order == 3 else channel
+    source: HostArray = channel
+    lower, upper = channel.min(), channel.max()
+    half = channel.dtype == np.float16
     axes = tuple(_axis_coordinates(old, new)
                  for old, new in zip(channel.shape, output.shape, strict=True))
     if order == 3:
         # Round on SciPy's padded grid before shifting to the retained coefficients.
         axes = tuple(axis + _SPLINE_PREFILTER_PAD - (_SPLINE_PREFILTER_PAD - _CUBIC_HALO)
                      for axis in axes)
-    lower, upper = channel.min(), channel.max()
-    half = channel.dtype == np.float16
+        coefficients = _cubic_coefficients(channel)
+        # Bound the source depth covered by each block of output planes.
+        if not half and output.shape[0] >= 16 and 2 * output.shape[0] >= channel.shape[0]:
+            _sample_cubic_strips(coefficients, output, axes, np.float32(lower), np.float32(upper))
+            return
+        source = coefficients
 
     def resize_slab(index: int) -> None:
         """Write one output slab, retaining upstream's clipping and cast order."""
@@ -220,7 +227,115 @@ def _resize_volume_slabs(
             dest[:] = sampled.astype(np.float16)
 
     count = (output.shape[0] + slab_depth - 1) // slab_depth
-    _run_indexed(resize_slab, count, _RESIZE_THREADS)
+    workers = _RESIZE_THREADS
+    if order == 3 and count >= 16:
+        # Cubic sampling scales beyond the filter pool on large scans. Bound
+        # the extra coordinate grids and optional float64 output per worker.
+        slab_bytes = slab_depth * prod(output.shape[1:]) * (32 if half else 24)
+        available = _PARALLEL_RESIZE_BYTES - source.nbytes - output.nbytes
+        workers = max(1, min(16, os.cpu_count() or 1, available // slab_bytes))
+    _run_indexed(resize_slab, count, workers)
+
+
+def _cubic_projection(
+    size: int, axis: npt.NDArray[np.float64],
+) -> tuple[csr_matrix[np.float64], npt.NDArray[np.intp]]:
+    """Build four weights per output coordinate in increasing input index order."""
+    from scipy.sparse import csr_matrix
+
+    sample = _map_coordinates()
+    first = np.floor(axis).astype(np.intp) - 1
+    indices = first[:, None] + np.arange(4, dtype=np.intp)
+    # Each support spans four consecutive positions in the padded coefficients.
+    # Periodic indicators recover SciPy's weights without reimplementing its basis.
+    residue = np.arange(size) % 4
+    weights = np.stack([
+        sample((residue == i).astype(np.float64), axis[None], order=3,
+               mode="nearest", prefilter=False)
+        for i in range(4)
+    ], axis=1)
+    ordered = np.asarray(np.take_along_axis(weights, indices % 4, axis=1), dtype=np.float64)
+    offsets = np.arange(len(axis) + 1, dtype=np.intp) * 4
+    matrix = csr_matrix((ordered.ravel(), indices.ravel(), offsets), shape=(len(axis), size))
+    return matrix, first
+
+
+def _sample_cubic_strips(
+    source: npt.NDArray[np.float64], output: FloatArray,
+    axes: tuple[npt.NDArray[np.float64], ...], lower: np.float32, upper: np.float32,
+) -> None:
+    """Sample bounded blocks along each axis, resolving uncertain FP32 rounding in 3D."""
+    sample = _map_coordinates()
+    z, y, x = axes
+    z_map, z_first = _cubic_projection(source.shape[0], z)
+    y_map, y_first = _cubic_projection(source.shape[1], y)
+    x_map, _ = _cubic_projection(source.shape[2], x)
+    # The direct sum has 3 products and at most 64 additions along each path.
+    # Three separate four-tap sums have 3 products and at most 12 additions.
+    # The weights have unit total mass. Include both errors and endpoint rounding.
+    magnitude = max(abs(float(source.min())), abs(float(source.max())))
+    radius = 128 * np.finfo(np.float64).eps * magnitude
+
+    threads = min(12, os.cpu_count() or 1)
+    rows = (len(y) + threads - 1) // threads
+    depth = min(len(z), 32)
+
+    def span(count: int, old: int, new: int) -> int:
+        """Bound the input support of a consecutive run on the half-pixel grid."""
+        return min(old, 4 + ((count - 1) * (old - 4) + new - 1) // new)
+
+    def block_size() -> int:
+        """Cover source, intermediate and destination extents for one worker."""
+        d = max(depth, span(depth, source.shape[0], len(z)))
+        h = max(rows, span(rows, source.shape[1], len(y)))
+        return d * h * max(source.shape[2], len(x))
+
+    while block_size() > 1 << 21 and (rows > 1 or depth > 1):
+        if rows > 1:
+            rows //= 2
+        else:
+            depth //= 2
+    # Reserve copies for transposes and for a direct check of every output voxel.
+    available = _PARALLEL_RESIZE_BYTES - source.nbytes - output.nbytes
+    workers = max(1, min(threads, available // (128 * block_size())))
+
+    def project(
+        matrix: csr_matrix[np.float64], lines: npt.NDArray[np.float64],
+    ) -> npt.NDArray[np.float64]:
+        """Apply a sparse four-tap filter to a dense batch of scan lines."""
+        return np.asarray(matrix @ lines, dtype=np.float64)
+
+    def strip(index: int) -> None:
+        row = index * rows
+        end = min(row + rows, len(y))
+        top, bottom = int(y_first[row]), int(y_first[end - 1]) + 4
+        height_map = y_map[row:end, top:bottom]
+        for start in range(0, len(z), depth):
+            stop = min(start + depth, len(z))
+            front, back = int(z_first[start]), int(z_first[stop - 1]) + 4
+            block = source[front:back, top:bottom]
+            # Put the current axis first so each sparse row combines four dense strips.
+            lines = block.swapaxes(0, 1).reshape(bottom - top, -1)
+            vertical = project(height_map, lines)
+            horizontal = project(x_map, vertical.reshape(-1, source.shape[2]).T)
+            planes = horizontal.reshape(len(x), end - row, back - front).T
+            sampled = project(z_map[start:stop, front:back], planes.reshape(back - front, -1))
+            dest = output[start:stop, row:end]
+            value = sampled.reshape(dest.shape)
+            with np.errstate(over="ignore"):
+                dest[:] = value - radius
+                high = (value + radius).astype(np.float32)
+            # Agreeing endpoint bits certify the direct result, including signed zero.
+            uncertain = dest.view(np.uint32) != high.view(np.uint32)
+            if uncertain.any():
+                iz, iy, ix = np.unravel_index(np.flatnonzero(uncertain), uncertain.shape)
+                coords = np.stack((z[iz + start], y[iy + row], x[ix]))
+                dest[iz, iy, ix] = sample(
+                    source, coords, output=np.float32, order=3, mode="nearest", prefilter=False,
+                )
+            np.clip(dest, lower, upper, out=dest)
+
+    _run_indexed(strip, (len(y) + rows - 1) // rows, workers)
 
 
 def _cubic_coefficients(channel: HostArray) -> npt.NDArray[np.float64]:

@@ -532,7 +532,7 @@ wheels = [
 
 [[package]]
 name = "medmlx-core"
-version = "0.3.6"
+version = "0.3.7"
 source = { editable = "../medmlx/packages/core" }
 dependencies = [
     { name = "httpx" },

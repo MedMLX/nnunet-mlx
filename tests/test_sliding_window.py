@@ -130,6 +130,32 @@ def test_constant_and_nearly_constant_host_tiles_match_all_device_views(
 
 
 @pytest.mark.metal
+@pytest.mark.parametrize("axes", [(), (0, 1)])
+@pytest.mark.parametrize("accumulation", ["float32", "nnunet-fp16"])
+def test_repeated_constant_tiles_match_separate_forwards(
+    tiny_spec: PlainConvUNetSpec, axes: tuple[int, ...], accumulation: str,
+) -> None:
+    """A second channel distinguishes two pairs of constant tiles and a near match."""
+    from nnunet_mlx.model.network import PlainConvUNet
+
+    mx, _ = import_mlx()
+    mx.random.seed(764)
+    model = PlainConvUNet(replace(tiny_spec, input_channels=2))
+    model.eval()
+    data = np.ones((2, 8, 8, 40), dtype=np.float32)
+    data[1, :, :, 16:] = -3
+    data[1, 5, 5, 37] = 8
+    from_host, from_device = (
+        predict_logits(
+            model, source, patch_size=(8, 8, 8), num_classes=3, step_fraction=1,
+            mirroring_axes=axes, accumulation=accumulation,
+        )
+        for source in (data, mx.array(data))
+    )
+    np.testing.assert_array_equal(from_host.view(np.uint32), from_device.view(np.uint32))
+
+
+@pytest.mark.metal
 @settings(max_examples=12, deadline=None, derandomize=True)
 @given(
     axes=st.lists(st.integers(0, 2), unique=True, max_size=3).map(tuple),
@@ -142,16 +168,17 @@ def test_constant_tile_preserves_stateful_callable_predictions(
     """A custom predictor can return a different score for each identical input."""
     mx, _ = import_mlx()
     views = 1 << len(axes)
-    scores = iter(range(first, first + views * spacing, spacing))
+    scores = iter(range(first, first + 2 * views * spacing, spacing))
 
     def next_score(tile: array) -> array:
         return mx.full(tile.shape, next(scores), dtype=mx.float32)
 
     actual = predict_logits(
-        next_score, np.zeros((1, 1, 1, 1), dtype=np.float32),
-        patch_size=(1, 1, 1), num_classes=1, mirroring_axes=axes,
+        next_score, np.zeros((1, 1, 1, 2), dtype=np.float32),
+        patch_size=(1, 1, 1), num_classes=1, mirroring_axes=axes, step_fraction=1,
     )
-    assert actual.item() == first + spacing * (views - 1) / 2
+    expected = first + spacing * (views - 1) / 2
+    np.testing.assert_array_equal(actual.ravel(), [expected, expected + spacing * views])
 
 
 @pytest.mark.metal
@@ -231,6 +258,38 @@ def test_native_2d_stack_preserves_independent_slice_bits(
     actual = average_fold_logits(
         [model], data, patch_size=patch_size, num_outputs=3,
         mirroring_axes=axes, accumulation=accumulation,
+    )
+    np.testing.assert_array_equal(
+        actual.astype(np.float32).view(np.uint32), expected.view(np.uint32),
+    )
+
+
+@pytest.mark.metal
+@pytest.mark.parametrize(("slices", "accumulation"), [(4, "nnunet-fp16"), (5, "float32")])
+def test_cardiac_stack_matches_independent_unfused_slices(slices: int, accumulation: str) -> None:
+    """Protect the 32x32 Winograd boundary, asymmetric crop and both partial groups."""
+    from nnunet_mlx.model.network import PlainConvUNet
+    from nnunet_mlx.prediction.inference import average_fold_logits
+
+    mx, _ = import_mlx()
+    mx.random.seed(342)
+    model = PlainConvUNet(PlainConvUNetSpec(
+        input_channels=2, num_classes=19, features=(32, 64, 128, 256, 512, 512, 512),
+        kernel_sizes=((3, 3),) * 7, strides=((1, 1),) + ((2, 2),) * 6,
+        encoder_convs=(2,) * 7, decoder_convs=(2,) * 6,
+    ))
+    data = np.random.default_rng(342).standard_normal((2, slices, 127, 199), dtype=np.float32)
+    # Training mode leaves bias and activation separate. The network has
+    # no dropout or running statistics and uses the same spatial reductions.
+    model.train()
+    expected = np.stack([
+        predict_logits(
+            model, plane, patch_size=(256, 256), num_classes=19, accumulation=accumulation,
+        ) for plane in np.moveaxis(data, 1, 0)
+    ], axis=1)
+    model.eval()
+    actual = average_fold_logits(
+        [model], data, patch_size=(256, 256), num_outputs=19, accumulation=accumulation,
     )
     np.testing.assert_array_equal(
         actual.astype(np.float32).view(np.uint32), expected.view(np.uint32),
@@ -365,6 +424,81 @@ def test_fp16_multitile_accumulation_matches_pinned_upstream(
     )
     assert actual.dtype == np.float32
     assert np.array_equal(actual, expected.astype(np.float32))
+
+
+@pytest.mark.metal
+@pytest.mark.parametrize(
+    ("depth", "accumulation", "axes"),
+    [(64, "float32", ()), (80, "nnunet-fp16", ()), (64, "float32", (2, 0, 1))],
+)
+def test_native_in_plane_tile_batch_matches_individual_volumes(
+    depth: int, accumulation: str, axes: tuple[int, ...],
+) -> None:
+    """Retain independent statistics and score order across tile and mirror batches."""
+    from nnunet_mlx.model.network import PlainConvUNet
+    from nnunet_mlx.prediction.sliding_window import predict_device_logits
+
+    mx, _ = import_mlx()
+    mx.random.seed(57)
+    spec = PlainConvUNetSpec(
+        input_channels=1, num_classes=3, features=(16, 32, 64, 128, 192),
+        kernel_sizes=((1, 3, 3),) + ((3, 3, 3),) * 4,
+        strides=((1, 1, 1), (2 if depth == 64 else 1, 2, 2)) + ((2, 2, 2),) * 3,
+        encoder_convs=(2,) * 5, decoder_convs=(2,) * 4,
+    )
+    model = PlainConvUNet(spec)
+    model.eval()
+    planes = depth if axes else depth * 3 - 19
+    image = np.random.default_rng(57).standard_normal((1, planes, 96, 96), dtype=np.float32)
+
+    def individual(tile: array) -> array:
+        return model(tile)
+
+    expected, actual = (
+        predict_device_logits(
+            predictor, image, patch_size=(depth, 96, 96), num_classes=3, accumulation=accumulation,
+            mirroring_axes=axes,
+        )
+        for predictor in (individual, model)
+    )
+    bits = np.uint16 if accumulation == "nnunet-fp16" else np.uint32
+    np.testing.assert_array_equal(
+        host_array(actual).view(bits), host_array(expected).view(bits),
+    )
+
+
+@pytest.mark.metal
+@pytest.mark.parametrize("patch", [(8, 8, 10), (6, 6, 10)])
+def test_ordered_head_preserves_half_rounding_across_wrapped_windows(
+    tiny_spec: PlainConvUNetSpec, patch: tuple[int, int, int],
+) -> None:
+    """Cover both channel grids, including a partial final row block and depth wrap."""
+    from nnunet_mlx.model.network import PlainConvUNet
+    from nnunet_mlx.prediction.arithmetic import apply_inference_arithmetic
+    from nnunet_mlx.prediction.sliding_window import predict_device_logits
+    from nnunet_mlx.prediction.source import TOTALSEGMENTATOR_CT_SOURCE_PROFILE
+
+    mx, _ = import_mlx()
+    mx.random.seed(37)
+    model = PlainConvUNet(replace(tiny_spec, features=(32, 64), num_classes=118))
+    model.eval()
+    apply_inference_arithmetic(
+        model, "source-fp32", source_profile=TOTALSEGMENTATOR_CT_SOURCE_PROFILE,
+    )
+    image = np.random.default_rng(37).standard_normal((1, 11, 10, 12), dtype=np.float32)
+
+    def full_logits(tile: array) -> array:
+        return model(tile)
+
+    reference, actual = (
+        predict_device_logits(
+            predictor, image, patch_size=patch, num_classes=118, accumulation="nnunet-fp16",
+        )
+        for predictor in (full_logits, model)
+    )
+    np.testing.assert_array_equal(
+        host_array(actual).view(np.uint16), host_array(reference).view(np.uint16),
+    )
 
 
 @pytest.mark.parametrize(

@@ -100,8 +100,8 @@ uint sg = simdgroup_index_in_threadgroup;
 uint qid = lane / 4;
 uint fm = (qid & 4) + ((lane / 2) % 4);
 uint fn = (qid & 2) * 2 + (lane % 2) * 2;
-uint row0 = threadgroup_position_in_grid.y * (WM * TM * 8) + sg * (TM * 8);
-uint col0 = threadgroup_position_in_grid.z * (TN * 8);
+uint row0 = (threadgroup_position_in_grid.y * WM + sg % WM) * (TM * 8);
+uint col0 = (threadgroup_position_in_grid.z * WN + sg / WM) * (TN * 8);
 uint rowbase[TM];
 bool rowok[TM];
 int3 origins[TM];
@@ -224,6 +224,9 @@ for (int chunk = 0; chunk < CHUNKS; ++chunk) {
         }
     }
 }
+"""
+
+_STORE = r"""
 #pragma unroll
 for (int i = 0; i < TM; ++i) {
     uint row = row0 + i * 8 + fm;
@@ -233,6 +236,34 @@ for (int i = 0; i < TM; ++i) {
         if (rowok[i] && (FULL_OUTPUT || oc < O)) result[row * O + oc] = acc[i][j].x;
         if (rowok[i] && (FULL_OUTPUT || oc + 1 < O)) result[row * O + oc + 1] = acc[i][j].y;
     }
+}
+"""
+
+# Match _add_weighted_tile: round the FP32 product before adding the old
+# half-precision sum. Contracting these operations changes some final scores.
+_WEIGHTED_STORE = r"""
+{
+#pragma clang fp contract(off)
+#pragma unroll
+for (int i = 0; i < TM; ++i) {
+    if (!rowok[i]) continue;
+    uint row = row0 + i * 8 + fm;
+    uint x = row % OW, y = (row / OW) % OH, z = row / (OW * OH);
+    uint plane = (z + origin[0]) % OD;
+    ulong voxel = (ulong(plane) * window_shape[1] + y + origin[1]) * window_shape[2]
+                  + x + origin[2];
+    float importance = gaussian[row];
+    #pragma unroll
+    for (int j = 0; j < TN; ++j) {
+        uint oc = col0 + j * 8 + fn;
+        if (oc >= O) continue;
+        ulong index = voxel * O + oc;
+        float2 previous = float2(window[index], window[index + 1]);
+        float2 updated = previous + acc[i][j] * importance;
+        result[row * O + oc] = half(updated.x);
+        result[row * O + oc + 1] = half(updated.y);
+    }
+}
 }
 """
 
@@ -338,17 +369,21 @@ def _pack_kernel() -> MetalKernel:
     )
 
 
-@lru_cache(maxsize=1)
-def _conv_kernel() -> MetalKernel:
-    """Build the register-blocked ordered convolution kernel."""
+@lru_cache(maxsize=2)
+def _conv_kernel(weighted: bool) -> MetalKernel:
+    """Share the ordered accumulation loop between both output formats."""
     import mlx.core as mx
 
+    inputs = ["values", "weights", "bias"]
+    if weighted:
+        inputs.extend(("window", "gaussian", "origin"))
     return cast(
         "MetalKernel",
         mx.fast.metal_kernel(
-            name="totalseg_padded_ordered_conv3d", input_names=["values", "weights", "bias"],
-            output_names=["result"], header=_CONV_HEADER,
-            source=_CONV_SOURCE, compile_options={"math_mode": "safe"},
+            name="totalseg_weighted_head" if weighted else "totalseg_padded_ordered_conv3d",
+            input_names=inputs, output_names=["result"], header=_CONV_HEADER,
+            source=_CONV_SOURCE + (_WEIGHTED_STORE if weighted else _STORE),
+            compile_options={"math_mode": "safe"},
         ),
     )
 
@@ -419,6 +454,7 @@ def ordered_conv3d_from_packed(
 def _ordered_convolution(
     values: array, weight: array, bias: array, stride: tuple[int, ...],
     padding: tuple[int, ...], channel_block: int,
+    *, blend: tuple[array, array, array] | None = None,
 ) -> array:
     """Pack weights and dispatch the kernel with stored or virtual padding."""
     import mlx.core as mx
@@ -445,23 +481,60 @@ def _ordered_convolution(
     row_fragments = 4 if positions > 512 else 2
     column_fragments = min(4, (outputs + 7) // 8)
     simdgroups = 4 if positions > 512 else 2
-    block_rows, block_columns = simdgroups * row_fragments * 8, column_fragments * 8
+    # For the weighted head, neighboring SIMD groups read and write adjacent
+    # classes of the same voxels. Each group still reduces K in the same order.
+    wm, wn = (1, simdgroups) if blend is not None else (simdgroups, 1)
+    block_rows, block_columns = wm * row_fragments * 8, wn * column_fragments * 8
     dimensions = dict(
         FULL_OUTPUT=outputs % block_columns == 0,
-        TM=row_fragments, TN=column_fragments, WM=simdgroups,
+        TM=row_fragments, TN=column_fragments, WM=wm, WN=wn,
         B=batch, DP=dp, HP=hp, WP=wp, C=channels, O=outputs, CB=block,
         VIRTUAL_PADDING=any(padding), PD=pd, PH=ph, PW=pw,
         KD=kd, KH=kh, KW=kw, SD=sd, SH=sh, SW=sw, OD=od, OH=oh, OW=ow,
     )
     grouped = mx.reshape(weight, (outputs, kd, kh, kw, channels // block, block))
     packed_weights = mx.reshape(mx.transpose(grouped, (4, 1, 2, 3, 5, 0)), (-1, outputs))
-    return _conv_kernel()(
-        inputs=[values, packed_weights, bias], template=list(dimensions.items()),
+    inputs = [values, packed_weights, bias]
+    if blend is not None:
+        inputs.extend(blend)
+    return _conv_kernel(blend is not None)(
+        inputs=inputs, template=list(dimensions.items()),
         grid=(
             32 * simdgroups,
             (positions + block_rows - 1) // block_rows,
             (outputs + block_columns - 1) // block_columns,
         ),
         threadgroup=(32 * simdgroups, 1, 1), output_shapes=[(batch, od, oh, ow, outputs)],
-        output_dtypes=[mx.float32],
+        output_dtypes=[mx.float32 if blend is None else mx.float16],
     )[0]
+
+
+def weighted_ordered_head(
+    features: array, weight: array, bias: array, window: array, gaussian: array,
+    origin: tuple[int, int, int],
+) -> array:
+    """Project one NDHWC tile into an FP16 ring update without storing FP32 logits.
+
+    The first origin coordinate is the physical plane in the ring. Only depth
+    wraps. Each lane writes two adjacent classes, so the head width must be even.
+    """
+    import mlx.core as mx
+
+    from nnunet_mlx.errors import ContractError
+
+    classes = weight.shape[0]
+    if (
+        features.ndim != 5 or features.shape[0] != 1 or features.dtype != mx.float32
+        or weight.shape != (classes, 1, 1, 1, features.shape[-1]) or classes % 2
+        or bias.shape != (classes,) or weight.dtype != mx.float32 or bias.dtype != mx.float32
+        or gaussian.shape != (*features.shape[1:4], 1) or gaussian.dtype != mx.float16
+        or window.ndim != 4 or window.dtype != mx.float16 or window.shape[-1] != classes
+        or window.shape[0] != features.shape[1] or not 0 <= origin[0] < window.shape[0]
+        or not 0 <= origin[1] <= window.shape[1] - features.shape[2]
+        or not 0 <= origin[2] <= window.shape[2] - features.shape[3]
+    ):
+        raise ContractError("ordered segmentation head and FP16 window geometry do not match")
+    return _ordered_convolution(
+        mx.transpose(features, (0, 4, 1, 2, 3)), weight, bias, (1, 1, 1), (0, 0, 0), 1,
+        blend=(window, gaussian, mx.array(origin, dtype=mx.uint32)),
+    )

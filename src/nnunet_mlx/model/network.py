@@ -22,17 +22,29 @@ from medmlx_core.nax_conv import (
     nax_eligible,
     pack_weight,
 )
-from medmlx_core.nax_dual_conv import nax_dual_conv3d
+from medmlx_core.nax_dual_conv import (
+    SKIP_SHAPES,
+    NaxActivation,
+    nax_add_projected_skip,
+    nax_conv3d_with_sums,
+    nax_dual_conv3d,
+    nax_skip_and_downsample,
+)
+from medmlx_core.runtime import tf32_active
 from medmlx_core.small_channel_conv import (
     small_channel_conv3d,
     small_channel_conv3d_eligible,
 )
 
 from nnunet_mlx.errors import ContractError
-from nnunet_mlx.kernels.metal_conv3d_32 import conv3d_32, conv3d_to_16
-from nnunet_mlx.kernels.metal_native_norm import instance_norm
-from nnunet_mlx.kernels.metal_residual_ops import avg_pool3d_2x2x2, unpack_conv_transpose_3d
-from nnunet_mlx.kernels.metal_single_channel_conv import single_channel_conv3d
+from nnunet_mlx.kernels.metal_conv3d_32 import bottleneck_conv3d, conv3d_32, conv3d_to_16
+from nnunet_mlx.kernels.metal_native_norm import instance_norm, instance_norm_parameters
+from nnunet_mlx.kernels.metal_residual_ops import (
+    avg_pool3d_2x2x2,
+    project_2x2x2,
+    unpack_conv_transpose_3d,
+)
+from nnunet_mlx.kernels.metal_single_channel_conv import single_channel_conv3d, stem_with_sums
 from nnunet_mlx.model.topology import PlainConvUNetSpec, ResidualEncoderUNetSpec, SpatialShape
 from nnunet_mlx.runtime import import_mlx
 
@@ -40,7 +52,7 @@ _, _nn = import_mlx()
 
 if TYPE_CHECKING:
     from mlx.core import Dtype, array
-    from mlx.nn import AvgPool2d, AvgPool3d, Conv3d
+    from mlx.nn import AvgPool2d, AvgPool3d, Conv2d, Conv3d
     from mlx.nn import Module as MlxModule
 else:
     MlxModule = _nn.Module
@@ -106,6 +118,7 @@ class SpatialInstanceNorm(MlxModule):
         values: array,
         *,
         input_bias: array | None = None,
+        raw_sums: array | None = None,
         residual: array | None = None,
         negative_slope: float | None = None,
     ) -> array:
@@ -131,7 +144,8 @@ class SpatialInstanceNorm(MlxModule):
             return normalized
         return instance_norm(
             values, getattr(self, "weight", None), getattr(self, "bias", None), self.eps,
-            input_bias=input_bias, residual=residual, negative_slope=negative_slope,
+            input_bias=input_bias, raw_sums=raw_sums, residual=residual,
+            negative_slope=negative_slope,
         )
 
     @property
@@ -184,6 +198,12 @@ def nonoverlapping_conv_transpose(
         and active_weight.dtype in (mx.float32, mx.float16)
         and (bias is None or bias.dtype == mx.float32)
     ):
+        if not fp16_compute and bias is not None and nax_available(mx) and not tf32_active():
+            direct = project_2x2x2(values, weight, bias)
+            if direct is not None:
+                if settle:
+                    mx.eval(direct)
+                return direct
         weight_t = mx.reshape(mx.transpose(active_weight, (1, 2, 3, 0, 4)), (-1, channels)).T
         projected = mx.matmul(mx.reshape(active_values, (-1, channels)), weight_t)
         result = unpack_conv_transpose_3d(
@@ -306,7 +326,7 @@ class ConvNorm(MlxModule):
     def _conv_norm(self, values: array | tuple[array, array]) -> array:
         """Convolve ``values`` (or a concatenated pair), normalize and optionally activate.
 
-        Native 3-D layers pass the convolution bias and LeakyReLU to the
+        Native 3-D layers and 2-D inference pass the convolution bias and LeakyReLU to the
         normalization kernels, which gives the same bits as separate operations.
         Layers whose convolution or normalization was replaced (ordered
         arithmetic) run each operation separately.
@@ -319,13 +339,27 @@ class ConvNorm(MlxModule):
             and type(norm) is SpatialInstanceNorm
             and not norm.differentiable
         ):
+            convolved, sums = _convolve_for_norm(conv, values, compute_fp16=self.compute_fp16)
             return norm.normalize(
-                _unbiased_convolution(conv, values, compute_fp16=self.compute_fp16),
+                convolved, raw_sums=sums,
                 input_bias=conv.bias if "bias" in conv else None,
                 negative_slope=negative_slope,
             )
         if isinstance(values, tuple):
             values = _mx().concatenate(values, axis=-1)
+        if (
+            type(conv) is _nn.Conv2d and not conv.training
+            and type(norm) is SpatialInstanceNorm and not norm.differentiable
+            and values.dtype == conv.weight.dtype == _mx().float32
+        ):
+            layer = cast("Conv2d", conv)
+            return norm.normalize(
+                _mx().conv2d(
+                    values, layer.weight, layer.stride, layer.padding, layer.dilation, layer.groups,
+                ),
+                input_bias=conv.bias if "bias" in conv else None,
+                negative_slope=negative_slope,
+            )
         normalized = cast(ArrayTransform, norm)(cast(ArrayTransform, conv)(values))
         if negative_slope is None:
             return normalized
@@ -346,10 +380,10 @@ class ConvNorm(MlxModule):
             and type(norm) is SpatialInstanceNorm
             and not norm.differentiable
         ):
-            convolved = _unbiased_convolution(conv, inputs.pop(), compute_fp16=self.compute_fp16)
+            convolved, sums = _convolve_for_norm(conv, inputs.pop(), compute_fp16=self.compute_fp16)
             mx.eval(convolved)
             result = norm.normalize(
-                convolved,
+                convolved, raw_sums=sums,
                 input_bias=conv.bias if "bias" in conv else None,
                 negative_slope=self._leaky_slope if self._activates else None,
             )
@@ -536,6 +570,33 @@ def _convolve_part_fp16(conv: Conv3d, values: array, weight: array) -> array:
     )
 
 
+def _convolve_for_norm(
+    conv: Conv3d, values: _LayerInput, *, compute_fp16: bool,
+) -> tuple[array, array | None]:
+    """Collect ordered sums while the 128³ convolution output is still in cache."""
+    x = values[0] if isinstance(values, tuple) else values
+    weight = conv.weight
+    if (
+        not compute_fp16 and not conv.training and "bias" in conv
+        and x.shape == (1, 128, 128, 128, 32) and x.dtype == _mx().float32
+        and conv.bias.shape == (32,) and conv.bias.dtype == x.dtype
+        and weight.shape == (32, 3, 3, 3, 64 if isinstance(values, tuple) else 32)
+        and (not isinstance(values, tuple) or (
+            values[1].shape == x.shape and values[1].dtype == x.dtype
+        ))
+        and _nax_applies(conv, x, weight)
+    ):
+        mx = _mx()
+        if isinstance(values, tuple):
+            packed = _split_packed_weight(weight, 0, 32)
+            skip = (values[1], _split_packed_weight(weight, 32, 64))
+        else:
+            packed = _PACKED_WEIGHT_CACHE.get(weight, layout="ndhwc", mx=mx)
+            skip = None
+        return nax_conv3d_with_sums(x, packed, conv.bias, skip=skip, mx=mx)
+    return _unbiased_convolution(conv, values, compute_fp16=compute_fp16), None
+
+
 def _unbiased_convolution(
     conv: Conv3d, values: array | tuple[array, array], *, compute_fp16: bool = False
 ) -> array:
@@ -544,7 +605,7 @@ def _unbiased_convolution(
     On Apple M5 GPUs, qualified 3x3x3 stride-1 layers dispatch through
     ``medmlx_core.nax_conv.nax_conv3d`` with cached packed weights. Decoder
     pairs at qualified 32- and 64-channel stages feed one dual-input kernel.
-    Other aligned pairs use two split NAX calls. One-channel FP32
+    Other aligned 3x3x3 pairs use two split NAX calls. One-channel 3x3x3 FP32
     stems stay on ``small_channel_conv3d`` (bit-identical to ``mx.conv3d``);
     2..4-channel FP32 stems use ``nax_conv3d`` on M5 and ``small_channel_conv3d``
     on M1--M4. Under ``fast-fp16``, 3-D layers with ``C_in > 1`` run in FP16 and
@@ -552,6 +613,17 @@ def _unbiased_convolution(
     """
     mx = _mx()
     weight = conv.weight
+    if (
+        not compute_fp16 and weight.shape[:4] == (16, 1, 3, 3)
+        and _in_plane_conv_applies(conv, values)
+    ):
+        if not isinstance(values, tuple) and values.shape[-1] == 1:
+            # The depth-one stem treats every plane independently. Restore
+            # the tile axis before computing per-volume normalization.
+            planes = mx.reshape(values, (-1, *values.shape[2:]))
+            result = mx.conv2d(planes, weight[:, 0], padding=1)
+            return mx.reshape(result, (*values.shape[:2], *result.shape[1:]))
+        return conv3d_to_16(values, weight)
     if not isinstance(values, tuple):
         if _single_channel_kernel_applies(conv, values):
             return single_channel_conv3d(values, weight)
@@ -649,6 +721,14 @@ def _convolve_part(conv: Conv3d, values: array, weight: array) -> array:
     if _conv3d_to_16_applies(conv, values, weight):
         return conv3d_to_16(values, weight)
     if (
+        conv.stride == (2, 2, 2) and not conv.training
+        and _all_ones(conv.padding) and _all_ones(conv.dilation) and nax_available(mx)
+        and not tf32_active()
+    ):
+        result = bottleneck_conv3d(values, weight)
+        if result is not None:
+            return result
+    if (
         values.shape in ((1, 48, 48, 48, 32), (1, 128, 128, 128, 32))
         and weight.shape == (32, 3, 3, 3, 32)
         and values.dtype == weight.dtype == mx.float32
@@ -658,6 +738,25 @@ def _convolve_part(conv: Conv3d, values: array, weight: array) -> array:
     ):
         return conv3d_32(values, weight)
     return mx.conv3d(values, weight, conv.stride, conv.padding, conv.dilation)
+
+
+def _in_plane_conv_applies(conv: Conv3d, values: _LayerInput) -> bool:
+    """Restrict 1x3x3 dispatch to the measured full-resolution FP32 layers."""
+    first = values[0] if isinstance(values, tuple) else values
+    if (
+        first.ndim != 5 or first.shape[1] not in (64, 80, 96)
+        or (first.shape[0] != 1 and (first.shape[0] != 4 or conv.training))
+        or first.shape[2:4] != (96, 96)
+        or first.dtype != _mx().float32 or conv.weight.dtype != first.dtype
+        or conv.padding != (0, 1, 1) or not _all_ones(conv.stride) or not _all_ones(conv.dilation)
+    ):
+        return False
+    if isinstance(values, tuple):
+        return (
+            first.shape[-1] == 16 and conv.weight.shape[-1] == 32
+            and values[1].shape == first.shape and values[1].dtype == first.dtype
+        )
+    return first.shape[-1] in (1, 16) and conv.weight.shape[-1] == first.shape[-1]
 
 
 def _conv3d_to_16_applies(conv: Conv3d, values: array, weight: array) -> bool:
@@ -733,6 +832,97 @@ class ConvNormAct(ConvNorm):
 
     _activates = True
 
+    def normalize_convolution(self, values: array, sums: array | None = None) -> array:
+        """Apply the bias and activation once after an early or split convolution."""
+        return self.norm.normalize(
+            values, raw_sums=sums, input_bias=self.conv.bias, negative_slope=self._leaky_slope,
+        )
+
+    def skip_convolution(self, parts: tuple[array, array]) -> tuple[array, array | None]:
+        """Convolve the upsampled features and add the encoder's projected skip."""
+        x, skip = parts
+        c = x.shape[-1]
+        mx = _mx()
+        packed = _split_packed_weight(self.conv.weight, 0, c)
+        if c == 128:
+            left = nax_conv3d(x, packed, _zero_bias(c, mx.float32), layout="ndhwc", mx=mx)
+            return left + skip, None
+        return nax_add_projected_skip(
+            x, packed, skip, mx=mx, shift=self.conv.bias if c == 32 else None,
+        )
+
+    def add_skip(self, parts: tuple[array, array]) -> array:
+        """Normalize the sum of the two decoder contributions."""
+        return self.normalize_convolution(*self.skip_convolution(parts))
+
+    def feed_next(
+        self, values: array, sums: array | None, following: ConvNormAct, head: Conv3d | None,
+    ) -> array:
+        """Normalize in the following convolution's input registers at 128³."""
+        mx = _mx()
+        norm = self.norm
+        mean, scale, bias = instance_norm_parameters(
+            values, getattr(norm, "weight", None), getattr(norm, "bias", None), norm.eps,
+            input_bias=self.conv.bias, raw_sums=sums,
+        )
+        slope = mx.array([self._leaky_slope], dtype=mx.float32)
+        activation = NaxActivation(mean, scale, bias, self.conv.bias, slope)
+        conv = following.conv
+        packed = _PACKED_WEIGHT_CACHE.get(conv.weight, layout="ndhwc", mx=mx)
+        result, raw = nax_conv3d_with_sums(
+            values, packed, conv.bias, activation=activation, reuse_rows=head is None, mx=mx,
+        )
+        if head is None:
+            return following.normalize_convolution(result, raw)
+        return following.project_convolution(result, raw, head)
+
+    def project_convolution(self, values: array, sums: array, head: Conv3d) -> array:
+        """Apply the three-class head in the normalization output kernel."""
+        norm = self.norm
+        return instance_norm(
+            values, getattr(norm, "weight", None), getattr(norm, "bias", None), norm.eps,
+            input_bias=self.conv.bias, raw_sums=sums, negative_slope=self._leaky_slope,
+            projection=(head.weight, head.bias),
+        )
+
+    def project(self, features: array, head: Conv3d) -> array:
+        """Fuse activation and a qualified head when the last convolution supplies sums."""
+        conv, norm = self.conv, self.norm
+        if (
+            isinstance(conv, _nn.Conv3d) and type(norm) is SpatialInstanceNorm
+            and not norm.differentiable and not self.compute_fp16
+        ):
+            values, sums = _convolve_for_norm(conv, features, compute_fp16=False)
+            if sums is not None:
+                return self.project_convolution(values, sums, head)
+            activated = norm.normalize(
+                values, input_bias=conv.bias if "bias" in conv else None,
+                negative_slope=self._leaky_slope,
+            )
+        else:
+            activated = self(features)
+        return _apply_segmentation_head(self, head, activated)
+
+
+def _native_block(layer: ConvNormAct) -> bool:
+    """Require unmodified native FP32 inference arithmetic for cross-layer kernels."""
+    return (
+        type(layer) is ConvNormAct and not layer.training and not layer.compute_fp16
+        and type(layer.norm) is SpatialInstanceNorm and not layer.norm.differentiable
+        and type(layer.conv) is _nn.Conv3d and not layer.conv.training
+        and layer.conv.weight.dtype == _mx().float32 and "bias" in layer.conv
+        and layer.conv.bias.dtype == _mx().float32
+        and layer.conv.bias.shape == (layer.conv.weight.shape[0],)
+    )
+
+
+def _can_feed_next(layer: ConvNormAct, x: array) -> bool:
+    """Require a 32-to-32 NAX convolution at the input's spatial resolution."""
+    return (
+        _native_block(layer) and layer.conv.weight.shape == (32, 3, 3, 3, 32)
+        and _nax_applies(cast("Conv3d", layer.conv), x, layer.conv.weight, in_channels=32)
+    )
+
 
 class StackedConvs(MlxModule):
     """``count`` ``ConvNormAct`` blocks; only the first applies ``initial_stride``."""
@@ -765,24 +955,65 @@ class StackedConvs(MlxModule):
 
     def __call__(self, values: array) -> array:
         """Apply the configured convolution blocks in order."""
-        for index in range(self._count):
-            values = getattr(self, f"block{index}")(values)
+        return self._remaining(self._block(0)(values))
+
+    def _remaining(self, values: array) -> array:
+        for index in range(1, self._count):
+            values = self._block(index)(values)
         return values
 
-    def concatenated(self, parts: tuple[array, array]) -> array:
-        """Apply the blocks to the channel concatenation of ``parts``.
+    def stem(self, x: array) -> array:
+        """Fuse the two full-resolution encoder blocks on a single-channel tile."""
+        if self._count == 2 and x.shape == (1, 128, 128, 128, 1) and not tf32_active():
+            first, last = self._block(0), self._block(1)
+            if (
+                _native_block(first) and first.conv.weight.shape[0] == 32
+                and _single_channel_kernel_applies(cast("Conv3d", first.conv), x)
+                and _can_feed_next(last, x)
+            ):
+                values, sums = stem_with_sums(x, first.conv.weight, first.conv.bias)
+                return first.feed_next(values, sums, last, None)
+        return self(x)
 
-        A first block replaced by an inference-arithmetic subclass receives the
-        concatenated tensor through its own ``__call__``.
-        """
+    def downsample_with_skip(
+        self, x: array, decoder: MlxModule, upsample: MlxModule,
+    ) -> tuple[array, array] | None:
+        """Run the stride-two stage while projecting its input for the matching decoder."""
+        if (
+            x.shape not in SKIP_SHAPES or x.dtype != _mx().float32 or tf32_active()
+            or type(decoder) is not StackedConvs
+            or type(upsample) is not NonOverlappingConvTranspose3d
+            or upsample.compute_fp16 or upsample.weight.dtype != x.dtype
+            or upsample.weight.shape != (x.shape[-1], 2, 2, 2, 2 * x.shape[-1])
+        ):
+            return None
+        first, merge = self._block(0), decoder._block(0)
+        if not _native_block(first) or not _native_block(merge):
+            return None
+        c = x.shape[-1]
+        down, join = first.conv, cast("Conv3d", merge.conv)
+        if (
+            down.weight.shape != (2 * c, 3, 3, 3, c) or down.stride != (2, 2, 2)
+            or not _all_ones(down.padding) or not _all_ones(down.dilation)
+            or join.weight.shape != (c, 3, 3, 3, 2 * c) or not _nax_applies(join, x, join.weight)
+        ):
+            return None
+        packed = _split_packed_weight(join.weight, c, 2 * c)
+        skip, values = nax_skip_and_downsample(x, packed, down.weight, mx=_mx())
+        return self._remaining(first.normalize_convolution(values)), skip
+
+    def concatenated(self, parts: tuple[array, array]) -> array:
+        """Apply the blocks to the channel concatenation of both inputs."""
         first = self._block(0)
         if type(first) is ConvNormAct:
             values = first.concatenated(parts)
         else:
             values = first(_mx().concatenate(parts, axis=-1))
-        for index in range(1, self._count):
-            values = self._block(index)(values)
-        return values
+        return self._remaining(values)
+
+    def with_projected_skip(self, parts: tuple[array, array]) -> array:
+        """Consume a skip projected during downsampling."""
+        return self._remaining(self._block(0).add_skip(parts))
 
     def settled(self, inputs: list[_LayerInput]) -> array:
         """Apply the blocks to the only entry of ``inputs``, evaluating each in turn.
@@ -798,6 +1029,31 @@ class StackedConvs(MlxModule):
     def _block(self, index: int) -> ConvNormAct:
         """Return the convolution block at ``index``."""
         return getattr(self, f"block{index}")
+
+    def projected(
+        self, parts: tuple[array, array], head: MlxModule, *, precomputed: bool = False,
+    ) -> array | None:
+        """Skip the final 256 MiB feature volume on the native three-class decoder."""
+        if self._count != 2 or self.training or type(head) is not _nn.Conv3d:
+            return None
+        first, last = self._block(0), self._block(1)
+        if type(first) is not ConvNormAct or type(last) is not ConvNormAct:
+            return None
+        mx = _mx()
+        if (
+            last.training or head.training
+            or parts[0].shape != (1, 128, 128, 128, 32) or parts[1].shape != parts[0].shape
+            or parts[0].dtype != mx.float32 or parts[1].dtype != mx.float32
+            or not _pointwise_head(head) or head.weight.shape != (3, 1, 1, 1, 32)
+            or "bias" not in head or head.bias.dtype != mx.float32 or head.bias.shape != (3,)
+            or tf32_active()
+        ):
+            return None
+        if precomputed and _can_feed_next(last, parts[0]):
+            values, sums = first.skip_convolution(parts)
+            return first.feed_next(values, sums, last, head)
+        features = first.add_skip(parts) if precomputed else first.concatenated(parts)
+        return last.project(features, head)
 
 
 class PlainConvUNet(MlxModule):
@@ -839,22 +1095,62 @@ class PlainConvUNet(MlxModule):
 
     def __call__(self, values: array) -> array:
         """Encode channels-last inputs and decode the highest-resolution logits."""
-        materialize = not bool(getattr(self, "training", True)) and self.spec.spatial_dims == 3
+        materialize = not self.training and self.spec.spatial_dims == 3
+        return self._forward(values, head=self.segmentation_head(), materialize=materialize)
+
+    def lazy_logits(self, values: array) -> array:
+        """Build the complete graph without evaluating stages during MLX compilation."""
+        return self._forward(values, head=self.segmentation_head(), materialize=False)
+
+    def segmentation_head(self) -> MlxModule:
+        """Return the projection applied to the finest decoder features."""
+        return cast("MlxModule", getattr(self, f"seg{self._decoders - 1}"))
+
+    def decoder_features(self, values: array, *, materialize: bool = False) -> array:
+        """Run up to the projection, optionally bounding the tiled inference graph."""
+        return self._forward(values, head=None, materialize=materialize)
+
+    def _forward(
+        self, values: array, *, head: MlxModule | None, materialize: bool,
+    ) -> array:
+        """Run the encoder and decoder, optionally including the final projection."""
         recompute = self.activation_checkpointing if self.training else 0
         skips: list[array] = []
+        early = (
+            (head is not None or not materialize)
+            and not self.training and self.inference_precision == "fast-fp32"
+        )
+        projected: set[int] = set()
         hidden = values
         for index in range(self._stages):
             stage = cast(MlxModule, getattr(self, f"enc{index}"))
-            hidden = _run_stage(stage, hidden, recompute=index < recompute)
-            if materialize and hidden.nbytes >= _PLAIN_SETTLE_BYTES:
-                _mx().eval(hidden)
+            pair = None
+            if early and index and type(stage) is StackedConvs:
+                target = self._decoders - index
+                pair = stage.downsample_with_skip(
+                    hidden, getattr(self, f"dec{target}"), getattr(self, f"up{target}"),
+                )
+            if early and index == 0 and type(stage) is StackedConvs:
+                hidden = stage.stem(hidden)
+            elif pair is None:
+                hidden = _run_stage(stage, hidden, recompute=index < recompute)
+            else:
+                hidden, skips[-1] = pair
+                projected.add(self._decoders - index)
+                del pair
             skips.append(hidden)
+            if materialize and (
+                hidden.nbytes >= _PLAIN_SETTLE_BYTES or (head is None and index == 0)
+            ):
+                _mx().eval(hidden)
         return _decode(
             self,
             skips,
             self._decoders,
-            materialize=materialize,
+            head=head,
+            projected_skips=projected,
             settle_bytes=_PLAIN_SETTLE_BYTES,
+            materialize=materialize,
             recompute=recompute,
         )
 
@@ -1154,7 +1450,7 @@ class ResidualEncoderUNet(MlxModule):
             else:
                 hidden = _run_stage(stage, hidden, recompute=index < recompute)
             skips.append(hidden)
-        return _decode(
+        features = _decode(
             self,
             skips,
             self._decoders,
@@ -1162,6 +1458,7 @@ class ResidualEncoderUNet(MlxModule):
             materialize=materialize,
             recompute=recompute,
         )
+        return _apply_segmentation_head(self, getattr(self, f"seg{self._decoders - 1}"), features)
 
     def final_upsample(self) -> MlxModule:
         """Return the final decoder upsample module."""
@@ -1208,7 +1505,7 @@ def _build_decoder(owner: MlxModule, spec: NetworkSpec) -> int:
     """Attach ``up``/``dec``/``seg`` modules per decoder stage to ``owner``; return the count."""
     # A segmentation head is created for every decoder stage so that upstream
     # checkpoints (which store all ``seg_layers``) load with ``strict=True``;
-    # ``_decode`` applies only the last one.
+    # only the finest head contributes to the returned logits.
     segmentation_conv = _convolution(spec.spatial_dims)
     for decoder_index in range(len(spec.features) - 1):
         source_index = len(spec.features) - 1 - decoder_index
@@ -1275,12 +1572,14 @@ def _decode(
     skips: list[array],
     decoders: int,
     *,
+    head: MlxModule | None = None,
+    projected_skips: set[int] | None = None,
     final_upsample: ArrayTransform | None = None,
     materialize: bool = False,
     settle_bytes: int = _SETTLE_BYTES,
     recompute: int = 0,
 ) -> array:
-    """Pop encoder ``skips`` from deepest to shallowest and return the final head.
+    """Pop encoder ``skips`` from deepest to shallowest and optionally project the finest features.
 
     ``final_upsample`` optionally replaces the last stage's upsample module, and
     ``materialize`` evaluates each stage to bound the Metal graph size.
@@ -1296,14 +1595,20 @@ def _decode(
         )
         skip = skips.pop()
         decoder = getattr(owner, f"dec{index}")
+        # A projected skip already contains its convolution. Only raw skips
+        # can enter the settled concatenation path.
+        early = projected_skips is not None and index in projected_skips
         # Inference arithmetic may fuse upsampling, concatenation and padding.
         fused = getattr(decoder, "upsample_concat", None)
         if fused is not None and upsample is not final_upsample:
-            hidden = fused(upsample, hidden, skip)
+            hidden = fused(upsample, hidden, skip, settle=materialize and index == decoders - 1)
             del skip
             if materialize and hidden.nbytes >= settle_bytes:
                 _mx().eval(hidden)
-        elif materialize and skip.nbytes >= settle_bytes and type(decoder) is StackedConvs:
+        elif (
+            materialize and not early and skip.nbytes >= settle_bytes
+            and type(decoder) is StackedConvs
+        ):
             # Drain smaller decoder stages first, then finish the upsample and
             # each decoder layer before the next allocates.
             _mx().eval(hidden)
@@ -1319,7 +1624,11 @@ def _decode(
         else:
             hidden = _match_spatial(upsample(hidden), skip)
             if type(decoder) is StackedConvs:
-                forward = decoder.concatenated
+                if head is not None and index == decoders - 1 and not owner.training:
+                    logits = decoder.projected((hidden, skip), head, precomputed=early)
+                    if logits is not None:
+                        return logits
+                forward = decoder.with_projected_skip if early else decoder.concatenated
                 if index >= decoders - recompute:
                     forward = _checkpoint(decoder, forward)
                 hidden = forward((hidden, skip))
@@ -1330,7 +1639,7 @@ def _decode(
                 _mx().eval(hidden)
         if index < decoders - 1:
             _eval_stage(hidden, enabled=materialize)
-    return _apply_segmentation_head(owner, getattr(owner, f"seg{decoders - 1}"), hidden)
+    return hidden if head is None else _apply_segmentation_head(owner, head, hidden)
 
 
 @lru_cache(maxsize=2)
@@ -1349,6 +1658,14 @@ def _pointwise_matmul(*, has_bias: bool) -> Callable[..., array]:
     return mx.compile(forward_unbiased, shapeless=True)
 
 
+def _pointwise_head(head: Conv3d) -> bool:
+    """Identify an FP32 projection that preserves spatial indices."""
+    return (
+        head.weight.dtype == _mx().float32 and tuple(head.weight.shape[1:4]) == (1, 1, 1)
+        and _all_ones(head.stride) and head.padding == (0, 0, 0) and _all_ones(head.dilation)
+    )
+
+
 def _apply_segmentation_head(owner: MlxModule, head: MlxModule, values: array) -> array:
     """Apply the final 1x1x1 head via compiled matmul+bias during 3-D inference."""
     mx = _mx()
@@ -1357,11 +1674,7 @@ def _apply_segmentation_head(owner: MlxModule, head: MlxModule, values: array) -
         and type(head) is _nn.Conv3d
         and values.ndim == 5
         and values.dtype == mx.float32
-        and head.weight.dtype == mx.float32
-        and tuple(head.weight.shape[1:4]) == (1, 1, 1)
-        and _all_ones(head.stride)
-        and head.padding == (0, 0, 0)
-        and _all_ones(head.dilation)
+        and _pointwise_head(head)
     ):
         c_out, _, _, _, c_in = head.weight.shape
         weight_t = mx.reshape(head.weight, (int(c_out), int(c_in))).T

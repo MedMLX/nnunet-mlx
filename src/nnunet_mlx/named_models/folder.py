@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from typing import Literal
+from typing import Literal, cast
 
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.files import PathLike
@@ -18,6 +18,7 @@ MODEL = {
     "task": "segmentation",
     "readiness": READINESS,
     "run": "nnunet_mlx.named_models.folder:run",
+    "validate_arguments": "nnunet_mlx.named_models.folder:validate_arguments",
     "cohort": "nnunet_mlx.named_models.folder:load_model",
     "train": "nnunet_mlx.named_models.folder:train",
     "requires_weights": True,
@@ -26,6 +27,11 @@ MODEL = {
         "Segment a single- or multi-channel volume using a local native MLX or v1 "
         "SafeTensors nnU-Net model folder, or train a new model on Apple Silicon."
     ),
+    "example_arguments": {
+        "image_path": "scan.nii.gz",
+        "weights_path": "nnunet_model",
+        "output_dir": "nnunet_out",
+    },
 }
 
 
@@ -35,8 +41,21 @@ def _resolve_images(
     if image_path is not None and image_paths is None:
         return [image_path], "image_path"
     if image_paths is not None and image_path is None:
+        if (
+            not isinstance(cast(object, image_paths), Sequence)
+            or isinstance(image_paths, (str, bytes))
+            or not image_paths
+        ):
+            raise InvalidInputError("image_paths must be a non-empty sequence of paths")
         return image_paths, "image_paths.0"
     raise InvalidInputError("Give exactly one of image_path and image_paths")
+
+
+def validate_arguments(
+    *, image_path: PathLike | None, image_paths: Sequence[PathLike] | None, **_: object
+) -> None:
+    """Check the channel input choice before weights or images are opened."""
+    _resolve_images(image_path, image_paths)
 
 
 def run(

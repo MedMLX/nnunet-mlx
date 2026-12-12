@@ -165,6 +165,8 @@ class ModelFolderPredictor:
     Args:
         bundle: Loaded model folder (see ``load_model_bundle``).
         step_fraction: Sliding-window stride as a fraction of the patch size, in (0, 1].
+        patch_size: Optional provider-validated inference tile in plans axis order.
+            Defaults to the configured patch.
         compile_models: Compile models inside the supported compilation envelope
             (``fast-fp32`` arithmetic only). Off by default: the fused native kernels
             make compiled forwards no faster. Ordered ``source-fp32`` arithmetic
@@ -182,6 +184,7 @@ class ModelFolderPredictor:
         bundle: ModelBundle,
         *,
         step_fraction: float = 0.5,
+        patch_size: tuple[int, ...] | None = None,
         compile_models: bool = False,
         accumulation: str = "float32",
     ) -> None:
@@ -199,7 +202,7 @@ class ModelFolderPredictor:
         )
         self.predictor = ArrayPredictor(
             models,
-            patch_size=bundle.plans.configuration.patch_size,
+            patch_size=bundle.plans.configuration.patch_size if patch_size is None else patch_size,
             num_outputs=bundle.semantics.output_channels,
             mirroring_axes=bundle.mirroring_axes,
             regions_class_order=bundle.semantics.regions_class_order,
@@ -361,7 +364,7 @@ class ModelFolderPredictor:
             logits_path.parent.mkdir(parents=True, exist_ok=True)
             with logits_path.open("wb") as stream:
                 np.save(stream, inference)
-        patch = tuple(self.bundle.plans.configuration.patch_size)
+        patch = self.predictor.patch_size
         padded = tuple(
             max(size, tile)
             for size, tile in zip(
@@ -750,6 +753,8 @@ class ModelFolderPredictor:
             "previous_stage": (None if previous_stage_file is None else str(previous_stage_file)),
             "configuration": self.bundle.plans.configuration.name,
             "resolved_configuration": self.bundle.plans.configuration.raw,
+            **({"patch_size": list(self.predictor.patch_size)}
+               if self.predictor.patch_size != self.bundle.plans.configuration.patch_size else {}),
             # Global plan fields preprocessing and restoration actually consume.
             "preprocessing": {
                 "transpose_forward": list(self.bundle.plans.transpose_forward),

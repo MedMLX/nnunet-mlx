@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Literal, cast, overload
 
 import numpy as np
 import numpy.typing as npt
+from medmlx_core.postprocess import binary_mask_slices
 
 from nnunet_mlx.contracts import parse_number as _number
 from nnunet_mlx.data.resampling import (
@@ -168,14 +169,8 @@ def preprocess_raw_case(
 
 def mask_bounds(mask: npt.NDArray[np.bool_]) -> tuple[tuple[int, int], ...] | None:
     """Return half-open bounds of the selected voxels, or None for an empty mask."""
-    bounds: list[tuple[int, int]] = []
-    for axis in range(mask.ndim):
-        others = tuple(other for other in range(mask.ndim) if other != axis)
-        occupied = np.flatnonzero(np.any(mask, axis=others))
-        if not occupied.size:
-            return None
-        bounds.append((int(occupied[0]), int(occupied[-1]) + 1))
-    return tuple(bounds) if bounds or bool(mask) else None
+    box = binary_mask_slices(mask)
+    return None if box is None else tuple((s.start, s.stop) for s in box)
 
 
 def crop_to_nonzero(

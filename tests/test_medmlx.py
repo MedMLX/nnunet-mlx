@@ -21,6 +21,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.outputs import validate_outputs
+from medmlx_core.testing import MaskFixture, assert_provider_outputs
 from nnunet_reference.fixture_types import RunnerFixture, UpstreamRecording
 from nnunet_reference.oracle.network import real_image_input
 from nnunet_reference.runner_network import build_network
@@ -156,6 +157,31 @@ def case(
     return folder, source
 
 
+def test_liver_memory_estimate_depends_on_tile_precision_and_image_extent() -> None:
+    arguments: dict[str, object] = {"patch_size": 64, "precision": "fast-fp32",
+                                    "weights_path": None, "use_mirroring": False}
+
+    def predict(*, width: int = 512, device: str = "Apple M5 Max") -> int | None:
+        return liver.estimate_peak_bytes(
+            arguments=arguments, device={"device_name": device},
+            images=[{"parameter": "image_path", "shape": [width, 512, 99],
+                     "spacing_mm": [0.86, 0.86, 2.5]}],
+        )
+
+    first = predict()
+    smaller = predict(width=256)
+    assert first is not None and smaller is not None and first > smaller
+    arguments["patch_size"] = 128
+    larger = predict()
+    assert larger is not None and larger > first
+    arguments["precision"] = "fast-fp16"
+    half = predict()
+    assert half is not None and half < larger
+    assert predict(device="another GPU") is None
+    arguments["weights_path"] = "custom-model"
+    assert predict() is None
+
+
 def test_liver_runner_writes_label_map_on_the_input_grid(
     tmp_path: Path,
     case: tuple[Path, Path],
@@ -170,7 +196,9 @@ def test_liver_runner_writes_label_map_on_the_input_grid(
     mask_path = (output / "mask.nii.gz").resolve()
     assert result["outputs"] == {"mask": mask_path.as_posix()}
     assert result["artifacts"]["mask"].get("grid_of") == "image_path"
-    paths, artifacts = validate_outputs(result)
+    paths, artifacts = assert_provider_outputs(result, roles={"mask"}, masks={
+        "mask": MaskFixture(source, {0: "background", 1: "tumor"}, "image_path"),
+    })
     assert list(paths) == list(artifacts) == ["mask"]
     assert artifacts["mask"]["kind"] in {"binary_mask", "label_map"}
     assert sorted(path.name for path in output.iterdir()) == ["mask.complete.json", "mask.nii.gz"]
@@ -760,8 +788,65 @@ def test_siam_runner_predicts_in_canonical_order_and_restores_the_input_grid(
     assert mask.shape == (10, 9, 7)
     assert np.allclose(mask.affine, affine, rtol=0, atol=1e-6)
     assert result["details"]["folds"] == [1] and result["details"]["mirroring_axes"] == []
+    assert result["details"]["precision"] == "fast-fp32"
     restored = nib.as_closest_canonical(mask)
     assert np.array_equal(restored.dataobj, nib.load(expected["outputs"]["mask"]).dataobj)
+
+
+def test_siam_runner_forwards_precision_and_rejects_unknown_value(
+    tmp_path: Path,
+    siam_model: Path,
+) -> None:
+    """Forward opt-in precision through both RAS and reoriented SIAM paths and validate early."""
+    from nnunet_mlx.prediction.source import SIAM_SOURCE_PROFILE
+
+    data = real_image_input((10, 9, 7), 1)[0]
+    ras_affine = np.array(
+        [[1.0, 0.0, 0.0, -12.0], [0.0, 1.0, 0.0, -8.0], [0.0, 0.0, 1.0, -3.0], [0, 0, 0, 1]]
+    )
+    ras_source = tmp_path / "ras.nii.gz"
+    nib.save(nib.Nifti1Image(data, ras_affine), ras_source)
+
+    pil_affine = np.array([[0.0, 0.0, -1.0, 4.0], [-1.0, 0.0, 0.0, 6.0],
+                           [0.0, -1.0, 0.0, 2.0], [0.0, 0.0, 0.0, 1.0]])
+    pil_source = tmp_path / "pil.nii.gz"
+    nib.save(nib.Nifti1Image(data, pil_affine), pil_source)
+    canonical_path = tmp_path / "canonical.nii.gz"
+    nib.save(nib.as_closest_canonical(nib.load(pil_source)), canonical_path)
+
+    with pytest.raises(InvalidInputError, match="unsupported precision"):
+        siam.run(
+            image_path=str(ras_source), output_dir=str(tmp_path / "bad"),
+            weights_path=str(tmp_path / "missing"), precision="bf16",
+        )
+
+    ras_result = siam.run(
+        image_path=str(ras_source), output_dir=str(tmp_path / "ras_fp16"),
+        weights_path=str(siam_model), fold=1, precision="fast-fp16",
+    )
+    ras_expected = medmlx.run(
+        weights_path=str(siam_model), image_paths=[str(ras_source)],
+        output_dir=str(tmp_path / "ras_expected"), folds=[1],
+        source_profile=SIAM_SOURCE_PROFILE, precision="fast-fp16", use_mirroring=False,
+    )
+    assert ras_result["details"]["precision"] == "fast-fp16"
+    assert np.array_equal(
+        nib.load(ras_result["outputs"]["mask"]).dataobj,
+        nib.load(ras_expected["outputs"]["mask"]).dataobj,
+    )
+
+    pil_result = siam.run(
+        image_path=str(pil_source), output_dir=str(tmp_path / "pil_fp16"),
+        weights_path=str(siam_model), fold=1, precision="fast-fp16",
+    )
+    pil_expected = medmlx.run(
+        weights_path=str(siam_model), image_paths=[str(canonical_path)],
+        output_dir=str(tmp_path / "pil_expected"), folds=[1],
+        source_profile=SIAM_SOURCE_PROFILE, precision="fast-fp16", use_mirroring=False,
+    )
+    assert pil_result["details"]["precision"] == "fast-fp16"
+    restored = nib.as_closest_canonical(nib.load(pil_result["outputs"]["mask"]))
+    assert np.array_equal(restored.dataobj, nib.load(pil_expected["outputs"]["mask"]).dataobj)
 
 
 @pytest.mark.parametrize("overwrite", [False, True])

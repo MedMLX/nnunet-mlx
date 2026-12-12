@@ -259,7 +259,7 @@ class AffinePaddedPair(StackedConvs):
         return self._finish(self.block0.conv(values))
 
     def upsample_concat(
-        self, upsample: MlxModule, values: array, skip: array,
+        self, upsample: MlxModule, values: array, skip: array, *, settle: bool = False,
     ) -> array:
         """Run ``self(concat(upsample(values), skip))`` without the shuffled copies.
 
@@ -281,6 +281,8 @@ class AffinePaddedPair(StackedConvs):
         if skip.shape[1:4] != expected or skip.shape[0] != values.shape[0]:
             raise ContractError("fused upsampling requires the skip at the upsampled shape")
         mx, _ = import_mlx()
+        if settle:
+            mx.eval(values)
         channels = values.shape[-1]
         projected = mx.matmul(
             mx.reshape(values, (-1, channels)),
@@ -290,7 +292,13 @@ class AffinePaddedPair(StackedConvs):
             projected, upsample.bias, skip, kernel,
             cast("tuple[int, int, int]", first_conv.padding),
         )
-        return self._finish(first_conv.from_packed(packed))
+        convolved = first_conv.from_packed(packed)
+        if settle:
+            # Release the full-resolution projection and packed halo before
+            # the second convolution allocates its own padded input.
+            del packed, projected
+            mx.eval(convolved)
+        return self._finish(convolved)
 
     def _finish(self, values: array) -> array:
         """Normalize the first block's conv output, then run the second block.

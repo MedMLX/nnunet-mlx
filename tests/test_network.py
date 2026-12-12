@@ -1,4 +1,4 @@
-"""Residual upsampling compared with the pinned Torch transpose convolution."""
+"""Numerical and memory contracts for native U-Net layers."""
 
 from __future__ import annotations
 
@@ -14,11 +14,145 @@ from hypothesis import strategies as st
 from nnunet_reference.arrays import host_array
 
 from nnunet_mlx.errors import ContractError
-from nnunet_mlx.model.topology import ResidualEncoderUNetSpec
+from nnunet_mlx.model.topology import PlainConvUNetSpec, ResidualEncoderUNetSpec
 from nnunet_mlx.runtime import import_mlx
 
 if TYPE_CHECKING:
     from mlx.core import array
+    from mlx.nn import Conv3d
+
+
+@pytest.mark.metal
+def test_decoder_normalization_reuses_ordered_sums(tiny_spec: PlainConvUNetSpec) -> None:
+    """Compare ordinary and settled inference with a separately normalized decoder."""
+    from medmlx_core.nax_conv import nax_available, pack_weight
+    from medmlx_core.nax_dual_conv import nax_dual_conv3d
+
+    from nnunet_mlx.model.network import ConvNormAct
+
+    mx, _ = import_mlx()
+    if not nax_available(mx):
+        pytest.skip("M5 NAX required")
+    rng = np.random.default_rng(287)
+    layer = ConvNormAct(64, 32, kernel_size=(3, 3, 3), stride=(1, 1, 1), spec=tiny_spec)
+    layer.eval()
+    layer.conv.bias = mx.array(rng.standard_normal(32, dtype=np.float32))
+    shape = (1, 128, 128, 128, 32)
+    pair = (
+        mx.array(rng.standard_normal(shape, dtype=np.float32)),
+        mx.array(rng.standard_normal(shape, dtype=np.float32)),
+    )
+    left = pack_weight(layer.conv.weight[..., :32], mx, layout="ndhwc")
+    right = pack_weight(layer.conv.weight[..., 32:], mx, layout="ndhwc")
+    expected = layer.norm.normalize(
+        nax_dual_conv3d(*pair, left, right, compute_fp16=False, mx=mx), input_bias=layer.conv.bias,
+        negative_slope=tiny_spec.leaky_slope,
+    )
+    reference = host_array(expected).view(np.uint32)
+    for result in (layer.concatenated(pair), layer.settled([pair])):
+        np.testing.assert_array_equal(host_array(result).view(np.uint32), reference)
+
+
+@pytest.mark.metal
+def test_decoder_head_matches_separate_feature_projection(
+    tiny_spec: PlainConvUNetSpec, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Compare logits with all three output columns projected from materialized features."""
+    from medmlx_core.nax_conv import nax_available
+    from medmlx_core.runtime import tf32_active
+
+    from nnunet_mlx.model import network
+    from nnunet_mlx.model.network import PlainConvUNet
+
+    mx, nn = import_mlx()
+    if not nax_available(mx) or tf32_active():
+        pytest.skip("M5 FP32 matrix products required")
+    mx.random.seed(275)
+    model = PlainConvUNet(replace(tiny_spec, features=(32, 64)))
+    model.eval()
+    data = mx.random.normal((1, 128, 128, 128, 1))
+    head = model.segmentation_head()
+    assert isinstance(head, nn.Conv3d)
+    calls: list[tuple[int, ...]] = []
+    normalized: list[bool] = []
+    original = network.nax_skip_and_downsample
+    feed = network.ConvNormAct.feed_next
+
+    def record_feed(
+        layer: network.ConvNormAct, values: array, sums: array | None,
+        following: network.ConvNormAct, head: Conv3d | None,
+    ) -> array:
+        normalized.append(head is not None)
+        return feed(layer, values, sums, following, head)
+
+
+    def record(x: array, packed: array, weight: array, **kwargs: object) -> tuple[array, array]:
+        calls.append(x.shape)
+        return original(x, packed, weight, mx=mx)
+
+    monkeypatch.setattr(network, "nax_skip_and_downsample", record)
+    monkeypatch.setattr(network.ConvNormAct, "feed_next", record_feed)
+    features = model.decoder_features(data, materialize=True)
+    assert not calls and not normalized
+    expected = mx.matmul(features, mx.reshape(head.weight, (3, 32)).T) + head.bias
+    reference = host_array(expected, copy=True)
+    del features, expected
+    np.testing.assert_array_equal(
+        host_array(model(data)).view(np.uint32), reference.view(np.uint32),
+    )
+    assert calls == [(1, 128, 128, 128, 32)]
+    assert normalized == [False, True]
+
+
+@pytest.mark.metal
+@pytest.mark.parametrize(("width", "channels"), [(32, 128), (64, 64)])
+def test_direct_decoder_projection_matches_interleaved_matmul(width: int, channels: int) -> None:
+    """Exercise all eight offsets, nonzero bias and noncontiguous input views."""
+    from medmlx_core.nax_conv import nax_available
+    from medmlx_core.runtime import tf32_active
+
+    from nnunet_mlx.kernels.metal_residual_ops import project_2x2x2
+    from nnunet_mlx.model.network import nonoverlapping_conv_transpose
+
+    mx, _ = import_mlx()
+    if not nax_available(mx) or tf32_active():
+        pytest.skip("M5 FP32 matrix products required")
+    rng = np.random.default_rng(495)
+    shape = (1, width, width, width, channels + 1)
+    values = mx.array(rng.standard_normal(shape, dtype=np.float32))[..., 1:]
+    kernel = (channels // 2, 2, 2, 2, channels)
+    weight = mx.array(rng.standard_normal(kernel, dtype=np.float32))
+    bias = mx.array(rng.standard_normal(channels // 2, dtype=np.float32))
+    expected = nonoverlapping_conv_transpose(values, weight, bias)
+    actual = project_2x2x2(values, weight, bias)
+    assert actual is not None
+    np.testing.assert_array_equal(
+        host_array(actual).view(np.uint32), host_array(expected).view(np.uint32),
+    )
+
+
+@pytest.mark.metal
+@pytest.mark.parametrize("channels", [1, 16, 32])
+def test_in_plane_layers_match_native_volume_bits(
+    tiny_spec: PlainConvUNetSpec, channels: int,
+) -> None:
+    """Keep independent planes, decoder channel order and 3-D normalization intact."""
+    from nnunet_mlx.model.network import ConvNorm
+
+    mx, _ = import_mlx()
+    rng = np.random.default_rng(819)
+    layer = ConvNorm(channels, 16, kernel_size=(1, 3, 3), stride=(1, 1, 1), spec=tiny_spec)
+    layer.eval()
+    layer.conv.weight = mx.array(rng.standard_normal((16, 1, 3, 3, channels), dtype=np.float32))
+    values = mx.array(rng.standard_normal((1, 80, 96, 96, channels), dtype=np.float32))
+    expected = layer.norm(layer.conv(values))
+    actual = (
+        layer.concatenated((values[..., :16], values[..., 16:]))
+        if channels == 32 else layer(values)
+    )
+    np.testing.assert_array_equal(
+        host_array(actual).view(np.uint32), host_array(expected).view(np.uint32),
+    )
 
 
 @pytest.mark.metal

@@ -19,6 +19,10 @@ MODEL = {
     "peak_memory_gb": 4.8,
     "summary": "Tumor lesion segmentation of co-registered CT and SUV PET volumes.",
     "labels": {"1": "tumor"},
+    "example_arguments": {
+        "image_paths": {"ct": "ct.nii.gz", "pet": "pet.nii.gz"},
+        "output_dir": "autopet_out",
+    },
 }
 
 # Network channel order; dataset.json names both channels "CT".

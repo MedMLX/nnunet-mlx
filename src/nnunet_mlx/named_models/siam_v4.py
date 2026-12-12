@@ -36,8 +36,8 @@ MODEL = {
         "Contrast-agnostic full-head tissue cascade (1 mm -> 0.5 mm) and optional "
         "anatomical sub-region segmentation of one MRI or CT volume (SIAM v0.4)."
     ),
-    # Measured MLX peak on full-head T1 (11.9 GB 0.5 mm tissue cascade; 13.6 GB with Head_P2).
-    "peak_memory_gb": 13.6,
+    # Measured MLX peak on full-head T1 (9.7 GB 0.5 mm tissue cascade; 9.9 GB with Head_P2).
+    "peak_memory_gb": 9.9,
     "labels": {str(k): v for k, v in TISSUE_LABELS.items() if k > 0},
     "example_arguments": {
         "image_path": "head_t1.nii.gz",

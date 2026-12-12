@@ -280,7 +280,7 @@ def _predict_model_logits(
         )
         if (
             isinstance(data, np.ndarray) and data.shape[1] > 1
-            and accumulation == "nnunet-fp16" and not mirroring_axes
+            and accumulation in ("float32", "nnunet-fp16") and not mirroring_axes
             and all(0 < size <= tile <= 256 for size, tile in zip(
                 data.shape[2:], patch_size, strict=True,
             ))

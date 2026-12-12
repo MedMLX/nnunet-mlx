@@ -1,4 +1,4 @@
-"""Float32 3x3x3 matrix-tile convolution for native full-resolution U-Net layers."""
+"""Float32 matrix-tile convolutions for full-resolution and bottleneck U-Net layers."""
 
 from __future__ import annotations
 
@@ -31,8 +31,12 @@ _SOURCE = r"""
 
     // MLX 0.32.5 processes all spatial taps for each block of 16 input channels.
     for (int block = 0; block < CIN; block += 16) {
-        for (int kz = 0; kz < 3; ++kz) {
-            int z = int(z0) + kz - 1;
+        // A decoder pair crosses buffers at a block boundary. Keep the same
+        // accumulator across both halves, just as for a concatenated input.
+        device const float* source = block < PART ? values : skip;
+        int offset = block < PART ? 0 : PART;
+        for (int kz = 0; kz < KD; ++kz) {
+            int z = int(z0) + kz - KD / 2;
             for (int ky = 0; ky < 3; ++ky) {
                 int y = int(y0) + ky - 1;
                 for (int kx = 0; kx < 3; ++kx) {
@@ -46,7 +50,8 @@ _SOURCE = r"""
                             float2 v(0.0f);
                             if (uint(z) < D && uint(y) < H && uint(x) < W) {
                                 uint voxel = ((batch * D + uint(z)) * H + uint(y)) * W + uint(x);
-                                v = *(device const float2*)(values + voxel * CIN + k + col);
+                                uint index = voxel * PART + (k - offset) + col;
+                                v = *(device const float2*)(source + index);
                             }
                             a[m].thread_elements()[0] = v.x;
                             a[m].thread_elements()[1] = v.y;
@@ -83,7 +88,7 @@ def _kernel() -> MetalKernel:
     mx, _ = import_mlx()
     return mx.fast.metal_kernel(
         name="nnunet_conv3d_full_resolution",
-        input_names=["values", "packed"],
+        input_names=["values", "skip", "packed"],
         output_names=["result"],
         source=_SOURCE,
         compile_options={"math_mode": "safe"},
@@ -100,27 +105,92 @@ def conv3d_32(values: array, weight: array) -> array:
     return _conv3d(values, weight)
 
 
-def conv3d_to_16(values: array, weight: array) -> array:
+def conv3d_to_16(values: array | tuple[array, array], weight: array) -> array:
     """Convolve 16 or 32 NDHWC float32 channels to 16 without bias.
 
-    Inputs use width divisible by 16, 3³ weights, and unit stride, dilation and
-    padding. Only the two 8-column fragments occupied by the output are stored.
+    Inputs have width divisible by 16, unit stride and dilation, and same
+    padding for 3x3x3 or 1x3x3 weights. Two 16-channel inputs stand for their
+    channel concatenation in decoder order.
     """
     return _conv3d(values, weight)
 
 
-def _conv3d(values: array, weight: array) -> array:
+def _conv3d(values: array | tuple[array, array], weight: array) -> array:
     """Run the full-resolution SIMD-group kernel for a qualified layout."""
     mx, _ = import_mlx()
-    batch, depth, height, width, inputs = values.shape
+    if isinstance(values, tuple):
+        first, second = values
+    else:
+        # Bind one contiguous buffer twice. Only the first is read when PART == CIN.
+        first = second = mx.contiguous(values)
+    batch, depth, height, width, part = first.shape
     outputs = weight.shape[0]
     packed = mx.transpose(weight, (1, 2, 3, 4, 0))
     return _kernel()(
-        inputs=[values, packed],
+        inputs=[first, second, packed],
         template=[("B", batch), ("D", depth), ("H", height), ("W", width),
-                  ("CIN", inputs), ("COUT", outputs)],
+                  ("CIN", weight.shape[-1]), ("PART", part), ("KD", weight.shape[1]),
+                  ("COUT", outputs)],
         grid=(batch * depth * height * width * 2, 1, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[(batch, depth, height, width, outputs)],
         output_dtypes=[mx.float32],
+    )[0]
+
+
+# One SIMD group computes eight output voxels and eight features. This
+# supplies more independent groups than MLX's large tiles at the bottleneck.
+_BOTTLENECK = r"""
+    uint first = threadgroup_position_in_grid.x * 8;
+    uint feature = threadgroup_position_in_grid.y * 8;
+    uint lane = thread_index_in_simdgroup;
+    uint row = ((lane / 4) & 4) + ((lane / 2) % 4);
+    uint col = ((lane / 4) & 2) * 2 + (lane % 2) * 2;
+    uint p = first + row;
+    int z = 2 * int(p / 16) - 1, y = 2 * int(p / 4 % 4) - 1, x = 2 * int(p % 4) - 1;
+    metal::simdgroup_float8x8 acc(0.0f);
+    // Match MLX's 16-channel blocks, including the order of the two 8-wide products.
+    for (int block = 0; block < 320; block += 16) {
+        for (int tap = 0; tap < 27; ++tap) {
+            int dz = z + tap / 9, dy = y + (tap / 3) % 3, dx = x + tap % 3;
+            // The last center is at 6, so only the lower edge needs padding.
+            bool valid = dx >= 0 && dy >= 0 && dz >= 0;
+            int base = ((dz * 8 + dy) * 8 + dx) * 320;
+            #pragma clang loop unroll(full)
+            for (int k = block; k < block + 16; k += 8) {
+                metal::simdgroup_float8x8 a, b;
+                float2 v = valid ? *reinterpret_cast<const device float2*>(
+                    values + base + k + col) : float2(0);
+                a.thread_elements()[0] = v.x;
+                a.thread_elements()[1] = v.y;
+                simdgroup_load(b, weight + (feature * 27 + tap) * 320 + k,
+                               27 * 320, ulong2(0), true);
+                simdgroup_multiply_accumulate(acc, a, b, acc);
+            }
+        }
+    }
+    simdgroup_store(acc, result + first * 320 + feature, 320);
+"""
+
+
+@lru_cache(maxsize=1)
+def _bottleneck_kernel() -> MetalKernel:
+    mx, _ = import_mlx()
+    return mx.fast.metal_kernel(
+        name="nnunet_conv3d_bottleneck", input_names=["values", "weight"],
+        output_names=["result"], source=_BOTTLENECK, compile_options={"math_mode": "safe"},
+    )
+
+
+def bottleneck_conv3d(values: array, weight: array) -> array | None:
+    """Handle the single 8³ FP32 bottleneck with stride two and unit padding and dilation."""
+    mx, _ = import_mlx()
+    if (
+        values.shape != (1, 8, 8, 8, 320) or weight.shape != (320, 3, 3, 3, 320)
+        or values.dtype != mx.float32 or weight.dtype != mx.float32
+    ):
+        return None
+    return _bottleneck_kernel()(
+        inputs=[values, weight], grid=(8 * 32, 40, 1), threadgroup=(32, 1, 1),
+        output_shapes=[(1, 4, 4, 4, 320)], output_dtypes=[mx.float32],
     )[0]

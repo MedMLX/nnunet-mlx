@@ -241,12 +241,17 @@ def test_separate_axis_rounds_half_after_both_passes(
 @settings(max_examples=32, deadline=None, derandomize=True)
 @given(
     source=st.tuples(*(st.integers(1, 9) for _ in range(3))),
-    target=st.tuples(*(st.integers(1, 13) for _ in range(3))),
+    target=st.tuples(st.integers(1, 32), st.integers(1, 13), st.integers(1, 13)),
     flip_axis=st.integers(0, 2),
     half=st.booleans(),
     seed=st.integers(0, 65535),
 )
 @example(source=(3, 1, 7), target=(11, 4, 3), flip_axis=0, half=False, seed=0)
+@example(source=(5, 7, 3), target=(19, 4, 9), flip_axis=1, half=True, seed=8)
+@example(source=(25, 7, 9), target=(16, 19, 7), flip_axis=2, half=False, seed=7)
+@example(source=(1, 1, 5), target=(27, 3, 9), flip_axis=1, half=False, seed=3)
+@example(source=(53, 29, 41), target=(65, 17, 49), flip_axis=1, half=False, seed=19)
+@example(source=(69, 31, 9), target=(35, 27, 11), flip_axis=0, half=False, seed=11)
 def test_cubic_slabs_match_padded_spline_bits(
     source: tuple[int, int, int], target: tuple[int, int, int], flip_axis: int,
     half: bool, seed: int,
@@ -272,6 +277,26 @@ def test_cubic_slabs_match_padded_spline_bits(
     # Exercise the slab path on the small edge and singleton grids.
     with patch.object(resampling, "_SPLINE_SLAB_VOXELS", 0):
         actual = resampling.resample_probabilities_or_data(
+            channel[None], target, (1., 1., 1.), (1., 1., 1.), contract,
+        )
+    np.testing.assert_array_equal(actual[0].view(np.uint32), expected.view(np.uint32))
+
+
+@pytest.mark.host
+def test_cubic_sampling_retains_rounding_at_halfway_values() -> None:
+    """Alternating adjacent FP32 intensities place interpolated voxels near a midpoint."""
+    from nnunet_mlx.data import resampling
+
+    resize = cast(
+        "Callable[..., npt.NDArray[np.floating]]", import_module("skimage.transform").resize,
+    )
+    channel = np.ones((16, 8, 6), dtype=np.float32)
+    channel[1::2] = np.nextafter(np.float32(1), np.float32(2))
+    target = (31, 9, 7)
+    expected = resize(channel, target, order=3, mode="edge", anti_aliasing=False)
+    contract = ResamplingContract("resample_data_or_seg_to_shape", 3, 0, False)
+    with patch.object(resampling, "_SPLINE_SLAB_VOXELS", 0):
+        actual = resample_probabilities_or_data(
             channel[None], target, (1., 1., 1.), (1., 1., 1.), contract,
         )
     np.testing.assert_array_equal(actual[0].view(np.uint32), expected.view(np.uint32))

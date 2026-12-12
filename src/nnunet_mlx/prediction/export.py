@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import numpy.typing as npt
+from medmlx_core.timing import measure_stage
 from medmlx_core.volume_workspace import VolumeWorkspace
 
 from nnunet_mlx import __version__
@@ -506,6 +507,7 @@ def _prediction_resampling_spacings(
     return plans.configuration.resolve_spacing(spacing_transposed), spacing_transposed
 
 
+@measure_stage("writing")
 def export_prediction(
     prediction: RestoredPrediction,
     properties: Mapping[str, object],

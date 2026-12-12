@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Literal, cast
 
 from medmlx_core.files import PathLike
 from medmlx_core.outputs import Artifact, artifact
+from medmlx_core.timing import record_seconds
 from medmlx_core.weights import weights_revision
 
 from nnunet_mlx.contracts import parse_boolean, parse_number, parse_sequence
@@ -263,6 +264,7 @@ def run(
 def segment_case(
     *,
     prepared: ModelFolderPredictor | None = None,
+    patch_size: tuple[int, ...] | None = None,
     grid_of: str = "image_paths",
     weights_path: PathLike | Callable[[], PathLike],
     image_paths: Sequence[PathLike],
@@ -370,9 +372,11 @@ def segment_case(
         if not use_mirroring:
             bundle = replace(bundle, mirroring_axes=())
         model_load_s = perf_counter() - started
+        record_seconds("loading", model_load_s)
         with _reported_as("execution"):
             case_predictor = ModelFolderPredictor(
-                bundle, step_fraction=step_fraction, accumulation=ACCUMULATION
+                bundle, step_fraction=step_fraction, accumulation=ACCUMULATION,
+                patch_size=patch_size,
             )
     else:
         bundle, case_predictor = prepared.bundle, prepared
@@ -387,6 +391,8 @@ def segment_case(
         )
     metrics: dict[str, object] = {}
     if result.metrics is not None:
+        record_seconds("preprocessing", result.metrics.preprocessing_s)
+        record_seconds("inference", result.metrics.tile_inference_s)
         metrics = {
             key: list(cast(tuple[int, ...], value)) if isinstance(value, tuple) else value
             for key, value in result.metrics.to_payload().items()
@@ -491,6 +497,7 @@ class NnUNetModel:
         folds: Sequence[int | str] | None = None, checkpoint_name: str = "checkpoint_final",
         source_profile: str | None = None, precision: str = "fast-fp32",
         step_fraction: float = 0.5, use_mirroring: bool = True,
+        patch_size: tuple[int, ...] | None = None,
     ) -> None:
         """Load and bind the selected model once; cases are supplied to :meth:`run`."""
         from nnunet_mlx.model.folder import detect_configuration, load_model_bundle
@@ -544,7 +551,7 @@ class NnUNetModel:
         if not use_mirroring:
             bundle = replace(bundle, mirroring_axes=())
         self._state: ModelFolderPredictor | None = ModelFolderPredictor(
-            bundle, step_fraction=step_fraction, accumulation=ACCUMULATION
+            bundle, step_fraction=step_fraction, accumulation=ACCUMULATION, patch_size=patch_size
         )
 
     def run(
@@ -600,7 +607,7 @@ def load_model(
     *, weights_path: PathLike, configuration: str | None = None,
     folds: Sequence[int | str] | None = None, checkpoint_name: str = "checkpoint_final",
     source_profile: str | None = None, precision: str = "fast-fp32", step_fraction: float = 0.5,
-    use_mirroring: bool = True,
+    use_mirroring: bool = True, patch_size: tuple[int, ...] | None = None,
 ) -> NnUNetModel:
     """Load a converted model folder once to segment several cases.
 
@@ -610,5 +617,5 @@ def load_model(
     return NnUNetModel(
         weights_path=weights_path, configuration=configuration, folds=folds,
         checkpoint_name=checkpoint_name, source_profile=source_profile, precision=precision,
-        step_fraction=step_fraction, use_mirroring=use_mirroring,
+        step_fraction=step_fraction, use_mirroring=use_mirroring, patch_size=patch_size,
     )

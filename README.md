@@ -1,8 +1,8 @@
 <div align="center">
 
-# nnunet-mlx
+# nnU-Net
 
-Train and run nnU-Net models on Apple Silicon with native MLX.
+Train and run nnU-Net models for 3D medical image segmentation.
 
 [![PyPI](https://img.shields.io/pypi/v/nnunet-mlx)](https://pypi.org/project/nnunet-mlx/)
 [![Python](https://img.shields.io/pypi/pyversions/nnunet-mlx)](https://pypi.org/project/nnunet-mlx/)
@@ -10,11 +10,13 @@ Train and run nnU-Net models on Apple Silicon with native MLX.
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/nnunet-mlx/blob/v0.11.0/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/nnunet-liver-mlx)
-[![MedMLX](https://img.shields.io/badge/MedMLX-runtime-A51C30)](https://github.com/MedMLX/medmlx)
+[![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
 
-[Liver model weights](https://huggingface.co/MedMLX/nnunet-liver-mlx) · [Upstream](https://github.com/MIC-DKFZ/nnUNet) · [MedMLX](https://github.com/MedMLX/medmlx)
+<a href="https://medmlx.org/models/nnunet-mlx/"><img src="https://raw.githubusercontent.com/MedMLX/nnunet-mlx/main/docs/example.png" alt="nnU-Net segmentations of a liver CT and a brain tumor MRI" width="100%"></a>
 
-<img src="https://raw.githubusercontent.com/MedMLX/nnunet-mlx/main/docs/example.png" alt="nnU-Net segmentations of a liver CT and a brain tumor MRI" width="100%">
+<sub>Liver CT from [AMOS22](https://zenodo.org/records/7262581) and brain MRI from the [Medical Segmentation Decathlon](http://medicaldecathlon.com/). Image shared under CC BY-SA 4.0.</sub>
+
+[Model guide](https://medmlx.org/models/nnunet-mlx/) · [Liver model weights](https://huggingface.co/MedMLX/nnunet-liver-mlx) · [Original model](https://github.com/MIC-DKFZ/nnUNet)
 
 </div>
 
@@ -25,7 +27,7 @@ Train and run nnU-Net models on Apple Silicon with native MLX.
 | Model | Weights download | Peak MLX memory | Measured on |
 | :--- | ---: | ---: | :--- |
 | `nnunet-liver` | 125 MB | 5.5 GB | 768×768×101 abdominal CT |
-| `nnunet-pancreas` | 410 MB | 14.5 GB | 768×768×101 abdominal CT |
+| `nnunet-pancreas` | 410 MB | 7.2 GB | 768×768×101 abdominal CT |
 | `nnunet-brats2021` | 628 MB | 7.4 GB | 240×240×155 four-sequence brain MRI |
 | `nnunet-autopet` | 2.0 GB | 4.8 GB | 400×400×284 whole-body PET/CT |
 | `siam-v4` | 0.4–20.4 GB (selective) | 13.6 GB | 192×192×160 full-head T1 (11.9 GB tissue cascade; 13.6 GB with `Head` at 0.5 mm) |

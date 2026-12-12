@@ -11,6 +11,45 @@ if TYPE_CHECKING:
     from medmlx_core.typing import MetalKernel
     from mlx.core import array
 
+# A SIMD group projects 16 adjacent inputs onto 32 channels for one of the
+# eight disjoint offsets. Write directly to the interleaved output volume.
+_PROJECT_SOURCE = r"""
+    uint lane = thread_index_in_simdgroup;
+    uint row = ((lane / 4) & 4) + ((lane / 2) % 4);
+    uint col = ((lane / 4) & 2) * 2 + (lane % 2) * 2;
+    uint first = threadgroup_position_in_grid.x * 16;
+    uint tap = threadgroup_position_in_grid.y / (O / 32);
+    uint oc = threadgroup_position_in_grid.y % (O / 32) * 32;
+    metal::simdgroup_float8x8 acc[2][4];
+    for (short m = 0; m < 2; ++m)
+        for (short n = 0; n < 4; ++n)
+            acc[m][n] = metal::simdgroup_float8x8(0.0f);
+    #pragma clang loop unroll_count(2)
+    for (int k = 0; k < C; k += 8) {
+        metal::simdgroup_float8x8 a[2], b[4];
+        for (short m = 0; m < 2; ++m)
+            simdgroup_load(a[m], values + (first + 8 * m) * C + k, C);
+        for (short n = 0; n < 4; ++n)
+            simdgroup_load(b[n], weight + ((oc + n * 8) * 8 + tap) * C + k,
+                           8 * C, ulong2(0), true);
+        for (short m = 0; m < 2; ++m)
+            for (short n = 0; n < 4; ++n)
+                simdgroup_multiply_accumulate(acc[m][n], a[m], b[n], acc[m][n]);
+    }
+    for (short m = 0; m < 2; ++m) {
+        uint i = first + m * 8 + row;
+        uint z = i / (D * D) * 2 + tap / 4;
+        uint y = i / D % D * 2 + (tap / 2) % 2;
+        uint x = i % D * 2 + tap % 2;
+        uint pos = ((z * 2 * D + y) * 2 * D + x) * O + oc + col;
+        for (short n = 0; n < 4; ++n) {
+            float2 v(acc[m][n].thread_elements()[0], acc[m][n].thread_elements()[1]);
+            float2 offset = *reinterpret_cast<const device float2*>(bias + oc + n * 8 + col);
+            *reinterpret_cast<device float2*>(out + pos + n * 8) = v + offset;
+        }
+    }
+"""
+
 _UNPACK_TRANSPOSE_SOURCE = r"""
     uint idx = thread_position_in_grid.x;
     uint c4 = C / 4;
@@ -73,6 +112,36 @@ _AVG_POOL3D_2X2X2_SOURCE = r"""
     acc += load4(base + sD + sH + sW);
     ((device float4*)out)[idx] = acc / 8.0f;
 """
+
+
+@lru_cache(maxsize=1)
+def _project_kernel() -> MetalKernel:
+    mx, _ = import_mlx()
+    return mx.fast.metal_kernel(
+        name="nnunet_project_2x2x2", input_names=["values", "weight", "bias"],
+        output_names=["out"], source=_PROJECT_SOURCE, compile_options={"math_mode": "safe"},
+    )
+
+
+def project_2x2x2(values: array, weight: array, bias: array) -> array | None:
+    """Fuse FP32 projection and interleaving for the two largest liver decoder grids."""
+    mx, _ = import_mlx()
+    if values.shape not in ((1, 64, 64, 64, 64), (1, 32, 32, 32, 128)):
+        return None
+    width, channels = values.shape[-2:]
+    outputs = channels // 2
+    if (
+        weight.shape != (outputs, 2, 2, 2, channels) or bias.shape != (outputs,)
+        or not values.dtype == weight.dtype == bias.dtype == mx.float32
+    ):
+        return None
+    return _project_kernel()(
+        inputs=[values, weight, bias],
+        template=[("D", width), ("C", channels), ("O", outputs)],
+        grid=(width**3 * 2, 8 * outputs // 32, 1), threadgroup=(32, 1, 1),
+        output_shapes=[(1, 2 * width, 2 * width, 2 * width, outputs)],
+        output_dtypes=[mx.float32],
+    )[0]
 
 
 @lru_cache(maxsize=1)

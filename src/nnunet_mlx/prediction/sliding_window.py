@@ -6,7 +6,7 @@ from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import lru_cache, partial
 from importlib import import_module
-from itertools import combinations, product
+from itertools import batched, combinations, product, tee
 from math import ceil, prod
 from sys import maxsize
 from typing import TYPE_CHECKING, cast
@@ -30,6 +30,7 @@ type LogitArray = npt.NDArray[np.float16] | npt.NDArray[np.float32]
 
 _MIRROR_OUTPUT_BUDGET_BYTES = 256 * 1024**2
 _FINALIZE_SLAB_BUDGET_BYTES = 256 * 1024**2
+_CONSTANT_TILE_BUDGET_BYTES = 32 * 1024**2
 
 
 def compute_steps(
@@ -239,41 +240,75 @@ def predict_host_logits(
     return output
 
 
+def _slice_batch_size(model: object, patch: tuple[int, ...], mx: MlxRuntime) -> int:
+    """Keep the native TS2D cardiac convolutions on their batch-one algorithms."""
+    if patch != (256, 256):
+        return 1
+    from medmlx_core.nax_conv import nax_available
+
+    from nnunet_mlx.model.network import PlainConvUNet
+    from nnunet_mlx.model.topology import PlainConvUNetSpec
+
+    # Four slices would make the 32x32 layers reach MLX's 4096-position
+    # Winograd threshold, changing score bits and occasionally the winning label.
+    if (
+        type(model) is PlainConvUNet and not model.training
+        and model.inference_precision == "fast-fp32" and nax_available(mx)
+        and model.spec == PlainConvUNetSpec(
+            input_channels=2, num_classes=19, features=(32, 64, 128, 256, 512, 512, 512),
+            kernel_sizes=((3, 3),) * 7, strides=((1, 1),) + ((2, 2),) * 6,
+            encoder_convs=(2,) * 7, decoder_convs=(2,) * 6,
+        )
+    ):
+        return 3
+    return 1
+
+
 def queue_single_tile_slices(
     model: PredictionModel, data: HostArray, output: LogitArray,
     patch: tuple[int, ...], step_fraction: float,
 ) -> None:
-    """Copy a completed half-precision slice while Metal runs the next independent tile.
+    """Copy completed slices while Metal runs the next group of independent tiles.
 
-    Each slice fits one tile and has no mirrored views. The network sees its
-    original batch-one shape. Weighting before half rounding preserves the
-    same arithmetic as sliding-window accumulation from zero.
+    Each slice fits one tile and has no mirrored views. Preserve the Gaussian
+    multiplication, addition to zero and accumulator rounding even for one tile.
     """
     compute_steps(patch, patch, step_fraction=step_fraction)
     mx, _ = import_mlx()
     num_classes = int(output.shape[0])
-    gaussian = mx.array(nnunet_fp16_gaussian(patch))[..., None]
-    zero = mx.array(0, dtype=mx.float16)
+    batch = _slice_batch_size(model, patch, mx)
+    half = output.dtype == np.float16
+    dtype = mx.float16 if half else mx.float32
+    gaussian = mx.array(nnunet_fp16_gaussian(patch) if half else gaussian_importance(patch))
+    zero = mx.array(0, dtype=dtype)
     weight = mx.compile(_add_weighted_tile, shapeless=True)
-    normalize = _slab_normalizer(mx.float16)
+    normalize = _slab_normalizer(dtype)
+    all_finite = mx.array(True)
 
-    def queue() -> Iterator[array]:
-        for plane in np.moveaxis(data, 1, 0):
-            _validate_request(plane, patch, num_classes, ())
-            padded, crop = _pad_minimum(plane, patch)
-            tile = mx.array(np.transpose(padded, (1, 2, 0)))[None]
-            score = mirrored_prediction(model, tile, (), mx, num_classes=num_classes)[0]
-            slab = normalize(weight(zero, score, gaussian), gaussian)[crop]
-            mx.async_eval(slab)
-            yield slab
+    def queue() -> Iterator[tuple[slice, array]]:
+        nonlocal all_finite
+        for start in range(0, data.shape[1], batch):
+            destination = slice(start, start + batch)
+            group = data[:, destination]
+            extent = (group.shape[1], *patch)
+            _validate_request(group, extent, num_classes, ())
+            padded, crop = _pad_minimum(group, extent)
+            tile = mx.array(np.transpose(padded, (1, 2, 3, 0)))
+            score = mirrored_prediction(model, tile, (), mx, num_classes=num_classes)
+            weights = gaussian[crop[1:]][..., None]
+            normalized = normalize(weight(zero, score[crop], weights), weights)
+            slab = mx.contiguous(mx.transpose(normalized, (3, 0, 1, 2)))
+            all_finite = all_finite & mx.all(mx.isfinite(slab))
+            mx.async_eval(slab, all_finite)
+            yield destination, slab
 
     pending = queue()
-    previous = next(pending)
-    for index, current in enumerate(pending):
-        output[:, index] = np.moveaxis(np.asarray(previous, dtype=np.float16), -1, 0)
-        previous = current
-    output[:, -1] = np.moveaxis(np.asarray(previous, dtype=np.float16), -1, 0)
-    if not np.isfinite(output).all():
+    destination, previous = next(pending)
+    for current in pending:
+        output[:, destination] = np.asarray(previous, dtype=output.dtype)
+        destination, previous = current
+    output[:, destination] = np.asarray(previous, dtype=output.dtype)
+    if not bool(all_finite.item()):
         raise ContractError("sliding-window inference produced non-finite logits")
 
 
@@ -580,7 +615,38 @@ def _add_weighted_tile(window: array, scores: array, weights: array) -> array:
     return (window.astype(scores.dtype) + weighted).astype(window.dtype)
 
 
-def _can_share_mirrored_forward(model: object) -> bool:
+def _weighted_projection(
+    model: object, classes: int,
+) -> Callable[[array, array, array, tuple[int, int, int]], array] | None:
+    """Select the measured TotalSegmentator CT head on an unmirrored FP16 window."""
+    if classes != 118:
+        return None
+    from nnunet_mlx.kernels.metal_fused_ordered_conv import weighted_ordered_head
+    from nnunet_mlx.model.network import PlainConvUNet
+    from nnunet_mlx.prediction.arithmetic import PaddedOrderedConv3d
+
+    if type(model) is not PlainConvUNet or model.training:
+        return None
+    head = model.segmentation_head()
+    if (
+        type(head) is not PaddedOrderedConv3d or head.training
+        or head.weight.shape != (classes, 1, 1, 1, 32)
+    ):
+        return None
+    mx, _ = import_mlx()
+
+    def project(
+        tile: array, window: array, weights: array, origin: tuple[int, int, int],
+    ) -> array:
+        """Release decoder temporaries before allocating the weighted output tile."""
+        features = model.decoder_features(tile, materialize=True)
+        mx.eval(features)
+        return weighted_ordered_head(features, head.weight, head.bias, window, weights, origin)
+
+    return project
+
+
+def _can_share_forward(model: object) -> bool:
     """A built-in network in evaluation mode gives the same logits for identical inputs."""
     from nnunet_mlx.model.network import PlainConvUNet, ResidualEncoderUNet
 
@@ -598,6 +664,57 @@ def _spatially_constant(tile: HostArray) -> bool:
     # in a sampled-uniform tile still requires separate mirrored forwards.
     sample = bits[(slice(None), *(slice(None, None, max(1, n // 4)) for n in spatial))]
     return bool(np.all(sample == first) and np.all(bits == first))
+
+
+def _can_batch_tiles(
+    model: object, patch: tuple[int, ...], classes: int, mx: MlxRuntime,
+) -> bool:
+    """Restrict batching to the native FP32 plans checked against individual forwards."""
+    if classes != 3 or patch not in ((64, 96, 96), (80, 96, 96), (96, 96, 96)):
+        return False
+    from medmlx_core.nax_conv import nax_available
+
+    from nnunet_mlx.model.network import PlainConvUNet
+
+    if (
+        type(model) is not PlainConvUNet or model.training
+        or model.inference_precision != "fast-fp32"
+    ):
+        return False
+    spec = model.spec
+    return (
+        spec.input_channels == 1 and spec.num_classes == classes
+        and spec.features == (16, 32, 64, 128, 192)
+        and spec.kernel_sizes == ((1, 3, 3),) + ((3, 3, 3),) * 4
+        and spec.strides == ((1, 1, 1), (2 if patch[0] == 64 else 1, 2, 2)) + ((2, 2, 2),) * 3
+        and spec.encoder_convs == (2,) * 5 and spec.decoder_convs == (2,) * 4
+        and nax_available(mx)
+    )
+
+
+def _batched_predictions(
+    model: PredictionModel, read_tile: Callable[[tuple[slice, ...]], array],
+    tiles: Iterator[tuple[slice, ...]],
+    classes: int, mx: MlxRuntime,
+) -> Iterator[array]:
+    """Group only network calls. The ring consumes each score in the original tile order."""
+    for group in batched(tiles, 4, strict=False):
+        if len(group) < 4:
+            # Avoid compiling more convolution shapes for an incomplete final batch.
+            for slices in group:
+                tile = read_tile(slices)[None]
+                prediction = mirrored_prediction(model, tile, (), mx, num_classes=classes)
+                mx.async_eval(prediction)
+                yield prediction
+            return
+        inputs = mx.stack([read_tile(slices) for slices in group])
+        output = model(inputs)
+        _validate_prediction(output, (*inputs.shape[:-1], classes), mx)
+        scores = cast("array", output)
+        mx.async_eval(scores)
+        for index in range(len(group)):
+            yield scores[index:index + 1]
+        del inputs, output, scores
 
 
 def _accumulate_logits(
@@ -647,30 +764,72 @@ def _accumulate_logits(
     else:
         host_input = None
         volume = mx.transpose(padded, permutation)
-    tiles = (
+
+    def read_tile(slices: tuple[slice, ...]) -> array:
+        """Transfer only the requested host tile, including when batching predictions."""
+        if host_input is not None:
+            return mx.array(
+                np.ascontiguousarray(np.transpose(host_input[(slice(None), *slices)], permutation))
+            )
+        assert volume is not None
+        return volume[slices]
+
+    tiles: Iterator[tuple[slice, ...]] = (
         tuple(slice(start, start + size) for start, size in zip(offsets, patch, strict=True))
         for offsets in product(*steps)
     )
     # Inspect host tiles without synchronizing or copying a device input.
+    # Keep at most one small FP32 prediction per fold. Repeated constant
+    # tiles still receive separate Gaussian weights at their own positions.
+    cache_constant = (
+        len(patch) == 3 and prod(patch) * num_classes * 4 <= _CONSTANT_TILE_BUDGET_BYTES
+    )
+    cached: tuple[bytes, array] | None = None
     host_tiles = (
-        host_input if axes and host_input is not None and _can_share_mirrored_forward(model)
+        padded if (axes or cache_constant) and isinstance(padded, np.ndarray)
+        and _can_share_forward(model)
         else None
     )
 
+    # The fused projection reads the current ring, so the previous tile must
+    # have finished updating it before the next forward starts.
+    project = (
+        _weighted_projection(model, num_classes)
+        if finish_update_first and upstream_fp16 and not axes and len(patch) == 3
+        and spatial != patch else None
+    )
+
+    batches = None
+    # FP32 window updates already overlap forwards. Only the 64-plane plan
+    # gained enough throughput there to justify a larger working set.
+    if (
+        not axes and (upstream_fp16 or patch[0] == 64)
+        and _can_batch_tiles(model, patch, num_classes, mx)
+    ):
+        # The forward iterator reads at most one batch ahead of the ring.
+        tiles, inputs = tee(tiles)
+        batches = _batched_predictions(model, read_tile, inputs, num_classes, mx)
+
     def forward(slices: tuple[slice, ...]) -> array:
         """Submit one input tile and its mirrored views."""
-        if host_input is not None:
-            tile = mx.array(
-                np.ascontiguousarray(np.transpose(host_input[(slice(None), *slices)], permutation))
-            )[None]
-        else:
-            assert volume is not None
-            tile = volume[slices][None]
+        nonlocal cached
+        if batches is not None:
+            return next(batches)
+        tile = read_tile(slices)[None]
+        if project is not None:
+            return project(tile, logits, gaussian, (ring, slices[1].start, slices[2].start))
+        constant = host_tiles is not None and _spatially_constant(host_tiles[:, *slices])
+        key = None
+        if constant and cache_constant and host_tiles is not None:
+            key = host_tiles[:, *(axis.start for axis in slices)].tobytes()
+            if cached is not None and key == cached[0]:
+                return cached[1]
         prediction = mirrored_prediction(
-            model, tile, axes, mx, num_classes=num_classes,
-            constant_input=host_tiles is not None and _spatially_constant(host_tiles[:, *slices]),
+            model, tile, axes, mx, num_classes=num_classes, constant_input=constant,
         )
         mx.async_eval(prediction)
+        if key is not None:
+            cached = key, prediction
         return prediction
 
     if spatial == patch:
@@ -724,7 +883,7 @@ def _accumulate_logits(
         if upstream_fp16:
             scores = prediction[0]
             for window_slice, tile_slice in parts:
-                updated = add_weighted_tile(
+                updated = scores[tile_slice] if project is not None else add_weighted_tile(
                     logits[window_slice], scores[tile_slice], gaussian[tile_slice],
                 )
                 pending_updates.append((window_slice, updated))
@@ -858,6 +1017,26 @@ def _validate_request(
     return patch, axes
 
 
+def _batched_mirror_views(
+    model: PredictionModel, tile: array, axes: tuple[int, ...], mx: MlxRuntime, classes: int,
+) -> Iterator[array]:
+    """Run four independent views at a time and restore their original coordinates."""
+    views = (
+        tuple(axis + 1 for axis in selected)
+        for count in range(len(axes) + 1)
+        for selected in combinations(axes, count)
+    )
+    for group in batched(views, 4, strict=True):
+        inputs = mx.concatenate([mx.flip(tile, axis=view) if view else tile for view in group])
+        output = model(inputs)
+        _validate_prediction(output, (*inputs.shape[:-1], classes), mx)
+        scores = cast("array", output)
+        mx.async_eval(scores)
+        for index, view in enumerate(group):
+            score = scores[index:index + 1]
+            yield mx.flip(score, axis=view) if view else score
+
+
 def mirrored_prediction(
     model: PredictionModel,
     tile: array,
@@ -877,6 +1056,16 @@ def mirrored_prediction(
     reuses the first forward. Its logits can be asymmetric near padding, so
     every output is still flipped back and added in the original order.
     """
+    if (
+        len(axes) >= 2 and not constant_input and tile.shape == (1, 64, 96, 96, 1)
+        and _can_batch_tiles(model, tile.shape[1:-1], num_classes, mx)
+    ):
+        # Preserve left-to-right addition, including the boundary between batches.
+        views = _batched_mirror_views(model, tile, axes, mx, num_classes)
+        total = next(views)
+        for view in views:
+            total = total + view
+        return total / (1 << len(axes))
     expected_shape = (*tile.shape[:-1], num_classes)
     raw_prediction = model(tile)
     _validate_prediction(raw_prediction, expected_shape, mx)
