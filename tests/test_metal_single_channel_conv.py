@@ -31,12 +31,16 @@ def test_single_channel_conv_reproduces_native_convolution_bits(outputs: int) ->
 
 
 @pytest.mark.metal
-@pytest.mark.parametrize("spatial", [(128, 128, 128), (17, 32, 40)])
-def test_stem_sums_preserve_convolution_and_bias_order(spatial: tuple[int, ...]) -> None:
+@pytest.mark.parametrize(
+    ("batch", "spatial"), [(1, (128, 128, 128)), (2, (17, 32, 40)), (4, (8, 16, 32))],
+)
+def test_stem_sums_preserve_convolution_and_bias_order(
+    batch: int, spatial: tuple[int, ...],
+) -> None:
     """Exercise padding at the first and last partitions and the two channel halves."""
     mx, _ = import_mlx()
     rng = np.random.default_rng(321)
-    data = rng.standard_normal((1, *spatial, 1), dtype=np.float32)
+    data = rng.standard_normal((batch, *spatial, 1), dtype=np.float32)
     data[:, :spatial[0] // 4] = 0
     x = mx.array(data)
     w = mx.array(rng.standard_normal((32, 3, 3, 3, 1), dtype=np.float32))
@@ -49,5 +53,5 @@ def test_stem_sums_preserve_convolution_and_bias_order(spatial: tuple[int, ...])
     for i in range(256):
         ordered += rows[:, i] + offsets
     np.testing.assert_array_equal(
-        host_array(sums).view(np.uint32), ordered[None, ..., None].view(np.uint32),
+        host_array(sums).view(np.uint32), ordered.reshape(batch, -1, 32, 1).view(np.uint32),
     )

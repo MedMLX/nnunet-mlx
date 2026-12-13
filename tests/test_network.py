@@ -107,10 +107,11 @@ def test_decoder_head_matches_separate_feature_projection(
 
 @pytest.mark.metal
 @pytest.mark.parametrize(
-    ("spatial", "channels"), [((32, 32, 32), 128), ((64, 64, 64), 64), ((48, 40, 32), 64)],
+    ("batch", "spatial", "channels"),
+    [(1, (32, 32, 32), 128), (1, (64, 64, 64), 64), (2, (48, 40, 32), 64)],
 )
 def test_direct_decoder_projection_matches_interleaved_matmul(
-    spatial: tuple[int, ...], channels: int,
+    batch: int, spatial: tuple[int, ...], channels: int,
 ) -> None:
     """Exercise all eight offsets, nonzero bias and noncontiguous input views."""
     from medmlx_core.nax_conv import nax_available
@@ -123,7 +124,7 @@ def test_direct_decoder_projection_matches_interleaved_matmul(
     if not nax_available(mx) or tf32_active():
         pytest.skip("M5 FP32 matrix products required")
     rng = np.random.default_rng(495)
-    shape = (1, *spatial, channels + 1)
+    shape = (batch, *spatial, channels + 1)
     values = mx.array(rng.standard_normal(shape, dtype=np.float32))[..., 1:]
     kernel = (channels // 2, 2, 2, 2, channels)
     weight = mx.array(rng.standard_normal(kernel, dtype=np.float32))
@@ -133,6 +134,32 @@ def test_direct_decoder_projection_matches_interleaved_matmul(
     assert actual is not None
     np.testing.assert_array_equal(
         host_array(actual).view(np.uint32), host_array(expected).view(np.uint32),
+    )
+
+
+@pytest.mark.metal
+def test_native_projection_uses_each_views_normalization() -> None:
+    """Separate large offsets force each view to use its own mean and scale."""
+    from nnunet_mlx.kernels.metal_native_norm import instance_norm
+
+    mx, _ = import_mlx()
+    rng = np.random.default_rng(91)
+    data = rng.standard_normal((4, 8, 4, 16, 32), dtype=np.float32)
+    data += np.arange(4, dtype=np.float32)[:, None, None, None, None] * 32
+    x = mx.array(data)
+    offsets = mx.array(rng.standard_normal(32, dtype=np.float32))
+    head = mx.array(rng.standard_normal((3, 1, 1, 1, 32), dtype=np.float32))
+    bias = mx.array(rng.standard_normal(3, dtype=np.float32))
+
+    def project(features: array) -> array:
+        return instance_norm(
+            features, None, None, 1e-5, input_bias=offsets, negative_slope=0.01,
+            projection=(head, bias),
+        )
+
+    expected = mx.concatenate([project(x[i:i + 1]) for i in range(4)])
+    np.testing.assert_array_equal(
+        host_array(project(x)).view(np.uint32), host_array(expected).view(np.uint32),
     )
 
 

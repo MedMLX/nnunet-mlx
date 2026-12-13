@@ -17,7 +17,7 @@ from medmlx_core.errors import InvalidInputError
 
 from nnunet_mlx import medmlx
 from nnunet_mlx.errors import ContractError
-from nnunet_mlx.named_models import autopet, brats, liver, mrsegmentator, pancreas
+from nnunet_mlx.named_models import autopet, brats, liver, mrsegmentator, pancreas, siam
 
 pytestmark = pytest.mark.host
 
@@ -110,6 +110,27 @@ def test_runner_rejects_bad_requests(
         arguments["weights_path"] = str(folder)
     with pytest.raises(InvalidInputError):
         RUNNERS[runner](**arguments)
+
+
+@pytest.mark.parametrize(("load", "options"), [
+    (liver.load_model, {"step_fraction": 0}),
+    (autopet.load_model, {"step_fraction": 1.1}),
+    (pancreas.load_model, {"fold": -1}),
+    (brats.load_model, {"fold": 5}),
+    (mrsegmentator.load_model, {"fast": "false"}),
+    (siam.load_model, {"precision": "bf16"}),
+])
+def test_cohort_checks_options_before_resolving_weights(
+    load: Callable[..., object], options: dict[str, object], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unexpected_resolution(*_args: object) -> Path:
+        raise AssertionError("resolved weights before validating model options")
+
+    module = import_module(load.__module__)
+    assert module.MODEL["cohort"] == f"{load.__module__}:{load.__name__}"
+    monkeypatch.setattr(module, "model_folder", unexpected_resolution)
+    with pytest.raises(InvalidInputError):
+        load(**options)
 
 
 @pytest.mark.parametrize("runner", RUNNERS)

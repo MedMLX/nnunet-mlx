@@ -36,6 +36,7 @@ def single_channel_conv3d(values: array, weight: array) -> array:
 _STEM = r"""
 // Each group produces 256 consecutive voxels with one or two lanes per voxel.
 const uint g = threadgroup_position_in_grid.x, lane = thread_index_in_threadgroup;
+const uint b = threadgroup_position_in_grid.z;
 const uint v = g * 256 + lane / LANES;
 const uint c = (lane % LANES) * (32 / LANES);
 const uint x = v % W, y = (v / W) % H, z = v / (W * H);
@@ -43,7 +44,7 @@ float taps[27];
 #pragma clang loop unroll(full)
 for (int t = 0; t < 27; ++t) {
     uint i = x + t%3 - 1, j = y + (t/3)%3 - 1, k = z + t/9 - 1;
-    taps[t] = i < W && j < H && k < D ? src[(k * H + j) * W + i] : 0.0f;
+    taps[t] = i < W && j < H && k < D ? src[((b * D + k) * H + j) * W + i] : 0.0f;
 }
 #pragma clang loop unroll(full)
 for (int i = 0; i < 32 / LANES; i += 4) {
@@ -53,7 +54,7 @@ for (int i = 0; i < 32 / LANES; i += 4) {
         float4 w = *reinterpret_cast<const device float4*>(weight + t * 32 + c + i);
         acc = metal::fma(float4(taps[t]), w, acc);
     }
-    *reinterpret_cast<device float4*>(out + v * 32 + c + i) = acc;
+    *reinterpret_cast<device float4*>(out + (b * D * H * W + v) * 32 + c + i) = acc;
 }
 // Match the native instance norm partition order, including bias rounding.
 threadgroup_barrier(mem_flags::mem_device);
@@ -61,8 +62,8 @@ if (lane < 32) {
     float sum = 0.0f, offset = bias[lane];
     #pragma clang loop unroll_count(8)
     for (int i = 0; i < 256; ++i)
-        sum += out[(g * 256 + i) * 32 + lane] + offset;
-    raw[g * 32 + lane] = sum;
+        sum += out[(b * D * H * W + g * 256 + i) * 32 + lane] + offset;
+    raw[(b * (D * H * W / 256) + g) * 32 + lane] = sum;
 }
 """
 
@@ -77,16 +78,17 @@ def _stem_kernel() -> MetalKernel:
 
 
 def stem_with_sums(values: array, weight: array, bias: array) -> tuple[array, array]:
-    """Convolve one input and collect complete 256-voxel partitions in spatial order."""
+    """Convolve one channel and collect 256-voxel sums independently for each sample."""
     mx, _ = import_mlx()
     if (
-        values.ndim != 5 or values.shape[0] != 1 or values.shape[-1] != 1
-        or not 0 < values.size < 2**27 or values.size % 256 or weight.shape != (32, 3, 3, 3, 1)
+        values.ndim != 5 or values.shape[0] not in (1, 2, 4) or values.shape[-1] != 1
+        or not 0 < values.size < 2**27 or values.size % (256 * values.shape[0])
+        or weight.shape != (32, 3, 3, 3, 1)
         or bias.shape != (32,) or not values.dtype == weight.dtype == bias.dtype == mx.float32
     ):
         raise ContractError("expected one FP32 channel in 256-voxel groups, 32 filters and offsets")
-    _, depth, height, width, _ = values.shape
-    partitions = values.size // 256
+    batch, depth, height, width, _ = values.shape
+    partitions = depth * height * width // 256
     packed = mx.contiguous(mx.reshape(weight, (32, 27)).T)
     # This shader admits only 384 threads per group on M1 Max. Preserve the
     # 256-voxel sum partition by computing a whole voxel per lane there.
@@ -95,8 +97,8 @@ def stem_with_sums(values: array, weight: array, bias: array) -> tuple[array, ar
     result, sums = _stem_kernel()(
         inputs=[values, packed, bias],
         template=[("LANES", lanes), ("D", depth), ("H", height), ("W", width)],
-        grid=(partitions * threads, 1, 1), threadgroup=(threads, 1, 1),
-        output_shapes=[(1, depth, height, width, 32), (1, partitions, 32, 1)],
+        grid=(partitions * threads, 1, batch), threadgroup=(threads, 1, 1),
+        output_shapes=[(batch, depth, height, width, 32), (batch, partitions, 32, 1)],
         output_dtypes=[mx.float32, mx.float32],
     )
     return result, sums

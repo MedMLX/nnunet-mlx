@@ -117,6 +117,30 @@ def readiness() -> dict[str, object]:
     return {"ready": True, "reason": None, "setup_hint": None}
 
 
+def _check_preparation(
+    folds: Sequence[int | str] | None, source_profile: str | None, precision: str,
+    step_fraction: object, use_mirroring: object,
+) -> tuple[int | str, ...] | None:
+    """Check shared predictor options before either entry point resolves weights."""
+    from nnunet_mlx.model.metadata import validate_folds
+    from nnunet_mlx.prediction.source import resolve_inference_source_profile
+
+    parse_boolean(use_mirroring, name="use_mirroring")
+    selected = (
+        None
+        if folds is None
+        else validate_folds(cast(Sequence[int | str], parse_sequence(folds, name="folds")))
+    )
+    step = parse_number(step_fraction, name="step_fraction")
+    if not 0 < step <= 1:
+        raise ContractError(f"step_fraction must be in (0, 1], got {step_fraction}")
+    if precision not in ("fast-fp32", "fast-fp16", SOURCE_FLOAT32):
+        raise ContractError(f"unsupported precision {precision!r}")
+    if source_profile is not None:
+        resolve_inference_source_profile(source_profile)
+    return selected
+
+
 def check_request(
     image_paths: Sequence[PathLike],
     *,
@@ -139,9 +163,6 @@ def check_request(
             folds, ``step_fraction``, ``precision`` or ``source_profile``; or an
             ``output_dir`` that is not a directory.
     """
-    from nnunet_mlx.model.metadata import validate_folds
-    from nnunet_mlx.prediction.source import resolve_inference_source_profile
-
     with _reported_as("input"):
         paths = cast(object, image_paths)
         if not isinstance(paths, list | tuple) or not paths or not all(
@@ -159,24 +180,11 @@ def check_request(
                 raise ContractError(
                     f"nnU-Net input must be a NIfTI image (.nii or .nii.gz): {image}"
                 )
-        for name, flag in (
-            ("overwrite", overwrite),
-            ("use_mirroring", use_mirroring),
-            ("save_probabilities", save_probabilities),
-        ):
-            parse_boolean(flag, name=name)
-        selected_folds = (
-            None
-            if folds is None
-            else validate_folds(cast(Sequence[int | str], parse_sequence(folds, name="folds")))
+        parse_boolean(overwrite, name="overwrite")
+        parse_boolean(save_probabilities, name="save_probabilities")
+        selected_folds = _check_preparation(
+            folds, source_profile, precision, step_fraction, use_mirroring,
         )
-        step = parse_number(step_fraction, name="step_fraction")
-        if not 0 < step <= 1:
-            raise ContractError(f"step_fraction must be in (0, 1], got {step_fraction}")
-        if precision not in {"fast-fp32", "fast-fp16", SOURCE_FLOAT32}:
-            raise ContractError(f"unsupported precision {precision!r}")
-        if source_profile is not None:
-            resolve_inference_source_profile(source_profile)
         output = Path(output_dir).expanduser()
         if output.exists() and not output.is_dir():
             raise ContractError(f"output_dir must be a directory: {output}")
@@ -493,7 +501,7 @@ class NnUNetModel:
     """
 
     def __init__(
-        self, *, weights_path: PathLike, configuration: str | None = None,
+        self, *, weights_path: PathLike | Callable[[], PathLike], configuration: str | None = None,
         folds: Sequence[int | str] | None = None, checkpoint_name: str = "checkpoint_final",
         source_profile: str | None = None, precision: str = "fast-fp32",
         step_fraction: float = 0.5, use_mirroring: bool = True,
@@ -501,27 +509,22 @@ class NnUNetModel:
     ) -> None:
         """Load and bind the selected model once; cases are supplied to :meth:`run`."""
         from nnunet_mlx.model.folder import detect_configuration, load_model_bundle
-        from nnunet_mlx.model.metadata import validate_folds
         from nnunet_mlx.prediction.pipeline import ModelFolderPredictor
         from nnunet_mlx.prediction.source import DEFAULT_INFERENCE_SOURCE_PROFILE
         from nnunet_mlx.runtime import import_mlx, runtime_info
 
-        folder = Path(weights_path).expanduser().absolute()
         resolved_profile = (
             DEFAULT_INFERENCE_SOURCE_PROFILE if source_profile is None else source_profile
         )
         with _reported_as("input"):
             if Path(checkpoint_name).name != checkpoint_name or checkpoint_name in {".", ".."}:
                 raise ContractError("checkpoint_name must name a checkpoint directory or file")
-            selected_folds = (
-                None
-                if folds is None
-                else validate_folds(cast(Sequence[int | str], parse_sequence(folds, name="folds")))
+            selected_folds = _check_preparation(
+                folds, source_profile, precision, step_fraction, use_mirroring,
             )
-            parse_boolean(use_mirroring, name="use_mirroring")
-            step = parse_number(step_fraction, name="step_fraction")
-            if not 0 < step <= 1:
-                raise ContractError("step_fraction must be in (0, 1]")
+        if not isinstance(weights_path, str | os.PathLike):
+            weights_path = weights_path()
+        folder = Path(cast(PathLike, weights_path)).expanduser().absolute()
         with _reported_as("asset"):
             resolved_configuration = (
                 detect_configuration(
@@ -604,14 +607,15 @@ class NnUNetModel:
 
 
 def load_model(
-    *, weights_path: PathLike, configuration: str | None = None,
+    *, weights_path: PathLike | Callable[[], PathLike], configuration: str | None = None,
     folds: Sequence[int | str] | None = None, checkpoint_name: str = "checkpoint_final",
     source_profile: str | None = None, precision: str = "fast-fp32", step_fraction: float = 0.5,
     use_mirroring: bool = True, patch_size: tuple[int, ...] | None = None,
 ) -> NnUNetModel:
     """Load a converted model folder once to segment several cases.
 
-    The arguments mean what they mean in :func:`run`; the returned model's
+    A callable ``weights_path`` resolves the folder after option validation.
+    Other arguments mean what they mean in :func:`run`. The returned model's
     ``run`` takes the per-case ones. Close it, or use it as a context manager.
     """
     return NnUNetModel(

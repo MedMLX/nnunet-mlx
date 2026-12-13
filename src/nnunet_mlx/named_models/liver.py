@@ -13,10 +13,13 @@ from medmlx_core.weights import model_folder
 from nnunet_mlx import medmlx
 from nnunet_mlx.medmlx_types import RunResult
 from nnunet_mlx.named_models import READINESS
+from nnunet_mlx.named_models._cohort import SingleImageModel
 
 if TYPE_CHECKING:
     from medmlx_core.declarations import EstimateImage
 
+
+_CONFIGURATION = "3d_fullres"
 
 MODEL = {
     "id": "nnunet-liver", "label": "nnU-Net liver CT", "task": "segmentation",
@@ -115,43 +118,14 @@ def run(
     return medmlx.segment_case(
         weights_path=lambda: model_folder("nnunet-liver", weights_path),
         image_paths=[image_path], output_dir=output_dir,
-        configuration="3d_fullres", overwrite=overwrite,
+        configuration=_CONFIGURATION, overwrite=overwrite,
         patch_size=tile, precision=precision,
         grid_of="image_path", use_mirroring=use_mirroring, step_fraction=step_fraction,
     )
 
 
-class LiverModel:
-    """The liver model loaded once; :meth:`run` takes the per-CT arguments."""
-
-    def __init__(self, model: medmlx.NnUNetModel) -> None:
-        """Own ``model``, released by :meth:`close`."""
-        self._model = model
-
-    def run(
-        self, *, image_path: PathLike, output_dir: PathLike, overwrite: bool = False,
-    ) -> RunResult:
-        """Segment one CT with the loaded model; see :func:`run`.
-
-        Raises:
-            RuntimeError: The model is closed.
-        """
-        return self._model.segment_case(
-            image_paths=[image_path], output_dir=output_dir, overwrite=overwrite,
-            grid_of="image_path",
-        )
-
-    def close(self) -> None:
-        """Release the model; later :meth:`run` calls raise ``RuntimeError``."""
-        self._model.close()
-
-    def __enter__(self) -> LiverModel:
-        """Return this model for a ``with`` block that closes it on exit."""
-        return self
-
-    def __exit__(self, *args: object) -> None:
-        """Close the model."""
-        self.close()
+class LiverModel(SingleImageModel):
+    """The liver model loaded once for a series of CTs."""
 
 
 def load_model(
@@ -164,9 +138,9 @@ def load_model(
     The arguments mean what they mean in :func:`run`.
     """
     tile = _patch(patch_size, precision)
-    folder = model_folder("nnunet-liver", weights_path)
     return LiverModel(medmlx.load_model(
-        weights_path=folder, configuration="3d_fullres",
+        weights_path=lambda: model_folder("nnunet-liver", weights_path),
+        configuration=_CONFIGURATION,
         use_mirroring=use_mirroring, step_fraction=step_fraction,
         patch_size=tile, precision=precision,
     ))

@@ -16,6 +16,7 @@ import numpy.typing as npt
 from medmlx_core.typing import IndexedUpdates, MlxRuntime
 
 from nnunet_mlx.errors import ContractError
+from nnunet_mlx.kernels.metal_mirror import add_mirrored_view
 from nnunet_mlx.runtime import import_mlx
 
 if TYPE_CHECKING:
@@ -1051,8 +1052,9 @@ def mirrored_prediction(
     Mirrored inputs are made contiguous before the network; outputs stay on
     Metal. When retaining all views would exceed 256 MiB, the first forward and each
     running sum finish before starting the next decoder. Smaller heads
-    retain queued execution: synchronizing each sum slowed the three-class liver
-    tile. For a deterministic model on a spatially constant input, each view
+    retain queued execution. The three-class CT plans queue a single inverse
+    mirror and FP32 add so earlier logits can be released between forwards.
+    For a deterministic model on a spatially constant input, each view
     reuses the first forward. Its logits can be asymmetric near padding, so
     every output is still flipped back and added in the original order.
     """
@@ -1073,10 +1075,14 @@ def mirrored_prediction(
     if not axes:
         return prediction
     shared = prediction if constant_input else None
+    fused = (
+        num_classes == 3 and tile.shape in ((1, 128, 128, 128, 1), (1, 192, 192, 192, 1))
+        and sorted(axes) == [0, 1, 2] and _can_share_forward(model)
+    )
     count = 1
     evaluate_sum = prediction.nbytes * (1 << len(axes)) > _MIRROR_OUTPUT_BUDGET_BYTES
-    submit_first = mx.eval if evaluate_sum else mx.async_eval
-    submit_first(prediction)
+    submit = mx.eval if evaluate_sum else mx.async_eval
+    submit(prediction)
     for axis_count in range(1, len(axes) + 1):
         for selected in combinations(axes, axis_count):
             mlx_axes = tuple(axis + 1 for axis in selected)
@@ -1086,14 +1092,19 @@ def mirrored_prediction(
                 _validate_prediction(raw_prediction, expected_shape, mx)
             else:
                 raw_prediction = shared
-            current = mx.flip(cast("array", raw_prediction), axis=mlx_axes)
-            mx.async_eval(current)
-            prediction = prediction + current
-            if evaluate_sum:
-                mx.eval(prediction)
+            if fused:
+                prediction = add_mirrored_view(prediction, cast("array", raw_prediction), selected)
+                submit(prediction)
+            else:
+                current = mx.flip(cast("array", raw_prediction), axis=mlx_axes)
+                mx.async_eval(current)
+                prediction = prediction + current
+                if evaluate_sum:
+                    mx.eval(prediction)
+                del current
             count += 1
-            del current, raw_prediction
-    return prediction / count
+            del raw_prediction
+    return prediction if fused else prediction / count
 
 
 def _validate_prediction(

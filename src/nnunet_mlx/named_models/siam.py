@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import cast
 
@@ -14,12 +15,14 @@ from nnunet_mlx import medmlx
 from nnunet_mlx.errors import ContractError
 from nnunet_mlx.medmlx_types import RunResult
 from nnunet_mlx.named_models import READINESS
+from nnunet_mlx.named_models._cohort import SingleImageModel
 from nnunet_mlx.prediction.source import SIAM_SOURCE_PROFILE
 
 MODEL = {
     "id": "siam", "label": "SIAM head tissue segmentation", "task": "segmentation",
     "readiness": READINESS,
     "run": "nnunet_mlx.named_models.siam:run",
+    "cohort": "nnunet_mlx.named_models.siam:load_model",
     "summary": "Contrast-agnostic full-head tissue segmentation of one MRI or CT volume "
                "(SIAM v0.3, with an anomaly label).",
     # Measured MLX peak for a full-head T1 (five folds, 40 tiles, M5 Max); grows with FOV.
@@ -62,6 +65,51 @@ def run(
         fold: Optional single fold; by default every fold in the model folder is used.
         precision: ``"fast-fp32"`` (default), or opt-in ``"fast-fp16"`` / ``"source-fp32"``.
     """
+    def predict(image: Path, destination: Path, replace: bool) -> RunResult:
+        return medmlx.segment_case(
+            weights_path=lambda: model_folder("siam", weights_path),
+            image_paths=[image], output_dir=destination, overwrite=replace,
+            folds=None if fold is None else [fold], grid_of="image_path",
+            source_profile=SIAM_SOURCE_PROFILE, precision=precision, use_mirroring=False,
+        )
+
+    return _segment(
+        image_path, output_dir, overwrite, voxel_size, predict, fold=fold, precision=precision,
+    )
+
+
+class SiamModel(SingleImageModel):
+    """Apply SIAM's orientation and voxel-size handling separately to every volume."""
+
+    def run(
+        self, *, image_path: PathLike, output_dir: PathLike, overwrite: bool = False,
+        voxel_size: float | None = None,
+    ) -> RunResult:
+        """Predict in canonical orientation and restore this case's original grid."""
+        return _segment(image_path, output_dir, overwrite, voxel_size, self._predict)
+
+    def _predict(self, image: Path, destination: Path, replace: bool) -> RunResult:
+        return super().run(image_path=image, output_dir=destination, overwrite=replace)
+
+
+def load_model(
+    *, weights_path: PathLike | None = None, fold: int | None = None,
+    precision: str = "fast-fp32",
+) -> SiamModel:
+    """Load SIAM v0.3 for repeated head MRI or CT segmentation."""
+    return SiamModel(medmlx.load_model(
+        weights_path=lambda: model_folder("siam", weights_path),
+        folds=None if fold is None else [fold],
+        source_profile=SIAM_SOURCE_PROFILE, precision=precision, use_mirroring=False,
+    ))
+
+
+def _segment(
+    image_path: PathLike, output_dir: PathLike, overwrite: bool, voxel_size: float | None,
+    predict: Callable[[Path, Path, bool], RunResult], *, fold: int | None = None,
+    precision: str = "fast-fp32",
+) -> RunResult:
+    """Share input checks, canonicalization and atomic publication across both entry points."""
     from importlib import import_module
     from tempfile import TemporaryDirectory
 
@@ -100,19 +148,12 @@ def run(
     source = nibabel.load(str(source_path))
     if int(source.ndim) != 3:
         raise InvalidInputError(f"SIAM takes one 3-D volume, got shape {source.shape}")
-    folder = model_folder("siam", weights_path)
-    folds = None if fold is None else [fold]
     source_affine = np.asarray(source.affine, dtype=np.float64)
     ornt = orientations.io_orientation(source_affine)
     ras = orientations.axcodes2ornt("RAS")
     if voxel_size is None and np.array_equal(ornt, ras):
         # Upstream predicts RAS inputs directly, without rewriting them.
-        return medmlx.segment_case(
-            weights_path=folder, image_paths=[source_path], output_dir=output_dir,
-            folds=folds, overwrite=overwrite,
-            grid_of="image_path", source_profile=SIAM_SOURCE_PROFILE,
-            precision=precision, use_mirroring=False,
-        )
+        return predict(source_path, output, overwrite)
     # torchio.ToCanonical, used upstream, is this nibabel reorientation: voxels are
     # permuted and flipped, never interpolated, and saved as float32.
     canonical = source.as_reoriented(ornt)
@@ -127,12 +168,7 @@ def run(
             nibabel.Nifti1Image(np.asarray(canonical.get_fdata(), dtype=np.float32), affine),
             staged_input,
         )
-        result = medmlx.segment_case(
-            weights_path=folder, image_paths=[staged_input], output_dir=Path(staging) / "out",
-            folds=folds,
-            overwrite=False, grid_of="image_path", source_profile=SIAM_SOURCE_PROFILE,
-            precision=precision, use_mirroring=False,
-        )
+        result = predict(staged_input, Path(staging) / "out", False)
         staged = nibabel.load(result["outputs"]["mask"])
         labels = np.asarray(staged.dataobj)
         # The mask is on the canonical voxel grid; invert the reorientation exactly.

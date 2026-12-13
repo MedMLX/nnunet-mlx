@@ -126,22 +126,24 @@ def _project_kernel() -> MetalKernel:
 def project_2x2x2(values: array, weight: array, bias: array) -> array | None:
     """Write disjoint FP32 decoder blocks directly, without a projected volume."""
     mx, _ = import_mlx()
-    if values.ndim != 5 or values.shape[0] != 1 or values.shape[-1] not in (64, 128):
+    if values.ndim != 5 or values.shape[0] not in (1, 2, 4) or values.shape[-1] not in (64, 128):
         return None
-    _, depth, height, width, channels = values.shape
+    batch, depth, height, width, channels = values.shape
     spatial = depth * height * width
     outputs = channels // 2
     if (
-        spatial < 32**3 or spatial % 16 or spatial * 8 * outputs >= 2**32
+        spatial < 32**3 or spatial % 16 or batch * spatial * 8 * outputs >= 2**32
         or weight.shape != (outputs, 2, 2, 2, channels) or bias.shape != (outputs,)
         or not values.dtype == weight.dtype == bias.dtype == mx.float32
     ):
         return None
+    # The disjoint 2x2x2 writes double depth without reading neighbors, so
+    # consecutive samples can share the flattened depth index.
     return _project_kernel()(
         inputs=[values, weight, bias],
         template=[("H", height), ("W", width), ("C", channels), ("O", outputs)],
-        grid=(spatial * 2, 8 * outputs // 32, 1), threadgroup=(32, 1, 1),
-        output_shapes=[(1, 2 * depth, 2 * height, 2 * width, outputs)],
+        grid=(batch * spatial * 2, 8 * outputs // 32, 1), threadgroup=(32, 1, 1),
+        output_shapes=[(batch, 2 * depth, 2 * height, 2 * width, outputs)],
         output_dtypes=[mx.float32],
     )[0]
 

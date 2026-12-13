@@ -10,11 +10,15 @@ from medmlx_core.weights import model_folder
 from nnunet_mlx import medmlx
 from nnunet_mlx.medmlx_types import RunResult
 from nnunet_mlx.named_models import READINESS
+from nnunet_mlx.named_models._cohort import MultiImageModel
+
+_CONFIGURATION = "3d_fullres_resenc_bs80"
 
 MODEL = {
     "id": "nnunet-autopet", "label": "nnU-Net AutoPET II", "task": "segmentation",
     "readiness": READINESS,
     "run": "nnunet_mlx.named_models.autopet:run",
+    "cohort": "nnunet_mlx.named_models.autopet:load_model",
     # Measured MLX peak for a 400x400x284 whole-body PET/CT; larger inputs need more.
     "peak_memory_gb": 4.8,
     "summary": "Tumor lesion segmentation of co-registered CT and SUV PET volumes.",
@@ -52,6 +56,17 @@ def run(
     return medmlx.segment_case(
         weights_path=lambda: model_folder("nnunet-autopet", weights_path),
         image_paths=list(channels.values()), output_dir=output_dir,
-        configuration="3d_fullres_resenc_bs80", overwrite=overwrite,
+        configuration=_CONFIGURATION, overwrite=overwrite,
         grid_of="image_paths", use_mirroring=use_mirroring, step_fraction=step_fraction,
     )
+
+
+def load_model(
+    *, weights_path: PathLike | None = None, use_mirroring: bool = True,
+    step_fraction: float = 0.5,
+) -> MultiImageModel:
+    """Load the AutoPET ensemble for co-registered CT and SUV PET pairs."""
+    return MultiImageModel(medmlx.load_model(
+        weights_path=lambda: model_folder("nnunet-autopet", weights_path),
+        configuration=_CONFIGURATION, use_mirroring=use_mirroring, step_fraction=step_fraction,
+    ), CHANNELS)

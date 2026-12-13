@@ -43,11 +43,12 @@ def test_tiled_conv3d_matches_native_bits_for_strided_inputs_and_weights(
 
 
 @pytest.mark.metal
-def test_bottleneck_matches_native_bits_for_strided_views() -> None:
+@pytest.mark.parametrize("batch", [1, 4])
+def test_bottleneck_matches_native_bits_for_strided_views(batch: int) -> None:
     """Check channel offsets, padding and all 320 output features."""
     mx, _ = import_mlx()
     rng = np.random.default_rng(128)
-    values = mx.array(rng.standard_normal((1, 8, 8, 8, 321), dtype=np.float32))[..., 1:]
+    values = mx.array(rng.standard_normal((batch, 8, 8, 8, 321), dtype=np.float32))[..., 1:]
     weight = mx.array(rng.standard_normal((320, 3, 3, 3, 321), dtype=np.float32))[..., 1:]
     result = bottleneck_conv3d(values, weight)
     assert result is not None

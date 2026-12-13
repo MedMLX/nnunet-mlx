@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import pickle
 from collections.abc import Callable, Sequence
@@ -29,8 +30,8 @@ from nnunet_reference.runner_network import build_network
 from nnunet_mlx import medmlx
 from nnunet_mlx.model.factory import build_model_from_plans
 from nnunet_mlx.model.folder import load_model_bundle
+from nnunet_mlx.named_models import autopet, brats, liver, mrsegmentator, pancreas, siam
 from nnunet_mlx.named_models import folder as folder_runner
-from nnunet_mlx.named_models import liver, siam
 from nnunet_mlx.plans import PlansContract
 from nnunet_mlx.prediction import export, pipeline
 from nnunet_mlx.prediction.inference import ArrayPredictor
@@ -65,6 +66,8 @@ def _converted_folder(
     recording: RunnerFixture | None = None,
     trainer_name: str = "nnUNetTrainer",
     source_profile: str = DEFAULT_INFERENCE_SOURCE_PROFILE,
+    configuration: str = "3d_fullres",
+    input_channels: int = 1,
 ) -> Path:
     """Write a model folder with seeded MLX or regenerated upstream weights."""
 
@@ -72,15 +75,15 @@ def _converted_folder(
     folder.mkdir()
     (folder / "plans.json").write_text(json.dumps(plans), encoding="utf-8")
     (folder / "dataset.json").write_text(json.dumps(dataset_json), encoding="utf-8")
-    topology = PlansContract.from_payload(plans, configuration="3d_fullres").topology_payload()
+    topology = PlansContract.from_payload(plans, configuration=configuration).topology_payload()
     mx, _ = import_mlx()
     folds: list[dict[str, object]] = []
     for fold in (0, 1):
         mx.random.seed(910 + fold)
         model = build_model_from_plans(
             topology,
-            configuration="3d_fullres",
-            input_channels=1,
+            configuration=configuration,
+            input_channels=input_channels,
             output_channels=2,
         )
         if recording is not None:
@@ -93,7 +96,7 @@ def _converted_folder(
             state=InferenceCheckpointState(
                 identity=CheckpointIdentity(
                     trainer_name=trainer_name,
-                    configuration="3d_fullres",
+                    configuration=configuration,
                     fold=fold,
                 ),
                 current_epoch=None,
@@ -113,7 +116,7 @@ def _converted_folder(
     manifest = {
         "schema_version": CONVERSION_SCHEMA,
         "engine_version": version("nnunet-mlx"),
-        "configuration": "3d_fullres",
+        "configuration": configuration,
         "source_profile": source_profile,
         "architecture": PLAIN,
         "spatial_dims": 3,
@@ -155,6 +158,79 @@ def case(
     source = tmp_path / "case_0000.nii.gz"
     nib.save(nib.Nifti1Image(data, INPUT_AFFINE), source)
     return folder, source
+
+
+@pytest.mark.metal
+@pytest.mark.parametrize(("name", "configuration", "channels"), [
+    ("pancreas", "3d_fullres_bs4", ("ct",)),
+    ("mrsegmentator", "3d_fullres_bs8", ("mri",)),
+    ("autopet", "3d_fullres_resenc_bs80", ("ct", "pet")),
+    ("brats", "3d_fullres", ("t1", "t1ce", "t2", "flair")),
+])
+def test_named_cohort_matches_individual_segmentation(
+    name: str, configuration: str, channels: tuple[str, ...],
+    tiny_model_plans: dict[str, object], tiny_model_dataset: dict[str, object], tmp_path: Path,
+) -> None:
+    """Exercise the named configurations with small seeded models on Metal."""
+    from nnunet_mlx.prediction.source import MRSEGMENTATOR_SOURCE_PROFILE
+
+    count = len(channels)
+    configs = cast(dict[str, dict[str, object]], tiny_model_plans["configurations"])
+    configs[configuration] = {"inherits_from": "base"}
+    configs["base"]["normalization_schemes"] = ["NoNormalization"] * count
+    configs["base"]["use_mask_for_norm"] = [False] * count
+    tiny_model_plans["foreground_intensity_properties_per_channel"] = {
+        str(i): {} for i in range(count)
+    }
+    tiny_model_dataset["channel_names"] = {str(i): key for i, key in enumerate(channels)}
+    profile, trainer = DEFAULT_INFERENCE_SOURCE_PROFILE, "nnUNetTrainer"
+    if name == "mrsegmentator":
+        tiny_model_plans["dataset_name"] = "Dataset050_ukbb_inhouse_nako"
+        profile, trainer = MRSEGMENTATOR_SOURCE_PROFILE, "nnUNetTrainerNoMirroring"
+    folder = _converted_folder(
+        tmp_path, tiny_model_plans, tiny_model_dataset, input_channels=count,
+        configuration=configuration, source_profile=profile, trainer_name=trainer,
+    )
+    images = {key: tmp_path / f"{key}.nii.gz" for key in channels}
+    for i, path in enumerate(images.values()):
+        data = np.random.default_rng(i).normal(size=(10, 9, 7)).astype(np.float32)
+        nib.save(nib.Nifti1Image(data, INPUT_AFFINE), path)
+    single, batch = tmp_path / "individual", tmp_path / "batch"
+    if name == "pancreas":
+        reference = pancreas.run(image_path=images["ct"], weights_path=folder, output_dir=single)
+        with pancreas.load_model(weights_path=folder) as ct:
+            result = ct.run(image_path=images["ct"], output_dir=batch)
+    elif name == "mrsegmentator":
+        reference = mrsegmentator.run(
+            image_path=images["mri"], weights_path=folder, fast=True, fold=1, output_dir=single,
+        )
+        with mrsegmentator.load_model(weights_path=folder, fast=True, fold=1) as mr:
+            result = mr.run(image_path=images["mri"], output_dir=batch)
+        assert result["details"]["folds"] == [1]
+        assert result["details"]["precision"] == "source-fp32"
+    else:
+        if name == "brats":
+            reference = brats.run(
+                image_paths=images, weights_path=folder, fold=1, output_dir=single,
+            )
+            loaded = brats.load_model(weights_path=folder, fold=1)
+        else:
+            reference = autopet.run(
+                image_paths=images, weights_path=folder, output_dir=single, step_fraction=1.0,
+            )
+            loaded = autopet.load_model(weights_path=folder, step_fraction=1.0)
+        with loaded:
+            with pytest.raises(InvalidInputError, match="missing"):
+                loaded.run(image_paths={}, output_dir=batch)
+            # Request order must never change the network's modality order.
+            result = loaded.run(image_paths=dict(reversed(images.items())), output_dir=batch)
+    expected = nib.load(reference["outputs"]["mask"])
+    actual = nib.load(result["outputs"]["mask"])
+    np.testing.assert_array_equal(np.asarray(actual.dataobj), np.asarray(expected.dataobj))
+    np.testing.assert_array_equal(actual.affine, expected.affine)
+    assert result["artifacts"] == reference["artifacts"]
+    assert result["details"]["folds"] == reference["details"]["folds"]
+    assert result["details"]["step_fraction"] == reference["details"]["step_fraction"]
 
 
 def test_liver_memory_estimate_depends_on_tile_precision_and_image_extent() -> None:
@@ -501,6 +577,9 @@ def test_loaded_liver_model_matches_isolated_cases_and_bounds_model_memory(
     prepared = liver.load_model(weights_path=str(folder))
     active: list[int] = []
     try:
+        # The counter is process-wide. Collect cycles from earlier tests once,
+        # before measuring the loaded model across consecutive cases.
+        gc.collect()
         for index in range(24):
             result = prepared.run(
                 image_path=str(source), output_dir=str(tmp_path / f"case{index}")
@@ -508,6 +587,7 @@ def test_loaded_liver_model_matches_isolated_cases_and_bounds_model_memory(
             actual = nib.load(result["outputs"]["mask"])
             np.testing.assert_array_equal(np.asarray(actual.dataobj), np.asarray(expected.dataobj))
             np.testing.assert_array_equal(actual.affine, expected.affine)
+            mx.synchronize()
             active.append(mx.get_active_memory())
         with pytest.raises(InvalidInputError):
             prepared.run(image_path=str(source), output_dir=str(tmp_path / "case0"))
@@ -791,6 +871,24 @@ def test_siam_runner_predicts_in_canonical_order_and_restores_the_input_grid(
     assert result["details"]["precision"] == "fast-fp32"
     restored = nib.as_closest_canonical(mask)
     assert np.array_equal(restored.dataobj, nib.load(expected["outputs"]["mask"]).dataobj)
+    scaled = siam.run(
+        image_path=source, weights_path=siam_model, fold=1,
+        output_dir=tmp_path / "scaled", voxel_size=1.4,
+    )
+    with siam.load_model(weights_path=siam_model, fold=1) as loaded:
+        with pytest.raises(InvalidInputError, match="voxel_size"):
+            loaded.run(image_path=source, output_dir=tmp_path / "invalid", voxel_size=0)
+        for index, (path, spacing, reference) in enumerate((
+            (source, 1.4, nib.load(scaled["outputs"]["mask"])),
+            (source, None, mask),
+            (canonical_path, None, restored),
+        )):
+            case = loaded.run(
+                image_path=path, output_dir=tmp_path / f"case{index}", voxel_size=spacing,
+            )
+            actual = nib.load(case["outputs"]["mask"])
+            np.testing.assert_array_equal(actual.affine, reference.affine)
+            np.testing.assert_array_equal(np.asarray(actual.dataobj), np.asarray(reference.dataobj))
 
 
 def test_siam_runner_forwards_precision_and_rejects_unknown_value(

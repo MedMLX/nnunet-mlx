@@ -159,6 +159,7 @@ _BOTTLENECK = r"""
     uint row = ((lane / 4) & 4) + ((lane / 2) % 4);
     uint col = ((lane / 4) & 2) * 2 + (lane % 2) * 2;
     uint p = first + row;
+    uint batch = threadgroup_position_in_grid.z;
     int z = 2 * int(p / 16) - 1, y = 2 * int(p / 4 % 4) - 1, x = 2 * int(p % 4) - 1;
     metal::simdgroup_float8x8 acc(0.0f);
     // Match MLX's 16-channel blocks, including the order of the two 8-wide products.
@@ -167,7 +168,7 @@ _BOTTLENECK = r"""
             int dz = z + tap / 9, dy = y + (tap / 3) % 3, dx = x + tap % 3;
             // The last center is at 6, so only the lower edge needs padding.
             bool valid = dx >= 0 && dy >= 0 && dz >= 0;
-            int base = ((dz * 8 + dy) * 8 + dx) * 320;
+            int base = (((int(batch) * 8 + dz) * 8 + dy) * 8 + dx) * 320;
             #pragma clang loop unroll(full)
             for (int k = block; k < block + 16; k += 8) {
                 metal::simdgroup_float8x8 a, b;
@@ -181,7 +182,7 @@ _BOTTLENECK = r"""
             }
         }
     }
-    simdgroup_store(acc, result + first * 320 + feature, 320);
+    simdgroup_store(acc, result + (batch * 64 + first) * 320 + feature, 320);
 """
 
 
@@ -195,14 +196,15 @@ def _bottleneck_kernel() -> MetalKernel:
 
 
 def bottleneck_conv3d(values: array, weight: array) -> array | None:
-    """Handle the single 8³ FP32 bottleneck with stride two and unit padding and dilation."""
+    """Handle 8³ FP32 bottlenecks with stride two and unit padding and dilation."""
     mx, _ = import_mlx()
     if (
-        values.shape != (1, 8, 8, 8, 320) or weight.shape != (320, 3, 3, 3, 320)
+        values.shape[1:] != (8, 8, 8, 320) or values.shape[0] not in (1, 2, 4)
+        or weight.shape != (320, 3, 3, 3, 320)
         or values.dtype != mx.float32 or weight.dtype != mx.float32
     ):
         return None
     return _bottleneck_kernel()(
-        inputs=[values, weight], grid=(8 * 32, 40, 1), threadgroup=(32, 1, 1),
-        output_shapes=[(1, 4, 4, 4, 320)], output_dtypes=[mx.float32],
+        inputs=[values, weight], grid=(8 * 32, 40, values.shape[0]), threadgroup=(32, 1, 1),
+        output_shapes=[(values.shape[0], 4, 4, 4, 320)], output_dtypes=[mx.float32],
     )[0]

@@ -70,7 +70,17 @@ Each released model is a module of `nnunet_mlx.named_models` with its own `run`:
 
 Every `run` takes `output_dir`, `weights_path` and `overwrite`, and returns the label
 map on the input grid as `outputs["mask"]`, with a `label_map` artifact listing its labels.
-`nnunet_mlx.named_models.liver.load_model()` keeps the liver model loaded for several CTs:
+
+### Run a cohort
+
+Liver, pancreas, AutoPET, BraTS, MRSegmentator and SIAM v0.3 support
+`medmlx.start_cohort` in Python, `medmlx cohort` on the command line and
+`run_cohort` over MCP. Set weights and model options once in `preparation`.
+Give each case a unique `case_id`, its own `output_dir` and the input fields
+listed above. For SIAM, set `voxel_size` per case if needed.
+
+For a Python loop, call the module's `load_model()` once and pass each scan to
+`model.run()`. This example segments two liver CTs.
 
 ```python
 from nnunet_mlx.named_models.liver import load_model
@@ -79,6 +89,8 @@ with load_model() as model:
     for name in ("a", "b"):
         model.run(image_path=f"{name}.nii.gz", output_dir=f"out/{name}")
 ```
+
+### Model settings
 
 - **Liver** runs its one fold. Liver and AutoPET take `use_mirroring` and
   `step_fraction`: the released setting runs eight mirrored passes per tile at step

@@ -98,6 +98,47 @@ def test_mirrored_running_sum_preserves_order_bitwise(classes: int) -> None:
 
 
 @pytest.mark.metal
+def test_inverse_mirror_add_keeps_each_fp32_rounding_boundary() -> None:
+    """Exercise all flips in a noncanonical order and check cancellation before division."""
+    from itertools import combinations
+
+    from nnunet_mlx.kernels.metal_mirror import add_mirrored_view
+
+    mx, _ = import_mlx()
+    rng = np.random.default_rng(41)
+    shape = (1, 4, 8, 16, 3)
+    expected = rng.standard_normal(shape, dtype=np.float32)
+    expected[..., 0] = 2**24
+    total = mx.array(expected.copy())
+    for count in range(1, 4):
+        for axes in combinations((2, 0, 1), count):
+            data = rng.standard_normal(shape, dtype=np.float32)
+            data[..., 0] = -(2**24) if axes == (0,) else 1
+            total = add_mirrored_view(total, mx.array(data), axes)
+            expected += np.flip(data, axis=tuple(axis + 1 for axis in axes))
+            if count == 3:
+                expected /= 8
+            np.testing.assert_array_equal(
+                host_array(total).view(np.uint32), expected.view(np.uint32)
+            )
+
+
+@pytest.mark.metal
+def test_inverse_mirror_add_checks_the_metal_buffer_layout() -> None:
+    """The kernel indexes both buffers as contiguous three-class FP32 voxels."""
+    from nnunet_mlx.errors import ContractError
+    from nnunet_mlx.kernels.metal_mirror import add_mirrored_view
+
+    mx, _ = import_mlx()
+    scores = mx.zeros((1, 4, 8, 16, 3))
+    for other in (scores[..., :2], scores.astype(mx.float16), scores[:, :1]):
+        with pytest.raises(ContractError, match="single-tile"):
+            add_mirrored_view(scores, other, (0,))
+        with pytest.raises(ContractError, match="single-tile"):
+            add_mirrored_view(other, scores, (0,))
+
+
+@pytest.mark.metal
 @pytest.mark.parametrize("residual", [False, True])
 @settings(max_examples=10, deadline=None, derandomize=True)
 @given(

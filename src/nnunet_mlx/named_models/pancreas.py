@@ -8,11 +8,15 @@ from medmlx_core.weights import model_folder
 from nnunet_mlx import medmlx
 from nnunet_mlx.medmlx_types import RunResult
 from nnunet_mlx.named_models import READINESS
+from nnunet_mlx.named_models._cohort import SingleImageModel
+
+_CONFIGURATION = "3d_fullres_bs4"
 
 MODEL = {
     "id": "nnunet-pancreas", "label": "Pancreas segmentation", "task": "segmentation",
     "readiness": READINESS,
     "run": "nnunet_mlx.named_models.pancreas:run",
+    "cohort": "nnunet_mlx.named_models.pancreas:load_model",
     # Measured MLX peak for a 768x768x101 abdominal CT with mirroring; larger inputs need more.
     "peak_memory_gb": 7.2,
     "summary": "PancCTMultiTalentV2 pancreas and cancer segmentation on Metal.",
@@ -44,6 +48,16 @@ def run(
     return medmlx.segment_case(
         weights_path=lambda: model_folder("nnunet-pancreas", weights_path),
         image_paths=[image_path], output_dir=output_dir,
-        configuration="3d_fullres_bs4", folds=[fold], overwrite=overwrite,
+        configuration=_CONFIGURATION, folds=[fold], overwrite=overwrite,
         grid_of="image_path", use_mirroring=use_mirroring,
     )
+
+
+def load_model(
+    *, weights_path: PathLike | None = None, fold: int = 0, use_mirroring: bool = True,
+) -> SingleImageModel:
+    """Load the selected PancCTMultiTalentV2 fold for repeated CT segmentation."""
+    return SingleImageModel(medmlx.load_model(
+        weights_path=lambda: model_folder("nnunet-pancreas", weights_path),
+        configuration=_CONFIGURATION, folds=[fold], use_mirroring=use_mirroring,
+    ))

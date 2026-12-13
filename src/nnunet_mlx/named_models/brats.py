@@ -11,11 +11,15 @@ from medmlx_core.weights import model_folder
 from nnunet_mlx import medmlx
 from nnunet_mlx.medmlx_types import RunResult
 from nnunet_mlx.named_models import READINESS
+from nnunet_mlx.named_models._cohort import MultiImageModel
+
+_CONFIGURATION = "3d_fullres"
 
 MODEL = {
     "id": "nnunet-brats2021", "label": "nnU-Net BraTS 2021", "task": "segmentation",
     "readiness": READINESS,
     "run": "nnunet_mlx.named_models.brats:run",
+    "cohort": "nnunet_mlx.named_models.brats:load_model",
     # Measured MLX peak for a 240x240x155 four-sequence MRI; larger inputs need more.
     "peak_memory_gb": 7.5,
     "summary": "Zenodo 11582627 Dataset002_BRATS19 with its original BAMF labels.",
@@ -33,6 +37,12 @@ MODEL = {
 
 # Network channel order, as named in the checkpoint's dataset.json.
 CHANNELS = ("t1", "t1ce", "t2", "flair")
+
+
+def _folds(fold: int | None) -> list[int]:
+    if fold is not None and (type(fold) is not int or fold not in range(5)):
+        raise InvalidInputError("BraTS fold must be between 0 and 4")
+    return list(range(5)) if fold is None else [fold]
 
 
 def run(
@@ -54,13 +64,21 @@ def run(
         fold: Optional single trained fold, 0 to 4; by default all five are ensembled.
         use_mirroring: Average test-time flips as in the original runner.
     """
-    if fold is not None and fold not in range(5):
-        raise InvalidInputError("BraTS fold must be between 0 and 4")
+    folds = _folds(fold)
     channels = input_channels(image_paths, CHANNELS)
-    folds = list(range(5)) if fold is None else [fold]
     return medmlx.segment_case(
         weights_path=lambda: model_folder("nnunet-brats2021", weights_path),
         image_paths=list(channels.values()), output_dir=output_dir,
-        configuration="3d_fullres", folds=folds, overwrite=overwrite,
+        configuration=_CONFIGURATION, folds=folds, overwrite=overwrite,
         grid_of="image_paths", use_mirroring=use_mirroring,
     )
+
+
+def load_model(
+    *, weights_path: PathLike | None = None, fold: int | None = None, use_mirroring: bool = True,
+) -> MultiImageModel:
+    """Load all five BraTS folds or one selected fold for four-sequence MRI cases."""
+    return MultiImageModel(medmlx.load_model(
+        weights_path=lambda: model_folder("nnunet-brats2021", weights_path),
+        configuration=_CONFIGURATION, folds=_folds(fold), use_mirroring=use_mirroring,
+    ), CHANNELS)

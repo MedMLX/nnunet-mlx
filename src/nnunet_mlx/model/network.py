@@ -583,11 +583,11 @@ def _convolve_part_fp16(conv: Conv3d, values: array, weight: array) -> array:
 
 def _large_nax_grid(x: array) -> bool:
     """Use the M5 Max tile schedule only for large, aligned FP32 inference grids."""
-    if x.ndim != 5 or x.shape[0] != 1 or x.shape[3] % 32:
+    if x.ndim != 5 or x.shape[0] not in (1, 2, 4) or x.shape[3] % 32:
         return False
     spatial = prod(x.shape[1:4])
     return (
-        spatial >= 2**19 and spatial * max(32, x.shape[-1]) < 2**32
+        spatial >= 2**19 and x.shape[0] * spatial * max(32, x.shape[-1]) < 2**32
         and spatial % 256 == 0 and x.dtype == _mx().float32
         and nax_available(_mx()) and _mx().device_info().get("architecture") == "applegpu_g17s"
         and not tf32_active()
@@ -770,8 +770,8 @@ def _unbiased_convolution(
         packed_second = _split_packed_weight(weight, c_first, int(weight.shape[-1]))
         zero_bias = _zero_bias(int(weight.shape[0]), first.dtype)
         return (
-            nax_conv3d(first, packed_first, zero_bias, layout="ndhwc", mx=mx)
-            + nax_conv3d(second, packed_second, zero_bias, layout="ndhwc", mx=mx)
+            _native_nax(conv, first, packed_first, zero_bias)
+            + _native_nax(conv, second, packed_second, zero_bias)
         )
     if not _split_concatenated_input(conv, values):
         concatenated = mx.concatenate(values, axis=-1)
@@ -781,13 +781,20 @@ def _unbiased_convolution(
     )
 
 
+def _native_nax(conv: Conv3d, values: array, packed: array, bias: array) -> array:
+    """Keep the same tap sums as a single forward for native FP32 inference batches."""
+    mx = _mx()
+    independent = not conv.training and values.shape[0] in (2, 4) and values.dtype == mx.float32
+    return nax_conv3d(values, packed, bias, layout="ndhwc", match_single=independent, mx=mx)
+
+
 def _convolve_part(conv: Conv3d, values: array, weight: array) -> array:
     """Dispatch 3-D convolution to NAX, small-channel, or tiled Metal kernels."""
     mx = _mx()
     if _nax_applies(conv, values, weight):
         packed = _PACKED_WEIGHT_CACHE.get(weight, layout="ndhwc", mx=mx)
         zero_bias = _zero_bias(int(weight.shape[0]), values.dtype)
-        return nax_conv3d(values, packed, zero_bias, layout="ndhwc", mx=mx)
+        return _native_nax(conv, values, packed, zero_bias)
     if small_channel_conv3d_eligible(
         values,
         weight,
@@ -1175,7 +1182,8 @@ class StackedConvs(MlxModule):
         mx = _mx()
         if (
             last.training or head.training
-            or parts[0].shape != (1, 128, 128, 128, 32) or parts[1].shape != parts[0].shape
+            or parts[0].shape[1:] != (128, 128, 128, 32)
+            or parts[0].shape[0] not in (1, 2, 4) or parts[1].shape != parts[0].shape
             or parts[0].dtype != mx.float32 or parts[1].dtype != mx.float32
             or not _pointwise_head(head) or head.weight.shape != (3, 1, 1, 1, 32)
             or "bias" not in head or head.bias.dtype != mx.float32 or head.bias.shape != (3,)

@@ -104,7 +104,8 @@ _HEAD_SOURCE = r"""
     uint lane = thread_index_in_simdgroup;
     uint row = ((lane / 4) & 4) + ((lane / 2) % 4);
     uint col = ((lane / 4) & 2) * 2 + (lane % 2) * 2;
-    uint voxel = (thread_position_in_grid.x / 32) * 8 + row;
+    const uint sample = threadgroup_position_in_grid.z;
+    uint voxel = sample * S + (thread_position_in_grid.x / 32) * 8 + row;
     constexpr uint blocks = (N + 7) / 8;
     metal::simdgroup_float8x8 acc[blocks];
     for (uint j = 0; j < blocks; ++j) acc[j] = metal::simdgroup_float8x8(0.0f);
@@ -114,8 +115,8 @@ _HEAD_SOURCE = r"""
         uint c = k + col;
         float2 value = *reinterpret_cast<const device float2*>(values + voxel * 32 + c);
         float2 offset = *reinterpret_cast<const device float2*>(input_bias + c);
-        float2 m = *reinterpret_cast<const device float2*>(mean + c);
-        float2 s = *reinterpret_cast<const device float2*>(scale + c);
+        float2 m = *reinterpret_cast<const device float2*>(mean + sample * 32 + c);
+        float2 s = *reinterpret_cast<const device float2*>(scale + sample * 32 + c);
         float2 shift = *reinterpret_cast<const device float2*>(bias + c);
         float2 v = metal::fma((value + offset) - m, s, shift);
         v = metal::max(slope[0] * v, v);
@@ -271,8 +272,8 @@ def instance_norm(
         head_weight, head_bias = projection
         outputs = head_bias.size
         if (
-            values.ndim != 5 or batch != 1 or channels != 32 or spatial % 8
-            or not 0 < spatial < 2**27 or negative_slope is None or residual is not None
+            values.ndim != 5 or batch not in (1, 2, 4) or channels != 32 or spatial % 8
+            or not 0 < batch * spatial < 2**27 or negative_slope is None or residual is not None
             or input_bias is None or input_bias.shape != (32,) or input_bias.dtype != mx.float32
             or outputs not in (3, 9, 18) or head_bias.shape != (outputs,)
             or head_weight.shape != (outputs, 1, 1, 1, 32)
@@ -282,8 +283,8 @@ def instance_norm(
         padded = mx.pad(mx.reshape(head_weight, (outputs, 32)), [(0, -outputs % 8), (0, 0)])
         return _head_kernel()(
             inputs=[values, mean, scale, shift, offsets, slope, padded, head_bias],
-            template=[("N", outputs)],
-            grid=(spatial * 4, 1, 1), threadgroup=(128, 1, 1),
+            template=[("N", outputs), ("S", spatial)],
+            grid=(spatial * 4, 1, batch), threadgroup=(128, 1, 1),
             output_shapes=[(*values.shape[:-1], outputs)], output_dtypes=[mx.float32],
         )[0]
     vectorized = channels % 4 == 0
