@@ -20,8 +20,9 @@ MODEL = {
     "id": "mrsegmentator", "label": "MRSegmentator", "task": "segmentation",
     "readiness": READINESS,
     "run": "nnunet_mlx.named_models.mrsegmentator:run",
+    "input_requirements": [{"images": {"image_path": {"modality": "MRI"}}}],
     "cohort": "nnunet_mlx.named_models.mrsegmentator:load_model",
-    "summary": "MRSegmentator 1.2 base weights with native Metal execution.",
+    "summary": "Multi-organ MRI segmentation with local MRSegmentator 1.2 base weights.",
     "example_arguments": {
         "image_path": "mri.nii.gz",
         "weights_path": "mrsegmentator_weights",

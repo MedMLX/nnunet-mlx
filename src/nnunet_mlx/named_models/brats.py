@@ -14,15 +14,24 @@ from nnunet_mlx.named_models import READINESS
 from nnunet_mlx.named_models._cohort import MultiImageModel
 
 _CONFIGURATION = "3d_fullres"
+# Network channel order, as named in the checkpoint's dataset.json.
+CHANNELS = ("t1", "t1ce", "t2", "flair")
 
 MODEL = {
     "id": "nnunet-brats2021", "label": "nnU-Net BraTS 2021", "task": "segmentation",
+    "input_requirements": [{
+        "images": {
+            f"image_paths.{key}": {"modality": "MRI", "sequence": key} for key in CHANNELS
+        },
+        "same_grid": True,
+    }],
     "readiness": READINESS,
     "run": "nnunet_mlx.named_models.brats:run",
     "cohort": "nnunet_mlx.named_models.brats:load_model",
     # Measured MLX peak for a 240x240x155 four-sequence MRI; larger inputs need more.
     "peak_memory_gb": 7.5,
-    "summary": "Zenodo 11582627 Dataset002_BRATS19 with its original BAMF labels.",
+    "summary": "Brain tumor segmentation on co-registered T1, T1ce, T2 and FLAIR MRI "
+               "with the original BAMF labels (Dataset002_BRATS19, Zenodo 11582627).",
     "labels": {"1": "edema", "2": "nonenhancing", "3": "empty", "4": "enhancing"},
     "example_arguments": {
         "image_paths": {
@@ -34,9 +43,6 @@ MODEL = {
         "output_dir": "brats_out",
     },
 }
-
-# Network channel order, as named in the checkpoint's dataset.json.
-CHANNELS = ("t1", "t1ce", "t2", "flair")
 
 
 def _folds(fold: int | None) -> list[int]:

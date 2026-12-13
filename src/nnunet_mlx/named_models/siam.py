@@ -22,6 +22,10 @@ MODEL = {
     "id": "siam", "label": "SIAM head tissue segmentation", "task": "segmentation",
     "readiness": READINESS,
     "run": "nnunet_mlx.named_models.siam:run",
+    "input_requirements": [
+        {"images": {"image_path": {"modality": "MRI"}}},
+        {"images": {"image_path": {"modality": "CT"}}},
+    ],
     "cohort": "nnunet_mlx.named_models.siam:load_model",
     "summary": "Contrast-agnostic full-head tissue segmentation of one MRI or CT volume "
                "(SIAM v0.3, with an anomaly label).",

@@ -16,10 +16,11 @@ MODEL = {
     "id": "nnunet-pancreas", "label": "Pancreas segmentation", "task": "segmentation",
     "readiness": READINESS,
     "run": "nnunet_mlx.named_models.pancreas:run",
+    "input_requirements": [{"images": {"image_path": {"modality": "CT", "units": "HU"}}}],
     "cohort": "nnunet_mlx.named_models.pancreas:load_model",
     # Measured MLX peak for a 768x768x101 abdominal CT with mirroring; larger inputs need more.
     "peak_memory_gb": 7.2,
-    "summary": "PancCTMultiTalentV2 pancreas and cancer segmentation on Metal.",
+    "summary": "Pancreas and cancer segmentation on abdominal CT with PancCTMultiTalentV2.",
     "labels": {"1": "pancreas", "2": "cancer"},
     "example_arguments": {
         "image_path": "abdomen_ct.nii.gz",

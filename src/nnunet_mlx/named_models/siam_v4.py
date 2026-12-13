@@ -32,6 +32,10 @@ MODEL = {
     "task": "segmentation",
     "readiness": READINESS,
     "run": "nnunet_mlx.named_models.siam_v4:run",
+    "input_requirements": [
+        {"images": {"image_path": {"modality": "MRI"}}},
+        {"images": {"image_path": {"modality": "CT"}}},
+    ],
     "summary": (
         "Contrast-agnostic full-head tissue cascade (1 mm -> 0.5 mm) and optional "
         "anatomical sub-region segmentation of one MRI or CT volume (SIAM v0.4)."

@@ -16,6 +16,13 @@ _CONFIGURATION = "3d_fullres_resenc_bs80"
 
 MODEL = {
     "id": "nnunet-autopet", "label": "nnU-Net AutoPET II", "task": "segmentation",
+    "input_requirements": [{
+        "images": {
+            "image_paths.ct": {"modality": "CT", "units": "HU"},
+            "image_paths.pet": {"modality": "PET", "tracer": "FDG", "units": "SUV"},
+        },
+        "same_grid": True,
+    }],
     "readiness": READINESS,
     "run": "nnunet_mlx.named_models.autopet:run",
     "cohort": "nnunet_mlx.named_models.autopet:load_model",

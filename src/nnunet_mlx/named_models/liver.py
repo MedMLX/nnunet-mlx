@@ -25,12 +25,13 @@ MODEL = {
     "id": "nnunet-liver", "label": "nnU-Net liver CT", "task": "segmentation",
     "readiness": READINESS,
     "run": "nnunet_mlx.named_models.liver:run",
+    "input_requirements": [{"images": {"image_path": {"modality": "CT", "units": "HU"}}}],
     "estimate_peak_bytes": "nnunet_mlx.named_models.liver:estimate_peak_bytes",
     "validate_arguments": "nnunet_mlx.named_models.liver:validate_arguments",
     "cohort": "nnunet_mlx.named_models.liver:load_model",
     # Measured MLX peak for a 768x768x101 abdominal CT; larger inputs need more.
     "peak_memory_gb": 5.6,
-    "summary": "Liver and liver cancer segmentation of one CT volume.",
+    "summary": "Abdominal CT segmentation of the liver (1) and tumor (2, cancer).",
     "labels": {"1": "liver", "2": "cancer"},
     "example_arguments": {
         "image_path": "abdomen_ct.nii.gz",
