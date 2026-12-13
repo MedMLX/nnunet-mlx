@@ -31,12 +31,13 @@ def test_single_channel_conv_reproduces_native_convolution_bits(outputs: int) ->
 
 
 @pytest.mark.metal
-def test_stem_sums_preserve_convolution_and_bias_order() -> None:
+@pytest.mark.parametrize("spatial", [(128, 128, 128), (17, 32, 40)])
+def test_stem_sums_preserve_convolution_and_bias_order(spatial: tuple[int, ...]) -> None:
     """Exercise padding at the first and last partitions and the two channel halves."""
     mx, _ = import_mlx()
     rng = np.random.default_rng(321)
-    data = rng.standard_normal((1, 128, 128, 128, 1), dtype=np.float32)
-    data[:, :32] = 0
+    data = rng.standard_normal((1, *spatial, 1), dtype=np.float32)
+    data[:, :spatial[0] // 4] = 0
     x = mx.array(data)
     w = mx.array(rng.standard_normal((32, 3, 3, 3, 1), dtype=np.float32))
     offsets = rng.standard_normal(32, dtype=np.float32)

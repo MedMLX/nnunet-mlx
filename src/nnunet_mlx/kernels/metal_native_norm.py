@@ -100,17 +100,17 @@ _AFFINE4_SOURCE = r"""
 
 
 _HEAD_SOURCE = r"""
-    // Project eight activated voxels at a time. Keep the same FP32 products
-    // as matmul, with five zero columns to fill the Metal matrix fragment.
+    // Reuse eight activated voxels for every 8-column fragment of the head.
     uint lane = thread_index_in_simdgroup;
     uint row = ((lane / 4) & 4) + ((lane / 2) % 4);
     uint col = ((lane / 4) & 2) * 2 + (lane % 2) * 2;
     uint voxel = (thread_position_in_grid.x / 32) * 8 + row;
-    metal::simdgroup_float8x8 acc(0.0f);
+    constexpr uint blocks = (N + 7) / 8;
+    metal::simdgroup_float8x8 acc[blocks];
+    for (uint j = 0; j < blocks; ++j) acc[j] = metal::simdgroup_float8x8(0.0f);
     #pragma clang loop unroll(full)
     for (uint k = 0; k < 32; k += 8) {
-        metal::simdgroup_float8x8 a, b;
-        simdgroup_load(b, weight + k, 32, ulong2(0), true);
+        metal::simdgroup_float8x8 a;
         uint c = k + col;
         float2 value = *reinterpret_cast<const device float2*>(values + voxel * 32 + c);
         float2 offset = *reinterpret_cast<const device float2*>(input_bias + c);
@@ -121,11 +121,18 @@ _HEAD_SOURCE = r"""
         v = metal::max(slope[0] * v, v);
         a.thread_elements()[0] = v.x;
         a.thread_elements()[1] = v.y;
-        simdgroup_multiply_accumulate(acc, a, b, acc);
+        #pragma clang loop unroll(full)
+        for (uint j = 0; j < blocks; ++j) {
+            metal::simdgroup_float8x8 b;
+            simdgroup_load(b, weight + j * 8 * 32 + k, 32, ulong2(0), true);
+            simdgroup_multiply_accumulate(acc[j], a, b, acc[j]);
+        }
     }
-    if (col < 3) {
-        result[voxel * 3 + col] = acc.thread_elements()[0] + head_bias[col];
-        if (col == 0) result[voxel * 3 + 1] = acc.thread_elements()[1] + head_bias[1];
+    #pragma clang loop unroll(full)
+    for (uint j = 0; j < blocks; ++j) {
+        uint c = j * 8 + col;
+        if (c < N) result[voxel * N + c] = acc[j].thread_elements()[0] + head_bias[c];
+        if (c + 1 < N) result[voxel * N + c + 1] = acc[j].thread_elements()[1] + head_bias[c + 1];
     }
 """
 
@@ -236,7 +243,7 @@ def instance_norm(
     bias would be; optional ``residual`` is added after normalization and
     ``negative_slope`` applies LeakyReLU to the result.
 
-    With ``projection``, apply the three-class head immediately after activation.
+    With ``projection``, apply the pointwise head immediately after activation.
     A convolution may supply the first pass in ``raw_sums``, including
     ``input_bias`` and preserving the 256-row partition order.
 
@@ -262,18 +269,22 @@ def instance_norm(
     slope = mx.array([0.0 if negative_slope is None else negative_slope], dtype=mx.float32)
     if projection is not None:
         head_weight, head_bias = projection
+        outputs = head_bias.size
         if (
-            values.shape != (1, 128, 128, 128, 32) or negative_slope is None or residual is not None
+            values.ndim != 5 or batch != 1 or channels != 32 or spatial % 8
+            or not 0 < spatial < 2**27 or negative_slope is None or residual is not None
             or input_bias is None or input_bias.shape != (32,) or input_bias.dtype != mx.float32
-            or head_weight.shape != (3, 1, 1, 1, 32) or head_bias.shape != (3,)
+            or outputs not in (3, 9, 18) or head_bias.shape != (outputs,)
+            or head_weight.shape != (outputs, 1, 1, 1, 32)
             or head_weight.dtype != mx.float32 or head_bias.dtype != mx.float32
         ):
-            raise ContractError("expected a three-class FP32 projection on 128³ activated features")
-        padded = mx.pad(mx.reshape(head_weight, (3, 32)), [(0, 5), (0, 0)])
+            raise ContractError("expected a supported FP32 projection on 32 activated channels")
+        padded = mx.pad(mx.reshape(head_weight, (outputs, 32)), [(0, -outputs % 8), (0, 0)])
         return _head_kernel()(
             inputs=[values, mean, scale, shift, offsets, slope, padded, head_bias],
+            template=[("N", outputs)],
             grid=(spatial * 4, 1, 1), threadgroup=(128, 1, 1),
-            output_shapes=[(1, 128, 128, 128, 3)], output_dtypes=[mx.float32],
+            output_shapes=[(*values.shape[:-1], outputs)], output_dtypes=[mx.float32],
         )[0]
     vectorized = channels % 4 == 0
     kernel = affine4_kernel if vectorized else affine_kernel

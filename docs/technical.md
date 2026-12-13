@@ -498,6 +498,91 @@ Checks against released checkpoints (Apple M5 Max, MLX 0.32.4):
 
 Converting the five AutoPET folds takes about 5 s.
 
+## Cross-layer 3D convolution on Apple M5 Max
+
+For the 256×256×192 SIAM patch, carrying normalization into the next
+convolution and releasing consumed activations reduced median forward time
+from 614 to 548 ms. Peak MLX allocation fell by 356 MiB and peak process
+footprint by 1.87 GiB.
+
+Each eligible convolution writes its raw FP32 result and sums groups of 256
+consecutive voxels in spatial order, adding the channel bias before each
+addition. The centered variance pass keeps the same partitions. The next
+convolution applies the bias, normalization and LeakyReLU in its input
+registers and supplies zero for padding. In an identity block, the second
+normalization adds the shortcut before LeakyReLU. The decoder rounds its
+two skip contributions independently and can project the final activation
+directly to 3, 9 or 18 logits.
+
+The new schedule applies to aligned, single-sample FP32 inference with
+32 or 64 channels. Stages with at least 512 MiB of input finish each
+eligible block whose input and output both reach 192 MiB. On the SIAM
+patch this releases the 384 MiB activations after downsampling. Direct
+2×2×2 upsampling writes each output once, avoiding a 1,536 MiB temporary.
+The full-resolution residual block now sets the peak.
+
+### Paired forward measurements
+
+Six pairs of fresh processes alternated the original and revised builds on
+an M5 Max with 128 GiB, MLX 0.32.5 and TF32 disabled. The baseline used
+`nnunet-mlx` at `083f7c1` and `medmlx` at `3ddde16`. Each process loaded
+fold 0 and the first preprocessed tile before one initial forward and four
+synchronized timed forwards. Entries are medians. The process column uses
+the macOS peak physical footprint.
+
+| Model and spatial shape | Forward (ms) | Peak MLX (MiB) | Peak process (GiB) |
+| --- | ---: | ---: | ---: |
+| SIAM v4 low resolution, 224×192×160 | 317.1 → 280.5 | 3,552 → 3,363 | 9.63 → 8.58 |
+| SIAM v4 cascade, 192³ | 330.6 → 315.6 | 3,808 → 3,607 | 10.19 → 9.13 |
+| SIAM v0.3, 256×256×192 | 613.6 → 547.7 | 6,088 → 5,732 | 14.57 → 12.70 |
+| Pancreas, 192³ | 323.4 → 257.5 | 3,611 → 3,391 | 9.48 → 8.43 |
+| Liver, 128³ | 56.9 → 57.0 | 2,289 → 2,289 | 2.91 → 2.91 |
+| TotalSegmentator 297, 112×112×128 | 57.1 → 47.3 | 1,173 → 1,173 | 2.88 → 2.69 |
+| TotalSegmentator 297, source FP32 | 69.7 → 69.6 | 1,360 → 1,360 | 3.13 → 3.13 |
+
+SIAM used the complete MSD BrainTumour `BRATS_001` T1. The CT tiles came
+from the central 112×112×44 crop of HCC-TACE-Seg `HCC_063`. All recorded
+logits, restored labels and affines matched bit for bit, including all
+eight liver and pancreas views. The pancreas crop contained no predicted
+foreground. Liver and the ordered TotalSegmentator path were unchanged
+within measurement variation.
+
+Across six alternating pairs of warm file-to-mask predictions on the T1,
+fold 0 of SIAM v0.3 took 705 → 628 ms and SIAM v4 low resolution took
+622 → 590 ms. The v4 tissue cascade ran one low-resolution tile and 12
+full-resolution tiles in 7.70 → 7.45 s. Its 96.875% paired time-ratio
+interval (0.938–0.993) includes gains below the 2% minimum effect. Its
+peak process footprint fell from 12.49 to 11.44 GiB and peak MLX allocation
+from 4,174 to 3,973 MiB. The five-fold cascade used 65 tiles and peaked at
+4,606 → 4,405 MiB in a separate run.
+
+On the full 512×512×99 CT, eight pairs of TotalSegmentator 297 predictions
+took 611 → 591 ms (99.22% paired ratio interval 0.959–0.977). Peak process
+footprint fell from 4.95 to 4.77 GiB, with the same 2,665 MiB MLX peak.
+All five sets of logits and the restored mask matched bit for bit. Both
+builds also processed a SIAM v0.3 tile padded to 256³ for a scaling test.
+The revised forward took 704 ms against 816 ms and peaked at 7,297 MiB
+against 7,757 MiB. Physical footprint was flat at 15.3 GiB. The provider
+kept its original patch size.
+
+One warm pair with all eight views on the uncropped CT took 101.53 →
+96.06 s for pancreas. Peak MLX allocation fell from 4,038 to 3,838 MiB
+and physical footprint from 11.82 to 9.93 GiB. Both builds labeled the
+same 33,875 foreground voxels. The 5.4% time difference on the complete
+image was smaller than the 23.1% measured on the padded crop. In one
+pair on the same CT, liver took 98.97 → 100.38 s warm and 99.71 → 92.70 s
+on the first call, with a 2,828 MiB MLX peak for both builds. The restored
+liver masks and affines matched bit for bit.
+
+The encoder change alone left the SIAM peak at 6,088 MiB. An extra
+evaluation after the first convolution saved only 8 MiB. A one-lane
+stem and a specialized nine-input cascade stem both slowed the forward
+pass. Smaller reference-row groups did not improve liver inference, so
+the two previously qualified cubes retain their original group sizes.
+Queuing the 118-class projection before finishing normalization
+raised the TotalSegmentator peak by 60 MiB, so that head still consumes
+completed features.
+
 ## SIAM v0.3
 
 `siam()` runs the five-fold release on Zenodo 17733431 (`Dataset1007_Partialization_MixLowDill`,
@@ -523,11 +608,11 @@ On an Apple M5 Max (MLX 0.32.5), the five-fold full-head T1 run (40 tiles,
 eight per fold) takes 32 s warm (33 s cold) with an 8.7 GB MLX peak; the
 PyTorch CPU reference takes 1,328 s. At `4859387` the same run peaked at
 15.3 GB because each 256×256×192 forward ran as one graph and held 12.5 GB.
-Stages fed at least 512 MiB now bound their entry and exit, blocks whose output
-also reaches 512 MiB settle layer by layer, and residual normalization fuses
-the shortcut add and LeakyReLU alongside coalesced 3-D transpose-conv
-unpacking, sequential 2×2×2 pooling, and a compiled 1×1×1 head. Together these
-lower one forward to 7.0 GB and run 3–4% faster than `4859387` in paired
+The first bounded implementation evaluated stages and blocks at a 512 MiB
+threshold and fused the shortcut add and LeakyReLU with normalization.
+It also used coalesced 3-D transpose-conv unpacking, sequential 2×2×2 pooling,
+and a compiled 1×1×1 head. Together these changes lowered one forward to
+7.0 GB and ran 3–4% faster than `4859387` in paired
 fold-0 runs while leaving all 5,898,240 labels unchanged. Peak memory grows
 with the field of view. A 400×400×300 mm CT (300 tiles) peaked at 23.7 GB in
 245 s at `4859387` and drops to 14.3 GB in 234 s with chunked 256 MiB ring

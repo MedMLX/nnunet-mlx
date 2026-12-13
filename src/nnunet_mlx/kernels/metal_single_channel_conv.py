@@ -38,12 +38,12 @@ _STEM = r"""
 const uint g = threadgroup_position_in_grid.x, lane = thread_index_in_threadgroup;
 const uint v = g * 256 + lane / LANES;
 const uint c = (lane % LANES) * (32 / LANES);
-const uint x = v % 128, y = (v / 128) % 128, z = v / (128 * 128);
+const uint x = v % W, y = (v / W) % H, z = v / (W * H);
 float taps[27];
 #pragma clang loop unroll(full)
 for (int t = 0; t < 27; ++t) {
     uint i = x + t%3 - 1, j = y + (t/3)%3 - 1, k = z + t/9 - 1;
-    taps[t] = i < 128 && j < 128 && k < 128 ? src[(k * 128 + j) * 128 + i] : 0.0f;
+    taps[t] = i < W && j < H && k < D ? src[(k * H + j) * W + i] : 0.0f;
 }
 #pragma clang loop unroll(full)
 for (int i = 0; i < 32 / LANES; i += 4) {
@@ -77,22 +77,26 @@ def _stem_kernel() -> MetalKernel:
 
 
 def stem_with_sums(values: array, weight: array, bias: array) -> tuple[array, array]:
-    """Convolve one 128³ input and collect biased sums for the next normalization."""
+    """Convolve one input and collect complete 256-voxel partitions in spatial order."""
     mx, _ = import_mlx()
     if (
-        values.shape != (1, 128, 128, 128, 1) or weight.shape != (32, 3, 3, 3, 1)
+        values.ndim != 5 or values.shape[0] != 1 or values.shape[-1] != 1
+        or not 0 < values.size < 2**27 or values.size % 256 or weight.shape != (32, 3, 3, 3, 1)
         or bias.shape != (32,) or not values.dtype == weight.dtype == bias.dtype == mx.float32
     ):
-        raise ContractError("expected a single FP32 128³ channel, 32 filters and 32 offsets")
+        raise ContractError("expected one FP32 channel in 256-voxel groups, 32 filters and offsets")
+    _, depth, height, width, _ = values.shape
+    partitions = values.size // 256
     packed = mx.contiguous(mx.reshape(weight, (32, 27)).T)
     # This shader admits only 384 threads per group on M1 Max. Preserve the
     # 256-voxel sum partition by computing a whole voxel per lane there.
     lanes = 2 if nax_available(mx) else 1
     threads = 256 * lanes
     result, sums = _stem_kernel()(
-        inputs=[values, packed, bias], template=[("LANES", lanes)],
-        grid=(8192 * threads, 1, 1), threadgroup=(threads, 1, 1),
-        output_shapes=[(1, 128, 128, 128, 32), (1, 8192, 32, 1)],
+        inputs=[values, packed, bias],
+        template=[("LANES", lanes), ("D", depth), ("H", height), ("W", width)],
+        grid=(partitions * threads, 1, 1), threadgroup=(threads, 1, 1),
+        output_shapes=[(1, depth, height, width, 32), (1, partitions, 32, 1)],
         output_dtypes=[mx.float32, mx.float32],
     )
     return result, sums

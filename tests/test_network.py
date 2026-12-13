@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from math import prod
 from typing import TYPE_CHECKING, cast
+from weakref import ref
 
 import numpy as np
 import pytest
@@ -105,8 +106,12 @@ def test_decoder_head_matches_separate_feature_projection(
 
 
 @pytest.mark.metal
-@pytest.mark.parametrize(("width", "channels"), [(32, 128), (64, 64)])
-def test_direct_decoder_projection_matches_interleaved_matmul(width: int, channels: int) -> None:
+@pytest.mark.parametrize(
+    ("spatial", "channels"), [((32, 32, 32), 128), ((64, 64, 64), 64), ((48, 40, 32), 64)],
+)
+def test_direct_decoder_projection_matches_interleaved_matmul(
+    spatial: tuple[int, ...], channels: int,
+) -> None:
     """Exercise all eight offsets, nonzero bias and noncontiguous input views."""
     from medmlx_core.nax_conv import nax_available
     from medmlx_core.runtime import tf32_active
@@ -118,7 +123,7 @@ def test_direct_decoder_projection_matches_interleaved_matmul(width: int, channe
     if not nax_available(mx) or tf32_active():
         pytest.skip("M5 FP32 matrix products required")
     rng = np.random.default_rng(495)
-    shape = (1, width, width, width, channels + 1)
+    shape = (1, *spatial, channels + 1)
     values = mx.array(rng.standard_normal(shape, dtype=np.float32))[..., 1:]
     kernel = (channels // 2, 2, 2, 2, channels)
     weight = mx.array(rng.standard_normal(kernel, dtype=np.float32))
@@ -430,12 +435,96 @@ def test_settled_residual_inference_matches_lazy_bitwise(
             copy=True,
         )
         monkeypatch.setattr(network, "_SETTLE_BYTES", 0)
+        monkeypatch.setattr(network, "_RESIDUAL_BLOCK_BYTES", 0)
         settled = host_array(
             model.forward_with_final_upsample(values, final_upsample=override),
             copy=True,
         )
         assert np.all(np.isfinite(settled))
         np.testing.assert_array_equal(settled.view(np.uint32), lazy.view(np.uint32), strict=True)
+
+
+@pytest.mark.metal
+@pytest.mark.parametrize("channels", [32, 64])
+def test_residual_register_activation_matches_materialized_shortcut(
+    tiny_residual_spec: ResidualEncoderUNetSpec, channels: int, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fold replacement must release packed filters and use the new normalization parameters."""
+    from medmlx_core.nax_conv import PackedWeightCache, nax_available
+    from medmlx_core.runtime import tf32_active
+
+    from nnunet_mlx.model import network
+
+    mx, _ = import_mlx()
+    if (
+        not nax_available(mx) or tf32_active()
+        or mx.device_info().get("architecture") != "applegpu_g17s"
+    ):
+        pytest.skip("M5 Max FP32 matrix products required")
+    cache = PackedWeightCache()
+    monkeypatch.setattr(network, "_PACKED_WEIGHT_CACHE", cache)
+    mx.random.seed(450)
+    block = network.ResidualBlock(
+        channels, channels, kernel_size=(3, 3, 3), stride=(1, 1, 1), spec=tiny_residual_spec,
+    )
+    block.eval()
+    x = mx.random.normal((1, 64, 96, 96, channels))
+    block.conv1.conv.bias = mx.random.normal((channels,))
+    block.conv2.conv.bias = mx.random.normal((channels,))
+    for _ in range(2):
+        block.conv1.norm.bias = mx.random.normal((channels,))
+        block.conv1.norm.weight = mx.random.normal((channels,))
+        reference = host_array(block(x), copy=True)
+        actual = host_array(block.settled(x))
+        np.testing.assert_array_equal(actual.view(np.uint32), reference.view(np.uint32))
+        packed = cache.get(block.conv2.conv.weight, layout="ndhwc", mx=mx)
+        previous = ref(packed)
+        del packed
+        block.conv2.conv.weight = mx.random.normal(block.conv2.conv.weight.shape) * 0.01
+        assert previous() is None
+
+
+@pytest.mark.metal
+@pytest.mark.parametrize(("layers", "classes"), [(1, 3), (1, 9), (1, 18), (2, 3), (2, 118)])
+def test_residual_decoder_logits_match_materialized_projection(
+    tiny_residual_spec: ResidualEncoderUNetSpec, layers: int, classes: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise the partial final matrix fragment and both independently rounded branches."""
+    from medmlx_core.nax_conv import nax_available
+    from medmlx_core.runtime import tf32_active
+
+    from nnunet_mlx.model import network
+
+    mx, nn = import_mlx()
+    if (
+        not nax_available(mx) or tf32_active()
+        or mx.device_info().get("architecture") != "applegpu_g17s"
+    ):
+        pytest.skip("M5 Max FP32 matrix products required")
+    mx.random.seed(905)
+    decoder = network.StackedConvs(
+        layers, 64, 32, kernel_size=(3, 3, 3), initial_stride=(1, 1, 1), spec=tiny_residual_spec,
+    )
+    head = nn.Conv3d(32, classes, 1)
+    decoder.eval()
+    head.eval()
+    head.bias = mx.random.normal((classes,))
+    shape = (1, 64, 96, 96, 32)
+    pair = (mx.random.normal(shape), mx.random.normal(shape))
+    features = decoder.concatenated(pair)
+    reference = mx.matmul(features, mx.reshape(head.weight, (classes, 32)).T) + head.bias
+    inputs: list[array | tuple[array, array]] = [pair]
+    with monkeypatch.context() as disabled:
+        disabled.setenv("MEDMLX_NAX_CONV", "0")
+        assert decoder.settled_logits(inputs, head) is None
+        assert inputs[0] is pair
+    actual = decoder.settled_logits(inputs, head)
+    assert actual is not None
+    assert not inputs
+    np.testing.assert_array_equal(
+        host_array(actual).view(np.uint32), host_array(reference).view(np.uint32),
+    )
 
 
 @pytest.mark.metal

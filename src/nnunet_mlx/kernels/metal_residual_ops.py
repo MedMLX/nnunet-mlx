@@ -38,10 +38,10 @@ _PROJECT_SOURCE = r"""
     }
     for (short m = 0; m < 2; ++m) {
         uint i = first + m * 8 + row;
-        uint z = i / (D * D) * 2 + tap / 4;
-        uint y = i / D % D * 2 + (tap / 2) % 2;
-        uint x = i % D * 2 + tap % 2;
-        uint pos = ((z * 2 * D + y) * 2 * D + x) * O + oc + col;
+        uint z = i / (H * W) * 2 + tap / 4;
+        uint y = i / W % H * 2 + (tap / 2) % 2;
+        uint x = i % W * 2 + tap % 2;
+        uint pos = ((z * 2 * H + y) * 2 * W + x) * O + oc + col;
         for (short n = 0; n < 4; ++n) {
             float2 v(acc[m][n].thread_elements()[0], acc[m][n].thread_elements()[1]);
             float2 offset = *reinterpret_cast<const device float2*>(bias + oc + n * 8 + col);
@@ -124,22 +124,24 @@ def _project_kernel() -> MetalKernel:
 
 
 def project_2x2x2(values: array, weight: array, bias: array) -> array | None:
-    """Fuse FP32 projection and interleaving for the two largest liver decoder grids."""
+    """Write disjoint FP32 decoder blocks directly, without a projected volume."""
     mx, _ = import_mlx()
-    if values.shape not in ((1, 64, 64, 64, 64), (1, 32, 32, 32, 128)):
+    if values.ndim != 5 or values.shape[0] != 1 or values.shape[-1] not in (64, 128):
         return None
-    width, channels = values.shape[-2:]
+    _, depth, height, width, channels = values.shape
+    spatial = depth * height * width
     outputs = channels // 2
     if (
-        weight.shape != (outputs, 2, 2, 2, channels) or bias.shape != (outputs,)
+        spatial < 32**3 or spatial % 16 or spatial * 8 * outputs >= 2**32
+        or weight.shape != (outputs, 2, 2, 2, channels) or bias.shape != (outputs,)
         or not values.dtype == weight.dtype == bias.dtype == mx.float32
     ):
         return None
     return _project_kernel()(
         inputs=[values, weight, bias],
-        template=[("D", width), ("C", channels), ("O", outputs)],
-        grid=(width**3 * 2, 8 * outputs // 32, 1), threadgroup=(32, 1, 1),
-        output_shapes=[(1, 2 * width, 2 * width, 2 * width, outputs)],
+        template=[("H", height), ("W", width), ("C", channels), ("O", outputs)],
+        grid=(spatial * 2, 8 * outputs // 32, 1), threadgroup=(32, 1, 1),
+        output_shapes=[(1, 2 * depth, 2 * height, 2 * width, outputs)],
         output_dtypes=[mx.float32],
     )[0]
 
