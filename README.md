@@ -94,8 +94,6 @@ These models download only the selected DKFZ `fold_all` checkpoint and its metad
 The default prediction averages eight mirrored views. Set `use_mirroring=False`
 for one view. For offline use, run `nnunet-mlx download nnunet-hepaticvessel`
 in advance or pass its printed folder as `weights_path`.
-The [technical notes](https://github.com/MedMLX/nnunet-mlx/blob/main/docs/technical.md#dkfz-liver-models)
-compare the masks with upstream nnU-Net and manual tumor outlines.
 
 ### Run a cohort
 
