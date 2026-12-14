@@ -512,10 +512,13 @@ def test_residual_register_activation_matches_materialized_shortcut(
 
 
 @pytest.mark.metal
-@pytest.mark.parametrize(("layers", "classes"), [(1, 3), (1, 9), (1, 18), (2, 3), (2, 118)])
+@pytest.mark.parametrize(
+    ("layers", "classes", "width"),
+    [(1, 3, 96), (1, 9, 96), (1, 18, 96), (2, 3, 96), (2, 118, 96), (2, 3, 112)],
+)
 def test_residual_decoder_logits_match_materialized_projection(
     tiny_residual_spec: ResidualEncoderUNetSpec, layers: int, classes: int,
-    monkeypatch: pytest.MonkeyPatch,
+    width: int, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Exercise the partial final matrix fragment and both independently rounded branches."""
     from medmlx_core.nax_conv import nax_available
@@ -537,7 +540,7 @@ def test_residual_decoder_logits_match_materialized_projection(
     decoder.eval()
     head.eval()
     head.bias = mx.random.normal((classes,))
-    shape = (1, 64, 96, 96, 32)
+    shape = (1, 64, 96, width, 32)
     pair = (mx.random.normal(shape), mx.random.normal(shape))
     features = decoder.concatenated(pair)
     reference = mx.matmul(features, mx.reshape(head.weight, (classes, 32)).T) + head.bias

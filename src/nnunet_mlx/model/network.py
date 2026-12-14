@@ -583,7 +583,11 @@ def _convolve_part_fp16(conv: Conv3d, values: array, weight: array) -> array:
 
 def _large_nax_grid(x: array) -> bool:
     """Use the M5 Max tile schedule only for large, aligned FP32 inference grids."""
-    if x.ndim != 5 or x.shape[0] not in (1, 2, 4) or x.shape[3] % 32:
+    if x.ndim != 5 or x.shape[0] not in (1, 2, 4):
+        return False
+    # The 32-channel decoder handles tiles that straddle two MRI rows.
+    # The ordered sums still require complete 256-voxel groups.
+    if x.shape[3] % (16 if x.shape[-1] == 32 else 32):
         return False
     spatial = prod(x.shape[1:4])
     return (
