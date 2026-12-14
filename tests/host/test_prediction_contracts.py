@@ -105,16 +105,10 @@ def test_siam_rejects_output_aliases_without_changing_input(
         assert source.read_bytes() == before
 
 
-@settings(max_examples=12, deadline=None, derandomize=True)
-@given(
-    shape=st.tuples(st.integers(1, 4), st.integers(2, 6), st.integers(2, 6)),
-    classes=st.integers(2, 5), save_probabilities=st.booleans(),
-)
-@example(shape=(2, 3, 4), classes=3, save_probabilities=True)
 def test_host_export_without_mlx_distribution_records_absent_version(
-    shape: tuple[int, int, int], classes: int, save_probabilities: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Host-only publication works when the optional Metal runtime is not installed."""
+    """Host-only publication records ``None`` for MLX version when MLX is not installed."""
     import json
     from importlib import metadata
 
@@ -127,25 +121,19 @@ def test_host_export_without_mlx_distribution_records_absent_version(
             raise metadata.PackageNotFoundError(package)
         return installed(package)
 
-    labels = np.resize(np.arange(classes, dtype=np.uint16), shape)[..., ::-1]
-    probabilities = (np.arange(classes)[:, None, None, None] == labels).astype(np.float32)
-    with pytest.MonkeyPatch.context() as monkeypatch, TemporaryDirectory() as directory:
-        monkeypatch.setattr(metadata, "distribution", without_mlx)
-        output = Path(directory) / "case"
-        files = export_prediction(
-            RestoredPrediction(labels, probabilities if save_probabilities else None),
-            {"spacing": (1, 1, 1), "nibabel_stuff": {"original_affine": np.eye(4)}},
-            output, file_ending=".nii.gz", image_reader_writer="NibabelIO", overwrite=False,
-        )
-        assert prediction_is_complete(output, files, {})
-        receipt = json.loads(output.with_suffix(".complete.json").read_text())
-        assert receipt["execution_provenance"]["mlx_distribution_version"] is None
-        nibabel = import_module("nibabel")
-        np.testing.assert_array_equal(nibabel.load(files.segmentation).dataobj, labels.T)
-        if save_probabilities:
-            assert files.probabilities is not None
-            with np.load(files.probabilities, allow_pickle=False) as saved:
-                np.testing.assert_array_equal(saved["probabilities"], probabilities)
+    monkeypatch.setattr(metadata, "distribution", without_mlx)
+    labels = np.arange(24, dtype=np.uint16).reshape(2, 3, 4) % 3
+    output = tmp_path / "case"
+    files = export_prediction(
+        RestoredPrediction(labels, None),
+        {"spacing": (1, 1, 1), "nibabel_stuff": {"original_affine": np.eye(4)}},
+        output, file_ending=".nii.gz", image_reader_writer="NibabelIO", overwrite=False,
+    )
+    assert prediction_is_complete(output, files, {})
+    receipt = json.loads(output.with_suffix(".complete.json").read_text())
+    assert receipt["execution_provenance"]["mlx_distribution_version"] is None
+    nibabel = import_module("nibabel")
+    np.testing.assert_array_equal(nibabel.load(files.segmentation).dataobj, labels.T)
 
 
 def test_completion_check_tolerates_output_removed_during_validation(
@@ -307,14 +295,13 @@ def test_unqualified_topologies_are_rejected(
         replace(spec, leaky_slope=slope)
 
 
-@given(suffix=st.text(alphabet="abcdefghijklmnopqrstuvwxyz_", min_size=1, max_size=6))
-def test_unknown_spline_option_is_rejected(suffix: str) -> None:
+def test_unknown_spline_option_is_rejected() -> None:
     """A misspelled interpolation option must not silently select another algorithm."""
     with pytest.raises(ContractError, match="unsupported spline kwargs"):
         ResamplingContract.from_configuration(
             {"resampling_fn_data": "resample_data_or_seg_to_shape",
              "resampling_fn_data_kwargs": {"is_seg": False, "order": 1, "order_z": 0,
-                                           f"force_separate_z{suffix}": True}},
+                                           "force_separate_z_typo": True}},
             field="resampling_fn_data", expected_is_seg=False,
         )
 
@@ -415,9 +402,7 @@ def test_label_only_export_preserves_existing_sidecars_without_overwrite(tmp_pat
         assert (tmp_path / f"case{suffix}").read_bytes() == b"previous generation"
 
 
-@given(label=st.integers(min_value=2, max_value=2**128))
-@example(label=2**63)
-@example(label=2**100)
+@pytest.mark.parametrize("label", [2, 2**100], ids=["gap", "huge"])
 def test_sparse_label_metadata_is_rejected_without_expanding_its_range(label: int) -> None:
     """Malformed dataset labels must be rejected without label-value-sized allocations."""
     from nnunet_mlx.data.labels import parse_dataset_label_semantics

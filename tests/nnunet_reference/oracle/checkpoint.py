@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import Protocol, cast
 
 import numpy as np
-from medmlx_core.conversion import load_torch_checkpoint
 
 from nnunet_mlx.contracts import parse_mapping
 
@@ -33,4 +32,5 @@ def load_reference_checkpoint(path: Path) -> dict[str, object]:
         )),
     ]
     with cast(_Serialization, torch.serialization).safe_globals(allowed):
-        return parse_mapping(load_torch_checkpoint(path), name="reference checkpoint")
+        payload: object = torch.load(path, map_location="cpu", weights_only=True)
+        return parse_mapping(payload, name="reference checkpoint")

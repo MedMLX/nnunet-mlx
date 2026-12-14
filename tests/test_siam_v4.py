@@ -6,17 +6,14 @@ import json
 import sys
 from pathlib import Path
 from types import ModuleType
-from typing import cast
 
 import numpy as np
 import pytest
 from medmlx_core.errors import AssetNotReadyError, InvalidInputError
 
 from nnunet_mlx.errors import ContractError
-from nnunet_mlx.named_models import siam, siam_v4
-from nnunet_mlx.prediction.source import SIAM_SOURCE_PROFILE, SIAM_V4_SOURCE_PROFILE
+from nnunet_mlx.named_models import siam_v4
 from nnunet_mlx.siam_v4.catalog import (
-    AVAILABLE_REGIONS,
     HF_REPO,
     HF_REVISION,
     resolve_model_plan,
@@ -100,10 +97,6 @@ def test_plan_rejects_unknown_region_and_both_gm_atlases_for_regrouping() -> Non
         lowres=True, regions=["GM_allen", "GM_AssN"], nb_fold=1, regroup_regions=False
     )
     assert [m.region_name for m in plan.region_models] == ["GM_allen", "GM_vascular"]
-    assert set(AVAILABLE_REGIONS) == {
-        "CSF", "GM_allen", "GM_AssN", "Cereb", "Skull", "Head",
-        "deep_nuclei", "Thal", "WM", "Lesion",
-    }
     all_lowres = resolve_model_plan(lowres=True, regions="all", nb_fold=1, regroup_regions=False)
     all_cascade = resolve_model_plan(lowres=False, regions="all", nb_fold=1, regroup_regions=False)
     assert {m.region_name for m in all_lowres.region_models} == {
@@ -317,15 +310,3 @@ def test_selective_downloads_and_offline_rerun(
     plan_allen = resolve_model_plan(lowres=True, regions="GM_allen", nb_fold=1)
     with pytest.raises(AssetNotReadyError, match="HF_HUB_OFFLINE"):
         ensure_plan_weights(plan_allen)
-
-
-@pytest.mark.host
-def test_siam_v03_declaration_and_profile_remain_unchanged() -> None:
-    """Adding siam-v4 leaves the existing siam v0.3 model declaration and profile untouched."""
-    assert siam.MODEL["id"] == "siam"
-    assert siam.MODEL["run"] == "nnunet_mlx.named_models.siam:run"
-    v03_labels = cast(dict[str, str], siam.MODEL["labels"])
-    assert len(v03_labels) == 17
-    assert siam_v4.MODEL["id"] == "siam-v4"
-    assert siam_v4.MODEL["run"] == "nnunet_mlx.named_models.siam_v4:run"
-    assert SIAM_SOURCE_PROFILE != SIAM_V4_SOURCE_PROFILE

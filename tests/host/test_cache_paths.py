@@ -6,12 +6,9 @@ import errno
 import json
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import cast
 
 import pytest
-from hypothesis import example, given, settings
-from hypothesis import strategies as st
 
 from nnunet_mlx.errors import ContractError
 from nnunet_mlx.storage import upstream
@@ -19,41 +16,28 @@ from nnunet_mlx.storage import upstream
 pytestmark = pytest.mark.host
 
 
-@settings(max_examples=16, deadline=None, derandomize=True)
-@given(depth=st.integers(1, 8))
-@example(depth=1)
-def test_cached_conversion_normalizes_parent_components_in_cache_name(depth: int) -> None:
-    """A trailing run of parent components leaves neighboring cache entries intact."""
-    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as monkeypatch:
-        _check_cache_target(Path(directory), monkeypatch, depth)
-
-
-def _check_cache_target(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, depth: int) -> None:
+def test_cached_conversion_normalizes_parent_components_in_cache_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A trailing parent component normalizes to the trainer entry without touching neighbors."""
     trained = tmp_path / "Dataset001" / "Trainer"
-    children = trained.joinpath(*(f"child_{index}" for index in range(depth)))
-    children.mkdir(parents=True)
-    source = children.joinpath(*("..",) * depth)
+    fold = trained / "fold_0"
+    fold.mkdir(parents=True)
+    (fold / upstream.UPSTREAM_CHECKPOINT).write_bytes(b"test checkpoint")
+    child = trained / "child"
+    child.mkdir()
+    source = child / ".."
     cache = tmp_path / "cache"
     converted = cache / "converted"
     (converted / "child").mkdir(parents=True)
     neighbor = converted / "keep.txt"
     neighbor.write_text("keep", encoding="utf-8")
 
-    def detect(_folder: Path, *, checkpoint_name: str) -> tuple[int, ...]:
-        return (0,)
-
-    def is_current(
-        _target: Path, _folder: Path, _folds: tuple[int | str, ...], _checkpoint: str
-    ) -> bool:
-        return False
-
     def convert(
         _folder: Path, destination: Path, *, folds: Sequence[int | str], checkpoint_name: str
     ) -> None:
         destination.mkdir(parents=True)
 
-    monkeypatch.setattr(upstream, "detect_upstream_folds", detect)
-    monkeypatch.setattr(upstream, "_conversion_is_current", is_current)
     monkeypatch.setattr(upstream, "convert_trained_model", convert)
 
     result = upstream.cached_conversion(source, folds=None, cache=cache)

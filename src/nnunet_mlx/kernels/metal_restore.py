@@ -360,8 +360,9 @@ def resample_device_logits_argmax(
             and classes >= _CERTIFICATE_MIN_CLASSES
             and math.prod(target_shape) >= _CERTIFICATE_MIN_EXPANSION * source_size
         ):
-            # A shared winner with this lead survives interpolation and half rounding.
-            # See docs/invariants.md for the error budget.
+            # A shared winner with this lead survives interpolation and half rounding:
+            # safe-mode double-single ops stay within 640 * 2^-18 * S (< 31 S / 4096),
+            # strictly below half of the S / 128 margin.
             certificate_margin = max(1.0, float(np.uint16(magnitude).view(np.float16))) / 128
     elif not bool(mx.all(core.abs(logits) <= _MAXIMUM_FUSED_MAGNITUDE).item()):
         return None

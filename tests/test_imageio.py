@@ -22,7 +22,6 @@ from nnunet_mlx.storage.imageio import (
     image_reader_output_sidecar,
     read_exported_segmentation,
     read_images,
-    require_segmentation_matches,
     write_segmentation,
 )
 
@@ -378,31 +377,6 @@ def test_nifti_label_reader_preserves_int32_ids_above_float32_precision(
     expected = stored[::-1] if reorient else stored
     assert type(actual) is np.ndarray and actual.flags.owndata
     np.testing.assert_array_equal(actual, expected.T[None], strict=True)
-
-
-@settings(max_examples=16, deadline=None, derandomize=True)
-@given(label=st.integers(0, 65535), index=st.integers(0, 5), changed=st.booleans())
-@example(label=0, index=0, changed=True)
-@example(label=65535, index=5, changed=False)
-def test_staged_nii_readback_requires_exact_label_values(
-    label: int, index: int, changed: bool,
-) -> None:
-    """Reject even one representable fractional change in a staged label image."""
-    nibabel = import_module("nibabel")
-    labels = np.full((1, 2, 3), label, dtype=np.uint16)
-    stored = labels.astype(np.float64)
-    if changed:
-        stored.flat[index] = np.nextafter(np.float64(label), np.float64(np.inf))
-    affine = np.diag([0.7, 0.8, 2.5, 1.0])
-    properties = {"spacing": (2.5, 0.8, 0.7), "nibabel_stuff": {"original_affine": affine}}
-    with TemporaryDirectory() as directory:
-        path = Path(directory) / "staged.nii.gz"
-        nibabel.save(nibabel.Nifti1Image(stored.T, affine), path)
-        if changed:
-            with pytest.raises(ContractError, match="staged segmentation does not match"):
-                require_segmentation_matches("NibabelIO", path, labels, properties)
-        else:
-            require_segmentation_matches("NibabelIO", path, labels, properties)
 
 
 @settings(max_examples=12, deadline=None, derandomize=True)

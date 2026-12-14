@@ -180,17 +180,6 @@ def read_exported_segmentation(
     return _validated_labels(data, name="segmentation"), properties
 
 
-def require_segmentation_matches(
-    reader_name: str, path: Path, labels: StoredLabels, properties: Mapping[str, object],
-) -> None:
-    """Verify staged geometry and compare native voxels against checked export labels."""
-    reader = resolve_image_reader(reader_name)
-    data, actual = _read_voxels(reader, (path,), label_data=True)
-    require_matching_geometry(reader, actual, properties)
-    if data.dtype.kind not in "biuf" or not np.array_equal(data, labels[None]):
-        raise ContractError("staged segmentation does not match prediction")
-
-
 def validate_segmentation_export(
     reader_name: str, segmentation: HostArray, properties: Mapping[str, object],
 ) -> None:
