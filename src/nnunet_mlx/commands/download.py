@@ -20,6 +20,9 @@ class DownloadModel(StrEnum):
     AUTOPET = "nnunet-autopet"
     PANCREAS = "nnunet-pancreas"
     BRATS = "nnunet-brats2021"
+    HEPATICVESSEL = "nnunet-hepaticvessel"
+    VEELA = "nnunet-veela"
+    ATLAS2023_LIVER = "nnunet-atlas2023-liver"
 
 
 def download_command(

@@ -90,6 +90,9 @@ nnunet-pancreas = "nnunet_mlx.named_models.pancreas:MODEL"
 nnunet-brats2021 = "nnunet_mlx.named_models.brats:MODEL"
 mrsegmentator = "nnunet_mlx.named_models.mrsegmentator:MODEL"
 nnunet-liver = "nnunet_mlx.named_models.liver:MODEL"
+nnunet-hepaticvessel = "nnunet_mlx.named_models.hepaticvessel:MODEL"
+nnunet-veela = "nnunet_mlx.named_models.veela:MODEL"
+nnunet-atlas2023-liver = "nnunet_mlx.named_models.atlas2023_liver:MODEL"
 nnunet-autopet = "nnunet_mlx.named_models.autopet:MODEL"
 siam = "nnunet_mlx.named_models.siam:MODEL"
 siam-v4 = "nnunet_mlx.named_models.siam_v4:MODEL"
@@ -158,4 +161,4 @@ only-include = [
 exclude = []
 
 [tool.uv.sources]
-medmlx-core = { path = "../medmlx/packages/core", editable = true }
+medmlx-core = { git = "https://github.com/MedMLX/medmlx.git", rev = "d085a30403f6302952e8f659bf245e2b7d761df8", subdirectory = "packages/core" }

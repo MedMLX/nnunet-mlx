@@ -27,6 +27,9 @@ Train and run nnU-Net models for 3D medical image segmentation.
 | Model | Weights download | Peak MLX memory | Measured on |
 | :--- | ---: | ---: | :--- |
 | `nnunet-liver` | 125 MB | 5.5 GB | 768×768×101 abdominal CT |
+| `nnunet-hepaticvessel` | 204 MB | 3.31 GB | 512×512×46 portal venous CT |
+| `nnunet-veela` | 204 MB | 3.35 GB | 512×512×46 portal venous CT |
+| `nnunet-atlas2023-liver` | 204 MB | 3.16 GB | 320×260×72 contrast-enhanced T1 MRI |
 | `nnunet-pancreas` | 410 MB | 7.2 GB | 768×768×101 abdominal CT |
 | `nnunet-brats2021` | 628 MB | 7.4 GB | 240×240×155 four-sequence brain MRI |
 | `nnunet-autopet` | 2.0 GB | 4.8 GB | 400×400×284 whole-body PET/CT |
@@ -56,11 +59,14 @@ copy.
 
 ### Named models
 
-Each released model is a module of `nnunet_mlx.named_models` with its own `run`:
+Each model in `nnunet_mlx.named_models` provides its own `run` function.
 
 | MedMLX model | Module | Inputs | Weights |
 | --- | --- | --- | --- |
 | `nnunet-liver` | `liver` | `image_path`: CT | [MedMLX/nnunet-liver-mlx](https://huggingface.co/MedMLX/nnunet-liver-mlx) |
+| `nnunet-hepaticvessel` | `hepaticvessel` | Portal venous CT in HU | [MSD HepaticVessel](https://huggingface.co/MIC-DKFZ/nnUNet_msd-hepaticvessel) · CC BY-SA 4.0 |
+| `nnunet-veela` | `veela` | Portal venous CT in HU | [VEELA](https://huggingface.co/MIC-DKFZ/nnUNet_veela) · CC BY-NC-SA 4.0 |
+| `nnunet-atlas2023-liver` | `atlas2023_liver` | Contrast-enhanced T1 liver MRI | [ATLAS 2023](https://huggingface.co/MIC-DKFZ/nnUNet_atlas2023-liver) · CC BY-NC-SA 4.0 |
 | `nnunet-autopet` | `autopet` | `image_paths={"ct": ..., "pet": ...}`: co-registered CT and SUV PET | [MedMLX/nnunet-autopet-mlx](https://huggingface.co/MedMLX/nnunet-autopet-mlx) |
 | `nnunet-pancreas` | `pancreas` | `image_path`: CT | [MedMLX/nnunet-pancreas-mlx](https://huggingface.co/MedMLX/nnunet-pancreas-mlx) |
 | `nnunet-brats2021` | `brats` | `image_paths={"t1": ..., "t1ce": ..., "t2": ..., "flair": ...}`: co-registered MRI | [MedMLX/nnunet-brats-mlx](https://huggingface.co/MedMLX/nnunet-brats-mlx) |
@@ -71,9 +77,29 @@ Each released model is a module of `nnunet_mlx.named_models` with its own `run`:
 Every `run` takes `output_dir`, `weights_path` and `overwrite`, and returns the label
 map on the input grid as `outputs["mask"]`, with a `label_map` artifact listing its labels.
 
+### Liver vessels and tumors
+
+Choose **HepaticVessel** for vessels (1) and tumors (2) on CT. **VEELA** separates
+liver (1), hepatic veins (2) and portal veins (3). On MRI, **ATLAS 2023** labels
+liver (1) and tumor (2). Each model takes one 3D NIfTI file.
+
+```python
+from nnunet_mlx.named_models import hepaticvessel
+
+result = hepaticvessel.run(image_path="portal_venous.nii.gz", output_dir="vessels")
+print(result["outputs"]["mask"])
+```
+
+These models download only the selected DKFZ `fold_all` checkpoint and its metadata.
+The default prediction averages eight mirrored views. Set `use_mirroring=False`
+for one view. For offline use, run `nnunet-mlx download nnunet-hepaticvessel`
+in advance or pass its printed folder as `weights_path`.
+The [technical notes](https://github.com/MedMLX/nnunet-mlx/blob/main/docs/technical.md#dkfz-liver-models)
+compare the masks with upstream nnU-Net and manual tumor outlines.
+
 ### Run a cohort
 
-Liver, pancreas, AutoPET, BraTS, MRSegmentator and SIAM v0.3 support
+All four liver models, pancreas, AutoPET, BraTS, MRSegmentator and SIAM v0.3 support
 `medmlx.start_cohort` in Python, `medmlx cohort` on the command line and
 `run_cohort` over MCP. Set weights and model options once in `preparation`.
 Give each case a unique `case_id`, its own `output_dir` and the input fields
@@ -261,20 +287,15 @@ is a label map on the input image's grid. With `save_probabilities`, `probabilit
 
 ### Command line
 
-```sh
-hf download MedMLX/nnunet-liver-mlx \
-  --revision 574a9c601b9b1a9e906ce985fbd46b106c5b7caa \
-  --local-dir mlx-model
-```
-
 ```bash
+model_folder="$(nnunet-mlx download nnunet-hepaticvessel)"
 nnunet-mlx model predict \
-  --model-folder mlx-model \
-  --input case_0000.nii.gz \
+  --model-folder "$model_folder" --fold all \
+  --input portal_venous.nii.gz \
   --output-prefix predictions/case
 ```
 
-`hf` comes with the runtime. Pass one `--input` per modality in channel order. Without
+Pass one `--input` per modality in channel order. Without
 `--fold`, every numeric fold is ensembled; `--fold all` selects `fold_all`.
 `--previous-stage` supplies a cascade's previous-stage segmentation.
 
@@ -387,6 +408,13 @@ vulnerabilities through the
 not a public issue.
 
 ## Use with MedMLX
+
+Find a model by the structure you need and run it on one scan.
+
+```sh
+medmlx models --output-label "portal vein"
+medmlx run nnunet-veela image_path=portal_venous.nii.gz output_dir=veins
+```
 
 Use the [MedMLX MCP server](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run the named models from an MCP client.
 Published weights download on first use; MRSegmentator needs a local `weights_path`.

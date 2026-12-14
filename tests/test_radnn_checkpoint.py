@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from dataclasses import replace
 from importlib import import_module
 from pathlib import Path
 from typing import Protocol, cast
@@ -13,11 +14,13 @@ import numpy.typing as npt
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from medmlx_core.errors import AssetNotReadyError
 from nnunet_reference.arrays import host_array
 from nnunet_reference.oracle.network import build_torch_plain_conv_unet
 
 from nnunet_mlx.errors import ContractError
 from nnunet_mlx.model.topology import PlainConvUNetSpec
+from nnunet_mlx.named_models import atlas2023_liver, hepaticvessel, veela
 from nnunet_mlx.storage import upstream
 
 _STATE = "__nnunet_checkpoint_state__"
@@ -41,7 +44,8 @@ def _write_checkpoint(
     *,
     aliases: Mapping[str, str] | None = None,
     version: str = "1",
-    fold: int = 0,
+    fold: int | str = 0,
+    metadata: Mapping[str, object] | None = None,
 ) -> None:
     """Create the documented fields directly, without depending on RadNN."""
     references = {key: key for key in tensors}
@@ -54,7 +58,7 @@ def _write_checkpoint(
             "attributes": {"_metadata": {"ignored": True}},
         },
         "trainer_name": "nnUNetTrainer",
-        "init_args": {"configuration": "3d_fullres", "fold": fold},
+        "init_args": {"configuration": "3d_fullres", "fold": fold, **(metadata or {})},
         "current_epoch": 9,
         "inference_allowed_mirroring_axes": {"$type": "tuple", "items": [0, 2]},
         # Non-inference state is not dereferenced, even if its tensor was stripped.
@@ -67,6 +71,64 @@ def _write_checkpoint(
         path,
         metadata={"format": json.dumps("nnunetv2-checkpoint"), "format_version": version},
     )
+
+
+@pytest.mark.metal
+@pytest.mark.oracle
+@pytest.mark.parametrize(("model_id", "dataset", "channel", "labels"), [
+    ("nnunet-hepaticvessel", "Dataset008_HepaticVessel", "CT", {"Tumour": 2, "Vessel": 1}),
+    ("nnunet-veela", "Dataset164_VEELA2025", "CT",
+     {"liver": 1, "hepatic vessels": 2, "portal vessels": 3}),
+    ("nnunet-atlas2023-liver", "Dataset097_atlas_bourgogne", "T1w", {"liver": 1, "tumour": 2}),
+])
+def test_named_hub_model_selects_fold_all_and_preserves_labels(
+    tmp_path: Path, tiny_spec: PlainConvUNetSpec, tiny_model_plans: dict[str, object],
+    model_id: str, dataset: str, channel: str, labels: dict[str, int],
+) -> None:
+    """Exercise local and cohort inference with a competing numbered fold present."""
+    pytest.importorskip("torch")
+    pytest.importorskip("dynamic_network_architectures")
+    nib = import_module("nibabel")
+    runner = {m.MODEL["id"]: m for m in (hepaticvessel, veela, atlas2023_liver)}[model_id]
+    tiny_model_plans["dataset_name"] = dataset
+    description = {
+        "name": dataset, "channel_names": {"0": channel}, "file_ending": ".nii.gz",
+        "labels": {"background": 0, **labels},
+    }
+    (tmp_path / "plans.json").write_text(json.dumps(tiny_model_plans))
+    (tmp_path / "dataset.json").write_text(json.dumps(description))
+    model = build_torch_plain_conv_unet(replace(tiny_spec, num_classes=len(labels) + 1), seed=87)
+    weights = {
+        key: cast(Weight, tensor.detach().cpu().numpy())
+        for key, tensor in model.state_dict().items()
+        if "all_modules" not in key and not key.startswith("decoder.encoder.")
+    }
+    _write_checkpoint(tmp_path / "fold_0" / _CHECKPOINT, {})
+    _write_checkpoint(
+        tmp_path / "fold_all" / _CHECKPOINT, weights, fold="all",
+        metadata={"plans": tiny_model_plans, "dataset_json": description},
+    )
+    volume = tmp_path / "image.nii.gz"
+    data = np.random.default_rng(18).normal(size=(9, 7, 8)).astype(np.float32)
+    affine = np.diag([-1.0, -1.0, 1.5, 1.0])
+    nib.save(nib.Nifti1Image(data, affine), volume)
+    single = runner.run(image_path=volume, weights_path=tmp_path, output_dir=tmp_path / "single")
+    with runner.load_model(weights_path=tmp_path) as loaded:
+        batch = loaded.run(image_path=volume, output_dir=tmp_path / "batch")
+    for result in (single, batch):
+        assert result["details"]["folds"] == ["all"]
+        assert result["details"]["mirroring_axes"] == [0, 2]
+        assert result["artifacts"]["mask"]["grid_of"] == "image_path"
+        assert {row["name"]: row["value"] for row in result["details"]["labels"]} == (
+            description["labels"]
+        )
+    mask = nib.load(single["outputs"]["mask"])
+    np.testing.assert_array_equal(mask.affine, affine)
+    np.testing.assert_array_equal(mask.dataobj, nib.load(batch["outputs"]["mask"]).dataobj)
+    description["labels"] = {"background": 0, "wrong": 1}
+    (tmp_path / "dataset.json").write_text(json.dumps(description))
+    with pytest.raises(AssetNotReadyError, match="do not match the checkpoint"):
+        runner.load_model(weights_path=tmp_path)
 
 
 def _no_legacy_reader(_source: Path) -> object:

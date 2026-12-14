@@ -21,6 +21,17 @@ references defined by [the upstream checkpoint reader](https://github.com/MIC-DK
 Explicit segmentation tie-breaking follows
 [the resampler at the same revision](https://github.com/MIC-DKFZ/nnUNet/blob/17cb295b6258c660b7c6ea84f3bcb67f1c7a1e3f/nnunetv2/preprocessing/resampling/default_resampling.py).
 
+## DKFZ nnU-Net Model Hub
+
+The three liver models load the publisher's full-training-set SafeTensors
+checkpoints directly. Each model card lists the dataset citations and weight terms.
+
+| Model | Weight license |
+| --- | --- |
+| [MSD HepaticVessel](https://huggingface.co/MIC-DKFZ/nnUNet_msd-hepaticvessel/tree/df887f3a3be3b7a3cc396cfc68556658573c2736) | CC BY-SA 4.0 |
+| [VEELA](https://huggingface.co/MIC-DKFZ/nnUNet_veela/tree/552934d9fb8b694d1716f46d062b475f30f3f4a0) | CC BY-NC-SA 4.0 |
+| [ATLAS 2023](https://huggingface.co/MIC-DKFZ/nnUNet_atlas2023-liver/tree/7710a8f5ceeeabfe5025dfedc9ac6ae97a59996c) | CC BY-NC-SA 4.0 |
+
 ## batchgenerators
 
 - Project: MIC-DKFZ batchgenerators

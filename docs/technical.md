@@ -198,6 +198,37 @@ No content digests are required.
 `details.weights_revision` records the downloaded Hugging Face commit, or `null` for a
 folder without a MedMLX download record.
 
+## DKFZ liver models
+
+We compared MLX 0.32.5 on an M5 Max with nnU-Net 2.8.1 and PyTorch 2.13.0
+on an RTX 4090 running CUDA 13.0. Both used the same [DKFZ checkpoints](../THIRD_PARTY_NOTICES.md#dkfz-nnu-net-model-hub),
+ResEnc M plans, `3d_fullres`, `fold_all`, a 0.5 sliding window step, Gaussian
+weighting and eight mirrored views. Each predictor restored its mask to the
+input grid before we compared integer labels.
+
+The table counts voxels that differed from MedMLX. The first CUDA run used
+nnU-Net's default mixed precision. The second disabled network autocast and
+TF32 to match the FP32 network in MedMLX. Both retained FP16 window accumulation.
+
+| Model | Input | Total voxels | CUDA default | CUDA FP32 network |
+| --- | --- | ---: | ---: | ---: |
+| MSD HepaticVessel | Portal venous CT | 12,058,624 | 1 | 0 |
+| VEELA | Same CT | 12,058,624 | 15 | 0 |
+| ATLAS 2023 | Contrast-enhanced T1 MRI | 5,990,400 | 20 | 0 |
+
+All 36 differences occurred at liver or vessel boundaries. Both tumor masks
+matched exactly. In a separate comparison with mirroring disabled on both
+sides, all three masks matched nnU-Net on CPU voxel for voxel. All masks
+preserved input dimensions and orientation. Voxel spacing and affine entries
+agreed with the input within 0.0001 mm.
+
+With the default eight views, HepaticVessel achieved tumor Dice 0.702 on
+[MCT-LTDiag](https://doi.org/10.7910/DVN/S3RW15) case `230525b4`. This CT had
+no vessel annotations. On the venous water-only T1 image of
+[OpenSwissHCC](https://zenodo.org/records/21992461) case `sub-003`, ATLAS
+covered 27 of 136 annotated tumor voxels (Dice 0.331). Whole-liver Dice was
+0.943 after combining the liver and tumor labels. Each result describes one scan.
+
 ## Outputs
 
 | Role | File | Content |

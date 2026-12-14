@@ -112,7 +112,7 @@ def test_download_rejects_manual_and_other_runtime_models_before_creating_a_cach
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     model_id: str,
 ) -> None:
-    """The runtime offers only its four automatically downloadable named models."""
+    """Reject IDs outside the runtime's download list before contacting the Hub."""
     cache = tmp_path / "cache"
     monkeypatch.setenv("MEDMLX_ASSET_CACHE", str(cache))
 
@@ -126,6 +126,7 @@ def test_download_rejects_manual_and_other_runtime_models_before_creating_a_cach
     message = json.loads(captured.err)["error"]["message"]
     assert message == (
         f"'{model_id}' is not one of 'nnunet-liver', 'nnunet-autopet', "
-        "'nnunet-pancreas', 'nnunet-brats2021'."
+        "'nnunet-pancreas', 'nnunet-brats2021', 'nnunet-hepaticvessel', 'nnunet-veela', "
+        "'nnunet-atlas2023-liver'."
     )
     assert not cache.exists()
