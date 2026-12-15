@@ -156,6 +156,3 @@ only-include = [
   "THIRD_PARTY_NOTICES.md",
 ]
 exclude = []
-
-[tool.uv.sources]
-medmlx-core = { path = "../medmlx/packages/core", editable = true }
