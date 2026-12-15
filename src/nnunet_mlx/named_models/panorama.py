@@ -1,0 +1,23 @@
+"""PANORAMA segments PDAC, peripancreatic vessels, pancreas and ducts on contrast CT."""
+
+from nnunet_mlx.named_models._hub import HubModel
+
+_model = HubModel(
+    "nnunet-panorama", "Dataset147_PANORAMA", "CT",
+    (
+        ("PDAC lesion", "pancreatic ductal adenocarcinoma"),
+        ("Veins", "peripancreatic veins"),
+        ("Arteries", "peripancreatic arteries"),
+        ("Pancreas parenchyma", "pancreas"),
+        ("Pancreatic duct", "pancreatic duct"),
+        ("Common bile duct", "common bile duct"),
+    ),
+)
+MODEL = _model.declaration(
+    __name__, label="nnU-Net PANORAMA",
+    summary="PDAC lesion, peripancreatic veins and arteries, pancreas and ducts on contrast CT.",
+    image={"modality": "CT", "units": "HU", "contrast": "enhanced"},
+    example="abdomen_ct.nii.gz", peak_memory_gb=2.66,
+)
+run = _model.run
+load_model = _model.load_model

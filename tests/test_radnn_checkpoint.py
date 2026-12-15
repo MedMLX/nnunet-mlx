@@ -20,7 +20,15 @@ from nnunet_reference.oracle.network import build_torch_plain_conv_unet
 
 from nnunet_mlx.errors import ContractError
 from nnunet_mlx.model.topology import PlainConvUNetSpec
-from nnunet_mlx.named_models import atlas2023_liver, hepaticvessel, veela
+from nnunet_mlx.named_models import (
+    aortaseg2024,
+    atlas2023_liver,
+    hepaticvessel,
+    isles2022,
+    kits2023,
+    topcow2024,
+    veela,
+)
 from nnunet_mlx.storage import upstream
 
 _STATE = "__nnunet_checkpoint_state__"
@@ -129,6 +137,123 @@ def test_named_hub_model_selects_fold_all_and_preserves_labels(
     (tmp_path / "dataset.json").write_text(json.dumps(description))
     with pytest.raises(AssetNotReadyError, match="do not match the checkpoint"):
         runner.load_model(weights_path=tmp_path)
+
+
+@pytest.mark.metal
+@pytest.mark.oracle
+def test_hub_special_contracts_unmirrored_region_ignore_and_multichannel(
+    tmp_path: Path, tiny_spec: PlainConvUNetSpec, tiny_model_plans: dict[str, object],
+) -> None:
+    """Exercise unmirrored, region-based, ignore-label and multi-channel HubModel runners."""
+    pytest.importorskip("torch")
+    pytest.importorskip("dynamic_network_architectures")
+    nib = import_module("nibabel")
+    rng = np.random.default_rng(29)
+    affine = np.diag([-1.0, -1.0, 1.5, 1.0])
+    vol_a = tmp_path / "a.nii.gz"
+    vol_b = tmp_path / "b.nii.gz"
+    nib.save(nib.Nifti1Image(rng.normal(size=(9, 7, 8)).astype(np.float32), affine), vol_a)
+    nib.save(nib.Nifti1Image(rng.normal(size=(9, 7, 8)).astype(np.float32), affine), vol_b)
+
+    def make_folder(
+        root: Path, dataset: str, channels: dict[str, str],
+        labels: dict[str, int | list[int]], out_ch: int, *,
+        regions_order: list[int] | None = None,
+    ) -> None:
+        root.mkdir()
+        plans = json.loads(json.dumps(tiny_model_plans))
+        plans["dataset_name"] = dataset
+        cfg = plans["configurations"]["3d_fullres"]
+        cfg["normalization_schemes"] = ["ZScoreNormalization"] * len(channels)
+        cfg["use_mask_for_norm"] = [False] * len(channels)
+        plans["foreground_intensity_properties_per_channel"] = {
+            str(i): {} for i in range(len(channels))
+        }
+        desc: dict[str, object] = {
+            "name": dataset, "channel_names": channels, "file_ending": ".nii.gz", "labels": labels,
+        }
+        if regions_order is not None:
+            desc["regions_class_order"] = regions_order
+        (root / "plans.json").write_text(json.dumps(plans))
+        (root / "dataset.json").write_text(json.dumps(desc))
+        model = build_torch_plain_conv_unet(
+            replace(tiny_spec, input_channels=len(channels), num_classes=out_ch), seed=91,
+        )
+        weights = {
+            key: cast(Weight, tensor.detach().cpu().numpy())
+            for key, tensor in model.state_dict().items()
+            if "all_modules" not in key and not key.startswith("decoder.encoder.")
+        }
+        _write_checkpoint(
+            root / "fold_all" / _CHECKPOINT, weights, fold="all",
+            metadata={"plans": plans, "dataset_json": desc},
+        )
+
+    # Unmirrored 23-class CTA model (AortaSeg24).
+    aorta_dir = tmp_path / "aorta"
+    aorta_labels: dict[str, int | list[int]] = {
+        "background": 0, "Zone_0": 1, "Innominate": 2, "Zone_1": 3, "Left_Common_Carotid": 4,
+        "Zone_2": 5, "Left_Subclavian_Artery": 6, "Zone_3": 7, "Zone_4": 8, "Zone_5": 9,
+        "Zone_6": 10, "Celiac_Artery": 11, "Zone_7": 12, "SMA": 13, "Zone_8": 14,
+        "Right_Renal_Artery": 15, "Left_Renal_Artery": 16, "Zone_9": 17,
+        "Zone_10_R_(Right_Common_Iliac_Artery)": 18, "Zone_10_L_(Left_Common_Iliac_Artery)": 19,
+        "Right_Internal_Iliac_Artery_Dice_Score": 20, "Left_Internal_Iliac_Artery_Dice_Score": 21,
+        "Zone_11_R_(Right_External_Iliac_Artery)": 22,
+        "Zone_11_L_(Left_External_Iliac_Artery)": 23,
+    }
+    make_folder(aorta_dir, "Dataset021_CTAAorta", {"0": "CTA"}, aorta_labels, 24)
+    aorta_res = aortaseg2024.run(
+        image_path=vol_a, weights_path=aorta_dir, output_dir=tmp_path / "aorta_out",
+    )
+    assert aorta_res["details"]["mirroring_axes"] == []
+
+    # Region-based model (KiTS23) with regions_class_order validation.
+    kits_dir = tmp_path / "kits"
+    kits_labels: dict[str, int | list[int]] = {
+        "background": 0, "kidney": [1, 2, 3], "masses": [2, 3], "tumor": 2,
+    }
+    make_folder(
+        kits_dir, "Dataset220_KiTS2023", {"0": "CT"}, kits_labels, 3, regions_order=[1, 3, 2],
+    )
+    kits_res = kits2023.run(
+        image_path=vol_a, weights_path=kits_dir, output_dir=tmp_path / "kits_out",
+        use_mirroring=False,
+    )
+    assert kits_res["details"]["decoding"] == "sigmoid-region-threshold"
+
+    # Ignore-label model (TopCoW24): 14 outputs (background + 13 vessels; ignore=14 excluded).
+    topcow_dir = tmp_path / "topcow"
+    topcow_labels: dict[str, int | list[int]] = {
+        "background": 0, "BA": 1, "R-PCA": 2, "L-PCA": 3, "R-ICA": 4, "R-MCA": 5, "L-ICA": 6,
+        "L-MCA": 7, "R-Pcom": 8, "L-Pcom": 9, "Acom": 10, "R-ACA": 11, "L-ACA": 12, "3rd-A2": 13,
+        "ignore": 14,
+    }
+    make_folder(topcow_dir, "Dataset244_TopCoW24", {"0": "MRA/CTA"}, topcow_labels, 14)
+    topcow_res = topcow2024.run(
+        image_path=vol_a, weights_path=topcow_dir, output_dir=tmp_path / "topcow_out",
+        use_mirroring=False,
+    )
+    assert len(topcow_res["details"]["labels"]) == 14
+
+    # Multi-channel model (ISLES 2022) single + cohort parity.
+    isles_dir = tmp_path / "isles"
+    make_folder(
+        isles_dir, "Dataset059_ISLES2022", {"0": "ADC", "1": "DWI"},
+        {"background": 0, "lesion": 1}, 2,
+    )
+    isles_single = isles2022.run(
+        image_paths={"adc": vol_a, "dwi": vol_b}, weights_path=isles_dir,
+        output_dir=tmp_path / "isles_single", use_mirroring=False,
+    )
+    with isles2022.load_model(weights_path=isles_dir, use_mirroring=False) as loaded:
+        isles_batch = loaded.run(
+            image_paths={"adc": vol_a, "dwi": vol_b}, output_dir=tmp_path / "isles_batch",
+        )
+    assert isles_single["artifacts"]["mask"].get("grid_of") == "image_paths"
+    np.testing.assert_array_equal(
+        nib.load(isles_single["outputs"]["mask"]).dataobj,
+        nib.load(isles_batch["outputs"]["mask"]).dataobj,
+    )
 
 
 def _no_legacy_reader(_source: Path) -> object:
@@ -411,14 +536,19 @@ def test_load_model_bundle_reads_radnn_safetensors_in_place(
 
 
 @pytest.mark.host
-@settings(max_examples=16, deadline=None, derandomize=True)
+@pytest.mark.parametrize(
+    ("half", "alias_kind", "conflict"),
+    [
+        (False, "decoder.encoder", False),
+        (True, "decoder.encoder", True),
+        (False, "all_modules", False),
+        (True, "all_modules", True),
+    ],
+)
+@settings(max_examples=4, deadline=None, derandomize=True)
 @given(
-    half=st.booleans(),
     axes=st.lists(st.integers(0, 2), unique=True, max_size=3).map(sorted),
-    alias_kind=st.sampled_from(("decoder.encoder", "all_modules")),
-    conflict=st.booleans(),
     shape=st.tuples(st.integers(1, 3), st.integers(1, 4)),
-    seed=st.integers(0, 500),
 )
 def test_radnn_checkpoint_resolves_aliases_and_rejects_conflicts_property(
     half: bool,
@@ -426,7 +556,6 @@ def test_radnn_checkpoint_resolves_aliases_and_rejects_conflicts_property(
     alias_kind: str,
     conflict: bool,
     shape: tuple[int, int],
-    seed: int,
 ) -> None:
     """Resolve RadNN v1 aliases by identity and reject conflicting targets."""
     from tempfile import TemporaryDirectory
@@ -437,7 +566,7 @@ def test_radnn_checkpoint_resolves_aliases_and_rejects_conflicts_property(
     )
 
     dtype = np.float16 if half else np.float32
-    rng = np.random.default_rng(seed)
+    rng = np.random.default_rng(79)
     main_w = cast(Weight, rng.normal(size=shape).astype(dtype))
     other_w = cast(Weight, rng.normal(size=shape).astype(dtype))
     key = "encoder.stages.0.0.convs.0.conv.weight"

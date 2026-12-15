@@ -127,6 +127,9 @@ def test_download_rejects_manual_and_other_runtime_models_before_creating_a_cach
     assert message == (
         f"'{model_id}' is not one of 'nnunet-liver', 'nnunet-autopet', "
         "'nnunet-pancreas', 'nnunet-brats2021', 'nnunet-hepaticvessel', 'nnunet-veela', "
-        "'nnunet-atlas2023-liver'."
+        "'nnunet-atlas2023-liver', 'nnunet-aortaseg2024', 'nnunet-panorama', "
+        "'nnunet-kits2023', 'nnunet-kipa2022', 'nnunet-topcow2024', 'nnunet-parse2022', "
+        "'nnunet-spider', 'nnunet-mnms', 'nnunet-imagecas', 'nnunet-isles2022', "
+        "'nnunet-mama-mia'."
     )
     assert not cache.exists()

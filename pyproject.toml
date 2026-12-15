@@ -38,6 +38,8 @@ keywords = [
 ]
 dependencies = [
   "blosc2>=3.3.2,<5",
+  "httpx>=0.23,<1",
+  "huggingface-hub>=0.34,<2",
   "imagecodecs>=2025,<2027",
   "medmlx-core>=0.3.7,<0.4",
   "mlx==0.32.5; platform_system == 'Darwin' and platform_machine == 'arm64'",
@@ -93,6 +95,17 @@ nnunet-liver = "nnunet_mlx.named_models.liver:MODEL"
 nnunet-hepaticvessel = "nnunet_mlx.named_models.hepaticvessel:MODEL"
 nnunet-veela = "nnunet_mlx.named_models.veela:MODEL"
 nnunet-atlas2023-liver = "nnunet_mlx.named_models.atlas2023_liver:MODEL"
+nnunet-aortaseg2024 = "nnunet_mlx.named_models.aortaseg2024:MODEL"
+nnunet-panorama = "nnunet_mlx.named_models.panorama:MODEL"
+nnunet-kits2023 = "nnunet_mlx.named_models.kits2023:MODEL"
+nnunet-kipa2022 = "nnunet_mlx.named_models.kipa2022:MODEL"
+nnunet-topcow2024 = "nnunet_mlx.named_models.topcow2024:MODEL"
+nnunet-parse2022 = "nnunet_mlx.named_models.parse2022:MODEL"
+nnunet-spider = "nnunet_mlx.named_models.spider:MODEL"
+nnunet-mnms = "nnunet_mlx.named_models.mnms:MODEL"
+nnunet-imagecas = "nnunet_mlx.named_models.imagecas:MODEL"
+nnunet-isles2022 = "nnunet_mlx.named_models.isles2022:MODEL"
+nnunet-mama-mia = "nnunet_mlx.named_models.mama_mia:MODEL"
 nnunet-autopet = "nnunet_mlx.named_models.autopet:MODEL"
 siam = "nnunet_mlx.named_models.siam:MODEL"
 siam-v4 = "nnunet_mlx.named_models.siam_v4:MODEL"

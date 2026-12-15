@@ -641,6 +641,8 @@ version = "0.11.0"
 source = { editable = "." }
 dependencies = [
     { name = "blosc2" },
+    { name = "httpx" },
+    { name = "huggingface-hub" },
     { name = "imagecodecs" },
     { name = "medmlx-core" },
     { name = "mlx" },
@@ -678,6 +680,8 @@ oracle = [
 requires-dist = [
     { name = "blosc2", specifier = ">=3.3.2,<5" },
     { name = "dynamic-network-architectures", marker = "extra == 'oracle'", specifier = "==0.4.4" },
+    { name = "httpx", specifier = ">=0.23,<1" },
+    { name = "huggingface-hub", specifier = ">=0.34,<2" },
     { name = "hypothesis", marker = "extra == 'dev'", specifier = ">=6,<7" },
     { name = "imagecodecs", specifier = ">=2025,<2027" },
     { name = "matplotlib", marker = "extra == 'dev'", specifier = ">=3.10,<4" },

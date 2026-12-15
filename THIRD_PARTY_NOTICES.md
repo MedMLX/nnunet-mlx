@@ -23,7 +23,7 @@ Explicit segmentation tie-breaking follows
 
 ## DKFZ nnU-Net Model Hub
 
-The three liver models load the publisher's full-training-set SafeTensors
+The named DKFZ Hub models load the publisher's full-training-set SafeTensors
 checkpoints directly. Each model card lists the dataset citations and weight terms.
 
 | Model | Weight license |
@@ -31,6 +31,17 @@ checkpoints directly. Each model card lists the dataset citations and weight ter
 | [MSD HepaticVessel](https://huggingface.co/MIC-DKFZ/nnUNet_msd-hepaticvessel/tree/df887f3a3be3b7a3cc396cfc68556658573c2736) | CC BY-SA 4.0 |
 | [VEELA](https://huggingface.co/MIC-DKFZ/nnUNet_veela/tree/552934d9fb8b694d1716f46d062b475f30f3f4a0) | CC BY-NC-SA 4.0 |
 | [ATLAS 2023](https://huggingface.co/MIC-DKFZ/nnUNet_atlas2023-liver/tree/7710a8f5ceeeabfe5025dfedc9ac6ae97a59996c) | CC BY-NC-SA 4.0 |
+| [AortaSeg24](https://huggingface.co/MIC-DKFZ/nnUNet_aortaseg2024/tree/da6e5bf581f58bad6542421597c50d7000facb38) | CC BY-NC 4.0 |
+| [PANORAMA](https://huggingface.co/MIC-DKFZ/nnUNet_panorama/tree/d348a65ed375e28cde517514bcfc117fcc41f485) | CC BY-NC-SA 4.0 |
+| [KiTS23](https://huggingface.co/MIC-DKFZ/nnUNet_kits2023/tree/85ce6e4caf808257579ffcc7d0b1d28181b53eea) | CC BY-NC-SA 4.0 |
+| [KiPA22](https://huggingface.co/MIC-DKFZ/nnUNet_kipa2022/tree/e96713acbe19bc315e7ac682c96a10dcfec1b4b6) | CC BY-NC 4.0 |
+| [TopCoW24](https://huggingface.co/MIC-DKFZ/nnUNet_topcow2024/tree/081fab12cb7874103edf10826ecbf3ce318366e9) | CC BY-NC 4.0 (credit USZ Neurology; commercial use requires permission) |
+| [PARSE22](https://huggingface.co/MIC-DKFZ/nnUNet_parse2022/tree/1b30394595ec0d37d52631840e2839c4867c4c47) | CC BY-NC 4.0 |
+| [SPIDER](https://huggingface.co/MIC-DKFZ/nnUNet_spider/tree/866f0d7f5374b6380e45bdbb04aee13126635989) | CC BY 4.0 |
+| [M&Ms](https://huggingface.co/MIC-DKFZ/nnUNet_mnms/tree/56982933db7409484fec52bbfc4acf7627f7b44e) | CC BY-NC 4.0 (research use only; cite Campello et al. 2021) |
+| [ImageCAS](https://huggingface.co/MIC-DKFZ/nnUNet_imagecas/tree/de476001c2d4709bf2067826fd75986420788fe6) | CC BY-NC 4.0 |
+| [ISLES 2022](https://huggingface.co/MIC-DKFZ/nnUNet_isles2022/tree/3f54edfa81d380830a0e50af999bbb2096e69648) | CC BY 4.0 |
+| [MAMA-MIA](https://huggingface.co/MIC-DKFZ/nnUNet_mama-mia/tree/aec34399857bd1d7961ebe840b95179ec9495d31) | CC BY-NC 4.0 |
 
 ## batchgenerators
 

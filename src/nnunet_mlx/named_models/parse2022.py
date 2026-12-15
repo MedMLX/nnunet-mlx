@@ -1,0 +1,16 @@
+"""PARSE22 segments pulmonary arteries (1) on CT pulmonary angiography."""
+
+from nnunet_mlx.named_models._hub import HubModel
+
+_model = HubModel(
+    "nnunet-parse2022", "Dataset110_Parse22", "CT",
+    (("pulmonary artery", "pulmonary artery"),),
+)
+MODEL = _model.declaration(
+    __name__, label="nnU-Net PARSE22",
+    summary="Pulmonary arterial tree segmentation on CT pulmonary angiography.",
+    image={"modality": "CT", "units": "HU", "phase": "arterial", "contrast": "enhanced"},
+    example="ctpa.nii.gz", peak_memory_gb=2.24,
+)
+run = _model.run
+load_model = _model.load_model

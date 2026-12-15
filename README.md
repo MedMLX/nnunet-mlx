@@ -30,6 +30,17 @@ Train and run nnU-Net models for 3D medical image segmentation.
 | `nnunet-hepaticvessel` | 204 MB | 3.31 GB | 512×512×46 portal venous CT |
 | `nnunet-veela` | 204 MB | 3.35 GB | 512×512×46 portal venous CT |
 | `nnunet-atlas2023-liver` | 204 MB | 3.16 GB | 320×260×72 contrast-enhanced T1 MRI |
+| `nnunet-aortaseg2024` | 127 MB | 4.43 GB | 512×512×99 abdominal CT |
+| `nnunet-panorama` | 63 MB | 2.66 GB | 512×512×99 abdominal CT |
+| `nnunet-kits2023` | 205 MB | 4.05 GB | 512×512×99 abdominal CT |
+| `nnunet-kipa2022` | 204 MB | 3.14 GB | 256×180×50 renal CTA crop |
+| `nnunet-topcow2024` | 205 MB | 3.18 GB | 112×112×72 brain ROI MRI |
+| `nnunet-parse2022` | 62 MB | 2.24 GB | 240×200×170 chest CT |
+| `nnunet-spider` | 283 MB | 4.80 GB | 200×200×32 lumbar MRI slab |
+| `nnunet-mnms` | 281 MB | 3.47 GB | 256×256×24 short-axis MRI |
+| `nnunet-imagecas` | 205 MB | 3.95 GB | 112×100×88 cardiac CT |
+| `nnunet-isles2022` | 33 MB | 2.39 GB | 240×240×155 two-channel brain MRI |
+| `nnunet-mama-mia` | 283 MB | 4.71 GB | 256×200×48 three-channel MRI |
 | `nnunet-pancreas` | 410 MB | 7.2 GB | 768×768×101 abdominal CT |
 | `nnunet-brats2021` | 628 MB | 7.4 GB | 240×240×155 four-sequence brain MRI |
 | `nnunet-autopet` | 2.0 GB | 4.8 GB | 400×400×284 whole-body PET/CT |
@@ -42,6 +53,8 @@ uv venv --python 3.13
 source .venv/bin/activate
 uv pip install "nnunet-mlx>=0.11.0"
 ```
+
+The DKFZ Hub models and SIAM v4 require the [development version](https://github.com/MedMLX/nnunet-mlx/tree/dev).
 
 ## Run
 
@@ -67,6 +80,17 @@ Each model in `nnunet_mlx.named_models` provides its own `run` function.
 | `nnunet-hepaticvessel` | `hepaticvessel` | Portal venous CT in HU | [MSD HepaticVessel](https://huggingface.co/MIC-DKFZ/nnUNet_msd-hepaticvessel) · CC BY-SA 4.0 |
 | `nnunet-veela` | `veela` | Portal venous CT in HU | [VEELA](https://huggingface.co/MIC-DKFZ/nnUNet_veela) · CC BY-NC-SA 4.0 |
 | `nnunet-atlas2023-liver` | `atlas2023_liver` | Contrast-enhanced T1 liver MRI | [ATLAS 2023](https://huggingface.co/MIC-DKFZ/nnUNet_atlas2023-liver) · CC BY-NC-SA 4.0 |
+| `nnunet-aortaseg2024` | `aortaseg2024` | CTA in HU | [AortaSeg24](https://huggingface.co/MIC-DKFZ/nnUNet_aortaseg2024) · CC BY-NC 4.0 |
+| `nnunet-panorama` | `panorama` | Contrast-enhanced abdominal CT in HU | [PANORAMA](https://huggingface.co/MIC-DKFZ/nnUNet_panorama) · CC BY-NC-SA 4.0 |
+| `nnunet-kits2023` | `kits2023` | Contrast-enhanced abdominal CT in HU | [KiTS23](https://huggingface.co/MIC-DKFZ/nnUNet_kits2023) · CC BY-NC-SA 4.0 |
+| `nnunet-kipa2022` | `kipa2022` | Renal CTA in HU | [KiPA22](https://huggingface.co/MIC-DKFZ/nnUNet_kipa2022) · CC BY-NC 4.0 |
+| `nnunet-topcow2024` | `topcow2024` | Brain CTA in HU or MRA | [TopCoW24](https://huggingface.co/MIC-DKFZ/nnUNet_topcow2024) · CC BY-NC 4.0 |
+| `nnunet-parse2022` | `parse2022` | CT pulmonary angiography in HU | [PARSE22](https://huggingface.co/MIC-DKFZ/nnUNet_parse2022) · CC BY-NC 4.0 |
+| `nnunet-spider` | `spider` | Sagittal lumbar spine MRI | [SPIDER](https://huggingface.co/MIC-DKFZ/nnUNet_spider) · CC BY 4.0 |
+| `nnunet-mnms` | `mnms` | Short-axis cine cardiac MRI | [M&Ms](https://huggingface.co/MIC-DKFZ/nnUNet_mnms) · CC BY-NC 4.0 |
+| `nnunet-imagecas` | `imagecas` | Coronary CTA in HU | [ImageCAS](https://huggingface.co/MIC-DKFZ/nnUNet_imagecas) · CC BY-NC 4.0 |
+| `nnunet-isles2022` | `isles2022` | `image_paths={"adc": ..., "dwi": ...}`: co-registered brain MRI | [ISLES 2022](https://huggingface.co/MIC-DKFZ/nnUNet_isles2022) · CC BY 4.0 |
+| `nnunet-mama-mia` | `mama_mia` | `image_paths={"baseline": ..., "post1": ..., "post2": ...}`: co-registered breast DCE-MRI | [MAMA-MIA](https://huggingface.co/MIC-DKFZ/nnUNet_mama-mia) · CC BY-NC 4.0 |
 | `nnunet-autopet` | `autopet` | `image_paths={"ct": ..., "pet": ...}`: co-registered CT and SUV PET | [MedMLX/nnunet-autopet-mlx](https://huggingface.co/MedMLX/nnunet-autopet-mlx) |
 | `nnunet-pancreas` | `pancreas` | `image_path`: CT | [MedMLX/nnunet-pancreas-mlx](https://huggingface.co/MedMLX/nnunet-pancreas-mlx) |
 | `nnunet-brats2021` | `brats` | `image_paths={"t1": ..., "t1ce": ..., "t2": ..., "flair": ...}`: co-registered MRI | [MedMLX/nnunet-brats-mlx](https://huggingface.co/MedMLX/nnunet-brats-mlx) |
@@ -77,11 +101,14 @@ Each model in `nnunet_mlx.named_models` provides its own `run` function.
 Every `run` takes `output_dir`, `weights_path` and `overwrite`, and returns the label
 map on the input grid as `outputs["mask"]`, with a `label_map` artifact listing its labels.
 
-### Liver vessels and tumors
+### DKFZ Hub models
 
-Choose **HepaticVessel** for vessels (1) and tumors (2) on CT. **VEELA** separates
-liver (1), hepatic veins (2) and portal veins (3). On MRI, **ATLAS 2023** labels
-liver (1) and tumor (2). Each model takes one 3D NIfTI file.
+Each DKFZ Hub runner downloads only the pinned `fold_all` checkpoint and its metadata.
+Mirrored checkpoints default to the publisher's mirroring axes; pass `use_mirroring=False`
+for one view (`nnunet-aortaseg2024` runs without mirroring). `nnunet-kits2023` decodes
+overlapping regions into kidney (1), tumor (2) and cyst (3). `nnunet-isles2022` and
+`nnunet-mama-mia` accept co-registered NIfTI maps in `image_paths`. For offline use, run
+`nnunet-mlx download <model-id>` in advance or pass its printed folder as `weights_path`.
 
 ```python
 from nnunet_mlx.named_models import hepaticvessel
@@ -90,14 +117,9 @@ result = hepaticvessel.run(image_path="portal_venous.nii.gz", output_dir="vessel
 print(result["outputs"]["mask"])
 ```
 
-These models download only the selected DKFZ `fold_all` checkpoint and its metadata.
-The default prediction averages eight mirrored views. Set `use_mirroring=False`
-for one view. For offline use, run `nnunet-mlx download nnunet-hepaticvessel`
-in advance or pass its printed folder as `weights_path`.
-
 ### Run a cohort
 
-All four liver models, pancreas, AutoPET, BraTS, MRSegmentator and SIAM v0.3 support
+All named DKFZ Hub models, liver, pancreas, AutoPET, BraTS, MRSegmentator and SIAM v0.3 support
 `medmlx.start_cohort` in Python, `medmlx cohort` on the command line and
 `run_cohort` over MCP. Set weights and model options once in `preparation`.
 Give each case a unique `case_id`, its own `output_dir` and the input fields

@@ -23,6 +23,17 @@ class DownloadModel(StrEnum):
     HEPATICVESSEL = "nnunet-hepaticvessel"
     VEELA = "nnunet-veela"
     ATLAS2023_LIVER = "nnunet-atlas2023-liver"
+    AORTASEG2024 = "nnunet-aortaseg2024"
+    PANORAMA = "nnunet-panorama"
+    KITS2023 = "nnunet-kits2023"
+    KIPA2022 = "nnunet-kipa2022"
+    TOPCOW2024 = "nnunet-topcow2024"
+    PARSE2022 = "nnunet-parse2022"
+    SPIDER = "nnunet-spider"
+    MNMS = "nnunet-mnms"
+    IMAGECAS = "nnunet-imagecas"
+    ISLES2022 = "nnunet-isles2022"
+    MAMA_MIA = "nnunet-mama-mia"
 
 
 def download_command(
