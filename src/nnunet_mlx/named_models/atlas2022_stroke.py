@@ -1,5 +1,7 @@
 """ATLAS 2022 segments chronic ischemic stroke lesions on T1-weighted brain MRI."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import HubModel
 
 _model = HubModel(
@@ -8,7 +10,7 @@ _model = HubModel(
     "T1",
     (("lesion", "chronic stroke lesion"),),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__,
     label="nnU-Net ATLAS 2022 stroke MRI",
     summary="Chronic ischemic stroke lesions on T1-weighted brain MRI.",

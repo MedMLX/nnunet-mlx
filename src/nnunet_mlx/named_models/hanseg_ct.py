@@ -1,5 +1,7 @@
 """HaN-Seg CT segments 30 head and neck radiotherapy organs at risk on CT."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import HubModel
 
 _model = HubModel(
@@ -39,7 +41,7 @@ _model = HubModel(
         ("SpinalCord", "spinal cord"),
     ),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__,
     label="nnU-Net HaN-Seg head and neck OARs CT",
     summary="30 head and neck radiotherapy organs at risk on CT.",

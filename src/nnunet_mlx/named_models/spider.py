@@ -1,5 +1,7 @@
 """SPIDER segments lumbar vertebrae (1-9), spinal canal (10) and discs (11-19) on MRI."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import HubModel
 
 _model = HubModel(
@@ -26,7 +28,7 @@ _model = HubModel(
         ("disc_9", "intervertebral disc 9"),
     ),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net SPIDER lumbar spine MRI",
     summary="Lumbar vertebrae, intervertebral discs and spinal canal on sagittal spine MRI.",
     image={"modality": "MRI"},

@@ -1,5 +1,7 @@
 """AutoPET II 2023 segments FDG-avid tumors on co-registered CT and PET."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import MultiChannelHubModel
 
 _model = MultiChannelHubModel(
@@ -8,7 +10,7 @@ _model = MultiChannelHubModel(
     (("ct", "CT"), ("pet", "PET")),
     (("tumor", "FDG-avid tumor"),),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__,
     label="nnU-Net AutoPET II 2023 PET/CT",
     summary="FDG-avid tumor segmentation on co-registered CT and SUV PET (ResEnc-L).",

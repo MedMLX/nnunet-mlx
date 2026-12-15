@@ -1,5 +1,7 @@
 """WORD segments 16 abdominal and pelvic organs on CT."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import HubModel
 
 _model = HubModel(
@@ -25,7 +27,7 @@ _model = HubModel(
         ("Head_of_femur_R", "right femoral head"),
     ),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__,
     label="nnU-Net WORD abdominal CT",
     summary="16 abdominal and pelvic organs including rectum and femoral heads on CT.",

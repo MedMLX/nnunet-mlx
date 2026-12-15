@@ -1,5 +1,7 @@
 """MouseTumorCT segments preclinical mouse tumors on micro-CT."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import HubModel
 
 _model = HubModel(
@@ -8,7 +10,7 @@ _model = HubModel(
     "CT",
     (("tumor", "mouse tumor"),),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__,
     label="nnU-Net MouseTumorCT micro-CT",
     summary="Preclinical mouse tumor segmentation on micro-CT.",

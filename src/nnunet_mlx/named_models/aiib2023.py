@@ -1,5 +1,7 @@
 """AIIB23 segments pulmonary airways in fibrotic lung disease on chest CT."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import HubModel
 
 _model = HubModel(
@@ -8,7 +10,7 @@ _model = HubModel(
     "CT",
     (("airway", "airway"),),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__,
     label="nnU-Net AIIB23 fibrotic airways CT",
     summary="Pulmonary airway tree in fibrotic lung disease on chest CT.",

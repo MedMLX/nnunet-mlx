@@ -1,5 +1,7 @@
 """TopCoW24 segments 13 Circle of Willis vessel labels on brain CTA or MRA."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import HubModel
 
 _model = HubModel(
@@ -21,7 +23,7 @@ _model = HubModel(
     ),
     ignore_label=14,
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net TopCoW24",
     summary="13 Circle of Willis cerebral artery segments on brain CTA or MRA.",
     image={"modality": "CT", "units": "HU", "phase": "arterial", "contrast": "enhanced"},

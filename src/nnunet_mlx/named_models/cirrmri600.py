@@ -1,12 +1,14 @@
 """CirrMRI600+ segments the liver (1), including cirrhotic livers, on T1 or T2 MRI."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import HubModel
 
 _model = HubModel(
     "nnunet-cirrmri600", "Dataset197_LiverCirrMRI", "MRI T1 or T2",
     (("liver", "liver"),),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net CirrMRI600+ liver MRI",
     summary="Liver segmentation including cirrhotic livers on T1- or T2-weighted abdominal MRI.",
     image={"modality": "MRI", "sequence": "t1"},

@@ -1,5 +1,7 @@
 """CHAOS MRI segments liver, right kidney, left kidney and spleen on abdominal MRI."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import HubModel
 
 _model = HubModel(
@@ -13,7 +15,7 @@ _model = HubModel(
         ("spleen", "spleen"),
     ),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__,
     label="nnU-Net CHAOS abdominal MRI",
     summary="Liver, left and right kidneys and spleen on abdominal MRI.",

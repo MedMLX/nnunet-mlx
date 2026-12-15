@@ -1,5 +1,7 @@
 """BraTS 2024 GoAT segments brain tumor subregions across tumor types on MRI."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import MultiChannelHubModel
 
 _model = MultiChannelHubModel(
@@ -12,7 +14,7 @@ _model = MultiChannelHubModel(
         ("enhancing tumor", "enhancing tumor"),
     ),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__,
     label="nnU-Net BraTS 2024 GoAT brain tumors",
     summary="Generalizable brain tumor necrosis, edema and enhancing core on four-sequence MRI.",

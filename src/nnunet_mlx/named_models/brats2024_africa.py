@@ -1,5 +1,7 @@
 """BraTS 2024 Africa segments adult glioma subregions on four-sequence brain MRI."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import MultiChannelHubModel
 
 _model = MultiChannelHubModel(
@@ -12,7 +14,7 @@ _model = MultiChannelHubModel(
         ("enhancing tumor", "enhancing tumor"),
     ),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__,
     label="nnU-Net BraTS 2024 Africa glioma",
     summary="Glioma necrosis, edema and enhancing tumor on four-sequence brain MRI.",

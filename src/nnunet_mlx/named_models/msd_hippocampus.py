@@ -1,12 +1,14 @@
 """MSD Hippocampus segments anterior (1) and posterior (2) hippocampus on brain MRI."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import HubModel
 
 _model = HubModel(
     "nnunet-msd-hippocampus", "Dataset004_Hippocampus", "MRI",
     (("Anterior", "anterior hippocampus"), ("Posterior", "posterior hippocampus")),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net MSD Hippocampus",
     summary="Anterior and posterior hippocampus segmentation on brain MRI.",
     image={"modality": "MRI"},

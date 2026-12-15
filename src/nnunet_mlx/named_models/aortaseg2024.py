@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.files import PathLike
 
 from nnunet_mlx.medmlx_types import RunResult
@@ -36,7 +37,7 @@ _model = HubModel(
         ("Zone_11_L_(Left_External_Iliac_Artery)", "left external iliac artery"),
     ),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net AortaSeg24",
     summary="23 SVS/STS aortic zones and arch, visceral and iliac branches on CTA.",
     image={"modality": "CT", "units": "HU", "phase": "arterial", "contrast": "enhanced"},

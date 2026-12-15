@@ -1,5 +1,7 @@
 """AtriaSeg 2018 segments the left atrial cavity and wall on LGE cardiac MRI."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import HubModel
 
 _model = HubModel(
@@ -11,7 +13,7 @@ _model = HubModel(
         ("LA wall", "left atrium wall"),
     ),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__,
     label="nnU-Net AtriaSeg 2018 left atrium MRI",
     summary="Left atrial cavity and wall on late gadolinium enhancement MRI.",

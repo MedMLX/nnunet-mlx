@@ -1,12 +1,14 @@
 """FedBCa segments bladder tumors (1) on pelvic MRI."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import HubModel
 
 _model = HubModel(
     "nnunet-fedbca", "Dataset277_BladderCancerMRI_semantic", "MRI",
     (("tumor", "bladder tumor"),),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net FedBCa bladder tumor MRI",
     summary="Bladder tumor segmentation on pelvic MRI.",
     image={"modality": "MRI"},

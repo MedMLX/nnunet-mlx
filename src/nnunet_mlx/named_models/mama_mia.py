@@ -1,5 +1,7 @@
 """MAMA-MIA segments breast tumors (1) on three-phase breast DCE-MRI."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import MultiChannelHubModel
 
 _model = MultiChannelHubModel(
@@ -7,7 +9,7 @@ _model = MultiChannelHubModel(
     (("baseline", "MRI baseline"), ("post1", "MRI after CE"), ("post2", "MRI after CE 2")),
     (("lesion", "breast tumor"),),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net MAMA-MIA breast DCE-MRI",
     summary="Breast tumor segmentation on co-registered pre- and post-contrast DCE-MRI phases.",
     images={

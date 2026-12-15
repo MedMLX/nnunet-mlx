@@ -1,5 +1,7 @@
 """NSCLC-Radiomics segments non-small cell lung cancer gross tumor volume on CT."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import HubModel
 
 _model = HubModel(
@@ -8,7 +10,7 @@ _model = HubModel(
     "CT",
     (("non-small cell lung cancer", "non-small cell lung cancer"),),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__,
     label="nnU-Net NSCLC-Radiomics lung cancer CT",
     summary="Non-small cell lung cancer gross tumor volume on chest CT.",

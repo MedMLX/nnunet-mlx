@@ -1,5 +1,7 @@
 """PANORAMA segments PDAC, peripancreatic vessels, pancreas and ducts on contrast CT."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import HubModel
 
 _model = HubModel(
@@ -13,7 +15,7 @@ _model = HubModel(
         ("Common bile duct", "common bile duct"),
     ),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net PANORAMA",
     summary="PDAC lesion, peripancreatic veins and arteries, pancreas and ducts on contrast CT.",
     image={"modality": "CT", "units": "HU", "contrast": "enhanced"},

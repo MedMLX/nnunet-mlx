@@ -1,5 +1,7 @@
 """CURVAS segments pancreas, kidneys and liver on abdominal CT."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import HubModel
 
 _model = HubModel(
@@ -12,7 +14,7 @@ _model = HubModel(
         ("liver", "liver"),
     ),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__,
     label="nnU-Net CURVAS abdominal CT",
     summary="Pancreas, kidneys and liver on abdominal CT.",

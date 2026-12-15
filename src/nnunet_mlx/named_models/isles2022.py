@@ -1,5 +1,7 @@
 """ISLES 2022 segments acute ischemic stroke lesions (1) on co-registered ADC and DWI."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import MultiChannelHubModel
 
 _model = MultiChannelHubModel(
@@ -7,7 +9,7 @@ _model = MultiChannelHubModel(
     (("adc", "ADC"), ("dwi", "DWI")),
     (("lesion", "ischemic stroke lesion"),),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net ISLES 2022 stroke MRI",
     summary="Ischemic stroke lesion segmentation on co-registered ADC and DWI brain MRI.",
     images={

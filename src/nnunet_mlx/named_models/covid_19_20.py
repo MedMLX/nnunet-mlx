@@ -1,5 +1,7 @@
 """COVID-19-20 segments pulmonary ground-glass and consolidation lesions on chest CT."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import HubModel
 
 _model = HubModel(
@@ -8,7 +10,7 @@ _model = HubModel(
     "CT",
     (("covid", "COVID-19 pulmonary abnormality"),),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__,
     label="nnU-Net COVID-19-20 chest CT",
     summary="Pulmonary COVID-19 parenchymal abnormalities on chest CT.",

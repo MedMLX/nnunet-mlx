@@ -1,5 +1,7 @@
 """ACDC segments right ventricle, myocardium and left ventricle on cine cardiac MRI."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import HubModel
 
 _model = HubModel(
@@ -12,7 +14,7 @@ _model = HubModel(
         ("LVC", "left ventricle cavity"),
     ),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__,
     label="nnU-Net ACDC cardiac MRI",
     summary="Right ventricle, left ventricle myocardium and cavity on short-axis cine MRI.",

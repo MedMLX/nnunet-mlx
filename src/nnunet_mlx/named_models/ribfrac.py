@@ -1,12 +1,14 @@
 """RibFrac segments rib fractures (1) on chest CT."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import HubModel
 
 _model = HubModel(
     "nnunet-ribfrac", "Dataset015_RibFrac", "CT",
     (("rib fracture", "rib fracture"),),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net RibFrac rib fractures",
     summary="Rib fracture segmentation on chest CT.",
     image={"modality": "CT", "units": "HU"},

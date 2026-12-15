@@ -1,12 +1,14 @@
 """PARSE22 segments pulmonary arteries (1) on CT pulmonary angiography."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import HubModel
 
 _model = HubModel(
     "nnunet-parse2022", "Dataset110_Parse22", "CT",
     (("pulmonary artery", "pulmonary artery"),),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net PARSE22",
     summary="Pulmonary arterial tree segmentation on CT pulmonary angiography.",
     image={"modality": "CT", "units": "HU", "phase": "arterial", "contrast": "enhanced"},

@@ -1,5 +1,7 @@
 """M&Ms segments LV blood pool (1), LV myocardium (2) and RV (3) on cardiac cine MRI."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import HubModel
 
 _model = HubModel(
@@ -10,7 +12,7 @@ _model = HubModel(
         ("RV", "right ventricle"),
     ),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net M&Ms cardiac MRI",
     summary="Left ventricle cavity, myocardium and right ventricle on short-axis cine MRI.",
     image={"modality": "MRI"},

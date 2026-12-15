@@ -1,5 +1,7 @@
 """PDDCA segments nine head and neck radiotherapy organs at risk on CT."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import HubModel
 
 _model = HubModel(
@@ -16,7 +18,7 @@ _model = HubModel(
         ("Submandibular_R", "right submandibular gland"),
     ),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net PDDCA head and neck OARs",
     summary="Nine head and neck radiotherapy organs at risk on CT.",
     image={"modality": "CT", "units": "HU"},

@@ -1,5 +1,7 @@
 """MRBrainS18 segments 10 brain tissue and pathology classes on three-sequence MRI."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import MultiChannelHubModel
 
 _model = MultiChannelHubModel(
@@ -19,7 +21,7 @@ _model = MultiChannelHubModel(
         ("other", "other"),
     ),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__,
     label="nnU-Net MRBrainS18 brain tissue MRI",
     summary="10 brain tissue, CSF, white matter lesion and infarction classes on MRI.",

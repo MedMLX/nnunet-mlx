@@ -1,5 +1,7 @@
 """MSD Heart segments the left atrium on cardiac MRI."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import HubModel
 
 _model = HubModel(
@@ -8,7 +10,7 @@ _model = HubModel(
     "MRI",
     (("left atrium", "left atrium"),),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__,
     label="nnU-Net MSD Heart left atrium MRI",
     summary="Left atrium segmentation on cardiac MRI.",

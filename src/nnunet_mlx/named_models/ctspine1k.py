@@ -1,5 +1,7 @@
 """CTSpine1K segments 25 individual cervical, thoracic and lumbar vertebrae on CT."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import HubModel
 
 _model = HubModel(
@@ -34,7 +36,7 @@ _model = HubModel(
         ("L6", "vertebra L6"),
     ),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__,
     label="nnU-Net CTSpine1K vertebrae CT",
     summary="25 individual vertebrae (C1-L6) on spine or trunk CT.",

@@ -1,5 +1,7 @@
 """Brain-Mets-Lung-MRI segments whole tumor (1) and tumor core (2) on T1ce and FLAIR."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import MultiChannelHubModel
 
 _model = MultiChannelHubModel(
@@ -7,7 +9,7 @@ _model = MultiChannelHubModel(
     (("t1ce", "T1CE"), ("flair", "FLAIR")),
     (("whole tumor", "whole tumor"), ("tumor core", "tumor core")),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net brain metastases MRI",
     summary="Brain metastasis whole tumor and tumor core on co-registered T1ce and FLAIR MRI.",
     images={

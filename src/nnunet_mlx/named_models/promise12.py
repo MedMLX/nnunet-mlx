@@ -1,5 +1,7 @@
 """PROMISE12 segments the prostate gland on T2-weighted pelvic MRI."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import HubModel
 
 _model = HubModel(
@@ -8,7 +10,7 @@ _model = HubModel(
     "MRI",
     (("prostate", "prostate"),),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__,
     label="nnU-Net PROMISE12 prostate MRI",
     summary="Whole prostate gland segmentation on T2-weighted pelvic MRI.",

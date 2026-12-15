@@ -1,5 +1,7 @@
 """TOM500 segments nine orbital structures on T2-weighted MRI."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import HubModel
 
 _model = HubModel(
@@ -16,7 +18,7 @@ _model = HubModel(
         ("eyeball", "eyeball"),
     ),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net TOM500 orbital MRI",
     summary="Nine orbital muscles, optic nerve, fat, lacrimal gland and eyeball on T2w MRI.",
     image={"modality": "MRI", "sequence": "t2"},

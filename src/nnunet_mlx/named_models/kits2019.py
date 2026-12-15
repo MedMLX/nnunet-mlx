@@ -1,5 +1,7 @@
 """KiTS19 segments kidneys and renal tumors on contrast-enhanced CT."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import HubModel
 
 _model = HubModel(
@@ -11,7 +13,7 @@ _model = HubModel(
         ("Tumor", "tumor"),
     ),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__,
     label="nnU-Net KiTS19 kidney and tumor CT",
     summary="Kidneys and renal tumors on contrast-enhanced abdominal CT.",

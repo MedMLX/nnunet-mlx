@@ -1,5 +1,7 @@
 """Enhance-PET 1.6k CT segments 127 whole-body anatomical structures on CT."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import HubModel
 
 _model = HubModel(
@@ -136,7 +138,7 @@ _model = HubModel(
         ("skull", "skull"),
     ),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__,
     label="nnU-Net Enhance-PET 1.6k whole-body CT",
     summary="127 whole-body organs, vessels, muscles, ribs and vertebrae on CT.",

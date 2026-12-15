@@ -1,5 +1,7 @@
 """UPENN-GBM segments glioblastoma subregions on four-sequence unstripped MRI."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import MultiChannelHubModel
 
 _model = MultiChannelHubModel(
@@ -12,7 +14,7 @@ _model = MultiChannelHubModel(
         ("enhancing_tumor", "enhancing tumor"),
     ),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__,
     label="nnU-Net UPENN-GBM glioblastoma MRI",
     summary="Glioblastoma necrotic, edema and enhancing tumor subregions on four-sequence MRI.",

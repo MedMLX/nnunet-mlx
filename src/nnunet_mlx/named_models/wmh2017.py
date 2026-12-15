@@ -1,5 +1,7 @@
 """WMH 2017 segments white matter hyperintensities (1) and other pathologies (2)."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import MultiChannelHubModel
 
 _model = MultiChannelHubModel(
@@ -10,7 +12,7 @@ _model = MultiChannelHubModel(
         ("other pathologies", "other pathologies"),
     ),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net WMH 2017 white matter hyperintensities",
     summary="White matter hyperintensities and other pathologies on T1 and FLAIR brain MRI.",
     images={

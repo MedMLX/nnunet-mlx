@@ -1,5 +1,7 @@
 """BraTS 2024 GLI segments post-treatment glioma subregions and resection cavity."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import MultiChannelHubModel
 
 _model = MultiChannelHubModel(
@@ -12,7 +14,7 @@ _model = MultiChannelHubModel(
         ("RC", "resection cavity"),
     ),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net BraTS 2024 post-treatment glioma",
     summary="Post-treatment glioma subregions and resection cavity on four-sequence brain MRI.",
     images={

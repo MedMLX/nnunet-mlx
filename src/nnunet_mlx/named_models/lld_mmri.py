@@ -1,12 +1,14 @@
 """LLD-MMRI segments focal liver lesions (1) on single-phase abdominal MRI."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import HubModel
 
 _model = HubModel(
     "nnunet-lld-mmri", "Dataset167_LLD_MMRI", "MRI",
     (("lesion", "liver lesion"),),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net LLD-MMRI liver lesions",
     summary="Focal liver lesion segmentation on single-phase abdominal MRI.",
     image={"modality": "MRI"},

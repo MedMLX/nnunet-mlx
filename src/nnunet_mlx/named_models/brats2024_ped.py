@@ -1,5 +1,7 @@
 """BraTS 2024 PED segments pediatric brain tumor subregions on four-sequence MRI."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import MultiChannelHubModel
 
 _model = MultiChannelHubModel(
@@ -13,7 +15,7 @@ _model = MultiChannelHubModel(
         ("edema", "edema"),
     ),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__,
     label="nnU-Net BraTS 2024 pediatric brain tumors",
     summary="Pediatric brain tumor enhancing, non-enhancing, cystic and edema subregions on MRI.",

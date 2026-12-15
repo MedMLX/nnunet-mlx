@@ -1,5 +1,7 @@
 """KiPA22 segments renal vein (1), kidney (2), renal artery (3) and tumor (4) on CTA."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import HubModel
 
 _model = HubModel(
@@ -11,7 +13,7 @@ _model = HubModel(
         ("tumor", "kidney tumor"),
     ),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net KiPA22",
     summary="Renal veins, kidneys, renal arteries and renal tumors on single-phase CTA.",
     image={"modality": "CT", "units": "HU", "phase": "arterial", "contrast": "enhanced"},

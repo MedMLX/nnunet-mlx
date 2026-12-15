@@ -1,5 +1,7 @@
 """EMIDEC segments LV cavity (1), myocardium (2), infarction (3) and no-reflow (4)."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import HubModel
 
 _model = HubModel(
@@ -19,7 +21,7 @@ _model = HubModel(
         (4, "no-reflow"),
     ),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net EMIDEC cardiac LGE MRI",
     summary="Left ventricle, myocardium, myocardial infarction and no-reflow on LGE MRI.",
     image={"modality": "MRI", "contrast": "enhanced"},

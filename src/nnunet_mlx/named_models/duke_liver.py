@@ -1,5 +1,7 @@
 """Duke Liver segments the liver across clinical abdominal MRI series."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import HubModel
 
 _model = HubModel(
@@ -8,7 +10,7 @@ _model = HubModel(
     "MRI",
     (("liver", "liver"),),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__,
     label="nnU-Net Duke Liver MRI",
     summary="Liver segmentation across clinical abdominal MRI series.",

@@ -1,5 +1,7 @@
 """MSD BrainTumour segments edema, non-enhancing and enhancing tumor on brain MRI."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import MultiChannelHubModel
 
 _model = MultiChannelHubModel(
@@ -12,7 +14,7 @@ _model = MultiChannelHubModel(
         ("enhancing tumour", "enhancing tumor"),
     ),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__,
     label="nnU-Net MSD BrainTumour MRI",
     summary="Brain tumor edema, non-enhancing and enhancing tumor on four-sequence MRI.",

@@ -1,5 +1,7 @@
 """ToothFairy3 segments 77 jaw, sinus, canal, tooth and pulp structures on CBCT."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import HubModel
 
 _model = HubModel(
@@ -86,7 +88,7 @@ _model = HubModel(
         ("Lower Right Third Molar (Wisdom Tooth) Pulp", "lower right third molar pulp"),
     ),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__,
     label="nnU-Net ToothFairy3 dental CBCT",
     summary="77 jaw, sinus, canal, restoration, tooth and dental pulp structures on CBCT.",

@@ -1,5 +1,7 @@
 """SegTHOR segments esophagus, heart, trachea and aorta on thoracic CT."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import HubModel
 
 _model = HubModel(
@@ -13,7 +15,7 @@ _model = HubModel(
         ("aorta", "aorta"),
     ),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__,
     label="nnU-Net SegTHOR thoracic OARs CT",
     summary="Esophagus, heart, trachea and aorta radiotherapy OARs on chest CT.",

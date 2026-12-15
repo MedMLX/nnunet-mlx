@@ -1,12 +1,14 @@
 """ATM22 segments the pulmonary airway tree (1) on chest CT."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import HubModel
 
 _model = HubModel(
     "nnunet-atm2022", "Dataset095_ATM2022", "CT",
     (("airway tree", "airway tree"),),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net ATM22 airways",
     summary="Pulmonary airway tree segmentation on chest CT.",
     image={"modality": "CT", "units": "HU"},

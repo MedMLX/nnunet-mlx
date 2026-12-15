@@ -1,5 +1,7 @@
 """CARE 2025 WHS segments seven whole-heart structures on cardiac CT or MRI."""
 
+from medmlx_core.declarations import ModelDeclaration
+
 from nnunet_mlx.named_models._hub import HubModel
 
 _model = HubModel(
@@ -16,7 +18,7 @@ _model = HubModel(
         ("Pulmonary Artery (PA)", "pulmonary artery"),
     ),
 )
-MODEL = _model.declaration(
+MODEL: ModelDeclaration = _model.declaration(
     __name__,
     label="nnU-Net CARE 2025 whole-heart CT/MRI",
     summary="Seven whole-heart chambers, myocardium, aorta and pulmonary artery on CT or MRI.",
