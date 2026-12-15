@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from copy import deepcopy
 from dataclasses import dataclass
+from importlib import import_module
 from typing import TYPE_CHECKING, cast
 
 import nibabel as nib
@@ -63,7 +64,9 @@ def _predict_nifti(
     bundle = predictor.bundle
     runner = predictor.predictor
     reader = resolve_image_reader(bundle.image_reader_writer)
-    if reader not in ("SimpleITKIO", "NibabelIO", "NibabelIOWithReorient"):
+    if reader not in (
+        "SimpleITKIO", "SimpleITKIOWithReorient", "NibabelIO", "NibabelIOWithReorient"
+    ):
         raise ContractError("in-memory NIfTI inference requires a medical-image reader")
     if bundle.image_channels != 1 or bundle.input_channels != 1:
         raise ContractError("in-memory NIfTI inference requires one image channel")
@@ -81,9 +84,9 @@ def _predict_nifti(
     if affine is None or not np.isfinite(affine).all():
         raise ContractError("in-memory NIfTI inference requires a finite spatial affine")
 
-    # NibabelIOWithReorient canonicalizes voxel axes first. Both readers then feed
+    # Reorienting readers canonicalize voxel axes first. Both readers then feed
     # preprocessing a (C, Z, Y, X) array with spacing reversed to match, as imageio does.
-    reorient = reader == "NibabelIOWithReorient"
+    reorient = reader in ("NibabelIOWithReorient", "SimpleITKIOWithReorient")
     canonical = cast(
         "Callable[[nib.Nifti1Image], nib.Nifti1Image]", vars(nib)["as_closest_canonical"],
     )
@@ -96,7 +99,7 @@ def _predict_nifti(
     if not np.isfinite(data).all():
         raise ContractError("in-memory NIfTI voxels must be finite real values in float32 range")
     spacing = tuple(float(value) for value in active.header.get_zooms()[:3][::-1])
-    if reader == "SimpleITKIO":
+    if reader in ("SimpleITKIO", "SimpleITKIOWithReorient"):
         # ITK expresses NIfTI spacing in mm; NiBabel readers retain declared units.
         unit = active.header.get_xyzt_units()[0]
         scale = 1000.0 if unit == "meter" else 0.001 if unit == "micron" else 1.0
@@ -176,7 +179,7 @@ def _reader_geometry(
     affine = np.asarray(image.header.get_best_affine(), dtype=np.float64)
     if image.affine is None or not np.allclose(affine, image.affine, rtol=0, atol=1e-5):
         raise ContractError("in-memory probability geometry differs from its NIfTI header")
-    if reader != "SimpleITKIO":
+    if reader not in ("SimpleITKIO", "SimpleITKIOWithReorient"):
         geometry: dict[str, object] = {"original_affine": affine}
         if reader == "NibabelIOWithReorient":
             geometry["reoriented_affine"] = np.asarray(active.header.get_best_affine(),
@@ -185,17 +188,29 @@ def _reader_geometry(
     qform, qcode = image.header.get_qform(coded=True)
     if qcode and (qform is None or not np.allclose(qform, affine, rtol=0, atol=1e-5)):
         raise ContractError("in-memory SimpleITK probabilities require consistent NIfTI forms")
-    unit = image.header.get_xyzt_units()[0]
+    geom_image = active if reader == "SimpleITKIOWithReorient" else image
+    geom_affine = np.asarray(geom_image.header.get_best_affine(), dtype=np.float64)
+    unit = geom_image.header.get_xyzt_units()[0]
     scale = 1000.0 if unit == "meter" else 0.001 if unit == "micron" else 1.0
-    spacing = np.asarray(image.header.get_zooms()[:3], dtype=np.float64)
+    spacing = np.asarray(geom_image.header.get_zooms()[:3], dtype=np.float64)
     if np.any(spacing <= 0) or not np.isfinite(spacing).all():
         raise ContractError("in-memory probabilities require positive finite spacing")
     lps = np.diag([-1.0, -1.0, 1.0])
-    direction = lps @ affine[:3, :3] / spacing
+    direction = lps @ geom_affine[:3, :3] / spacing
     if not np.allclose(direction.T @ direction, np.eye(3), rtol=0, atol=1e-5):
         raise ContractError("in-memory SimpleITK probabilities require orthonormal NIfTI axes")
-    return {"sitk_stuff": {
+    sitk_stuff: dict[str, object] = {
         "spacing": tuple(float(value) for value in spacing * scale),
-        "origin": tuple(float(value) for value in lps @ affine[:3, 3] * scale),
+        "origin": tuple(float(value) for value in lps @ geom_affine[:3, 3] * scale),
         "direction": tuple(float(value) for value in direction.ravel()),
-    }}
+    }
+    if reader == "SimpleITKIOWithReorient":
+        orig_spacing = np.asarray(image.header.get_zooms()[:3], dtype=np.float64)
+        orig_direction = lps @ affine[:3, :3] / orig_spacing
+        sitk = import_module("SimpleITK")
+        sitk_stuff["original_orientation"] = str(
+            sitk.DICOMOrientImageFilter_GetOrientationFromDirectionCosines(
+                tuple(float(value) for value in orig_direction.ravel())
+            )
+        )
+    return {"sitk_stuff": sitk_stuff}

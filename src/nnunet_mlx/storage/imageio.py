@@ -69,6 +69,7 @@ class _Nifti1Header(Protocol):
 _SUPPORTED_ENDINGS = {
     "NaturalImage2DIO": (".png", ".bmp", ".tif", ".tiff"),
     "SimpleITKIO": (".nii.gz", ".nrrd", ".mha", ".gipl"),
+    "SimpleITKIOWithReorient": (".nii.gz", ".nrrd", ".mha", ".gipl"),
     "Tiff3DIO": (".tif", ".tiff"),
     "NibabelIO": (".nii", ".nii.gz"),
     "NibabelIOWithReorient": (".nii", ".nii.gz"),
@@ -76,7 +77,7 @@ _SUPPORTED_ENDINGS = {
 
 
 def resolve_image_reader(name: str, *, file_ending: str | None = None) -> str:
-    """Resolve one of nnU-Net v2.8.1's built-in reader/writer classes."""
+    """Resolve one of nnU-Net's built-in reader/writer classes."""
 
     class_name = name.rsplit(".", 1)[-1]
     supported = _SUPPORTED_ENDINGS.get(class_name)
@@ -187,8 +188,10 @@ def validate_segmentation_geometry(
     if len(shape) != 3:
         raise ContractError("export segmentation must be an integer XYZ array")
     reader = resolve_image_reader(reader_name)
-    if reader == "SimpleITKIO":
+    if reader in ("SimpleITKIO", "SimpleITKIOWithReorient"):
         spacing, _, _ = _sitk_spatial_geometry(properties)
+        if reader == "SimpleITKIOWithReorient":
+            _sitk_original_orientation(properties)
         if len(spacing) == 2 and shape[0] != 1:
             raise ContractError("2-D segmentation export requires singleton depth")
         return
@@ -226,8 +229,10 @@ def _read_voxels(
     reader: str, paths: Sequence[str | Path], *, label_data: bool, strict_geometry: bool = False,
 ) -> tuple[HostArray, dict[str, object]]:
     """Read modalities or one label file, preserving the label precision."""
-    if reader == "SimpleITKIO":
-        return _read_sitk_images(paths, label_data=label_data)
+    if reader in ("SimpleITKIO", "SimpleITKIOWithReorient"):
+        return _read_sitk_images(
+            paths, label_data=label_data, reorient=reader == "SimpleITKIOWithReorient"
+        )
     if reader == "Tiff3DIO":
         return _read_tiff_images(paths, label_data=label_data)
     if reader == "NaturalImage2DIO":
@@ -281,8 +286,10 @@ def write_segmentation(
         raise ContractError(f"segmentation output already exists: {existing}")
     if any(path.exists() and not path.is_file() for path in outputs):
         raise ContractError("segmentation output path is not a file")
-    if reader == "SimpleITKIO":
-        _write_sitk_segmentation(segmentation, target, properties)
+    if reader in ("SimpleITKIO", "SimpleITKIOWithReorient"):
+        _write_sitk_segmentation(
+            segmentation, target, properties, reorient=reader == "SimpleITKIOWithReorient"
+        )
     elif reader == "NaturalImage2DIO":
         _write_natural_segmentation(segmentation, target)
     elif reader == "Tiff3DIO":
@@ -300,7 +307,7 @@ def write_segmentation(
 
 
 def _read_sitk_images(
-    image_files: Sequence[str | Path], *, label_data: bool,
+    image_files: Sequence[str | Path], *, label_data: bool, reorient: bool = False,
 ) -> tuple[HostArray, dict[str, object]]:
     """Read co-registered SimpleITK files into ``(C, Z, Y, X)`` host arrays.
 
@@ -308,7 +315,9 @@ def _read_sitk_images(
     placeholder spacing ``(max_spacing * 999, sy, sx)``; 4-D files already carry
     channels. Spacing is reversed from SimpleITK's (x, y, z) to nnU-Net's (z, y, x).
     All files must share shape and geometry. The raw SimpleITK spacing, origin and
-    direction are kept under ``sitk_stuff`` for export.
+    direction are kept under ``sitk_stuff`` for export. When ``reorient`` is true
+    (``SimpleITKIOWithReorient``), each image is reoriented to RAS with SimpleITK
+    ``DICOMOrient`` and its original orientation code is saved for write-back.
     """
 
     paths = _input_paths(image_files)
@@ -317,15 +326,25 @@ def _read_sitk_images(
     spacings: list[tuple[float, ...]] = []
     origins: list[tuple[float, ...]] = []
     directions: list[tuple[float, ...]] = []
+    original_orientations: list[str] = []
     nnunet_spacings: list[tuple[float, float, float]] = []
     for path in paths:
-        fast = _try_read_sitk_nifti_fast(path, label_data=label_data)
+        fast = None if reorient else _try_read_sitk_nifti_fast(path, label_data=label_data)
         if fast is not None:
             array, spacing, origin, direction, nnunet_spacing = fast
         else:
             if sitk is None:
                 sitk = import_module("SimpleITK")
             image = sitk.ReadImage(str(path))
+            if reorient:
+                original_orientations.append(
+                    str(
+                        sitk.DICOMOrientImageFilter_GetOrientationFromDirectionCosines(
+                            image.GetDirection()
+                        )
+                    )
+                )
+                image = sitk.DICOMOrient(image, "RAS")
             spacing = tuple(float(value) for value in image.GetSpacing())
             origin = tuple(float(value) for value in image.GetOrigin())
             direction = tuple(float(value) for value in image.GetDirection())
@@ -357,13 +376,18 @@ def _read_sitk_images(
         ("nnU-Net spacing", nnunet_spacings),
     ):
         _require_same_values(values, name=name)
+    if reorient and any(code != original_orientations[0] for code in original_orientations[1:]):
+        raise ContractError("input modalities have different SimpleITK orientations")
     data = arrays[0] if label_data else _stack_finite(arrays)
+    sitk_stuff: dict[str, object] = {
+        "spacing": spacings[0],
+        "origin": origins[0],
+        "direction": directions[0],
+    }
+    if reorient:
+        sitk_stuff["original_orientation"] = original_orientations[0]
     properties: dict[str, object] = {
-        "sitk_stuff": {
-            "spacing": spacings[0],
-            "origin": origins[0],
-            "direction": directions[0],
-        },
+        "sitk_stuff": sitk_stuff,
         "spacing": nnunet_spacings[0],
     }
     return data, properties
@@ -400,20 +424,24 @@ def _write_sitk_segmentation(
     segmentation: HostArray,
     target: Path,
     properties: Mapping[str, object],
+    *,
+    reorient: bool = False,
 ) -> None:
     """Write a label volume with the geometry stored in ``properties["sitk_stuff"]``.
 
     ``segmentation`` is ``(Z, Y, X)``. Two-dimensional geometry requires Z == 1.
-    Output is compressed.
+    Output is compressed. When ``reorient`` is true, the label image is oriented
+    back to ``sitk_stuff["original_orientation"]`` before saving.
     """
     labels = _output_labels(segmentation)
     spacing, origin, direction = _sitk_spatial_geometry(properties)
+    original_orientation = _sitk_original_orientation(properties) if reorient else None
     dimensions = len(spacing)
     if dimensions == 2:
         if labels.shape[0] != 1:
             raise ContractError("2-D segmentation export requires singleton depth")
         labels = labels[0]
-    if target.name.casefold().endswith(".nii.gz"):
+    if not reorient and target.name.casefold().endswith(".nii.gz"):
         affine = _sitk_nifti_affine(spacing, origin, direction)
         if affine is not None:
             voxels = labels.transpose(2, 1, 0) if dimensions == 3 else labels.T
@@ -432,6 +460,8 @@ def _write_sitk_segmentation(
     image.SetSpacing(spacing)
     image.SetOrigin(origin)
     image.SetDirection(direction)
+    if original_orientation is not None:
+        image = sitk.DICOMOrient(image, original_orientation)
     target.parent.mkdir(parents=True, exist_ok=True)
     sitk.WriteImage(image, str(target), True)
 
@@ -909,13 +939,17 @@ def require_matching_geometry(
     """Require physical geometry in the reader's canonical coordinate convention."""
 
     reader = resolve_image_reader(reader)
-    if reader == "SimpleITKIO":
+    if reader in ("SimpleITKIO", "SimpleITKIOWithReorient"):
         for name, observed, reference in zip(
             ("spacing", "origin", "direction"),
             _sitk_spatial_geometry(actual), _sitk_spatial_geometry(expected), strict=True,
         ):
             if not np.allclose(observed, reference):
                 raise ContractError(f"segmentation has different {name}")
+        if reader == "SimpleITKIOWithReorient" and (
+            _sitk_original_orientation(actual) != _sitk_original_orientation(expected)
+        ):
+            raise ContractError("segmentation has different orientation")
         return
     actual_spacing = _positive_float_tuple(actual.get("spacing"), name="spacing")
     expected_spacing = _positive_float_tuple(expected.get("spacing"), name="spacing")
@@ -1010,6 +1044,15 @@ def _sitk_spatial_geometry(
             "4-D SimpleITK geometry couples modalities to spatial axes"
         )
     return spacing[:3], origin[:3], tuple(matrix[:3, :3].ravel())
+
+
+def _sitk_original_orientation(properties: Mapping[str, object]) -> str:
+    """Validate and return the SimpleITK orientation code saved by SimpleITKIOWithReorient."""
+    geometry = _mapping(properties.get("sitk_stuff"), name="sitk_stuff")
+    value = geometry.get("original_orientation")
+    if not isinstance(value, str) or not value.strip():
+        raise ContractError("SimpleITKIOWithReorient requires original_orientation")
+    return value
 
 
 def _float_tuple(value: object, *, name: str) -> tuple[float, ...]:

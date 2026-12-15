@@ -1,0 +1,20 @@
+"""MouseTumorCT segments preclinical mouse tumors on micro-CT."""
+
+from nnunet_mlx.named_models._hub import HubModel
+
+_model = HubModel(
+    "nnunet-mouse-tumor-ct",
+    "Dataset081_MouseTumorCT",
+    "CT",
+    (("tumor", "mouse tumor"),),
+)
+MODEL = _model.declaration(
+    __name__,
+    label="nnU-Net MouseTumorCT micro-CT",
+    summary="Preclinical mouse tumor segmentation on micro-CT.",
+    image={"modality": "CT", "units": "HU"},
+    example="mouse_microct.nii.gz",
+    peak_memory_gb=1.89,
+)
+run = _model.run
+load_model = _model.load_model

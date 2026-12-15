@@ -23,10 +23,11 @@ SIAM_SOURCE_PROFILE = "siam-0.3"
 SIAM_V4_SOURCE_PROFILE = "siam-0.4"
 
 
-# Every nnU-Net v2.8.1 trainer that keeps nnUNetTrainer.build_network_architecture.
+# Every nnU-Net trainer that keeps nnUNetTrainer.build_network_architecture.
 # These variants change only training (epochs, loss, optimizer, augmentation,
-# sampling), so the inference network follows from plans.json and the checkpoint,
-# and mirroring follows from its stored inference_allowed_mirroring_axes.
+# sampling, streaming validation), so the inference network follows from
+# plans.json and the checkpoint, and mirroring follows from its stored
+# inference_allowed_mirroring_axes.
 # nnUNetTrainerBN and the Primus trainers build other networks and are excluded.
 PLANS_BUILT_TRAINERS = (
     "nnUNetTrainer",
@@ -37,8 +38,10 @@ PLANS_BUILT_TRAINERS = (
     "nnUNetTrainerCELoss", "nnUNetTrainerCELoss_5epochs", "nnUNetTrainerCosAnneal",
     "nnUNetTrainerDA5", "nnUNetTrainerDA5Segord0", "nnUNetTrainerDA5_10epochs",
     "nnUNetTrainerDA5ord0", "nnUNetTrainerDiceCELoss_noSmooth", "nnUNetTrainerDiceLoss",
-    "nnUNetTrainerDiceTopK10Loss", "nnUNetTrainerNoDA", "nnUNetTrainerNoDeepSupervision",
-    "nnUNetTrainerNoMirroring", "nnUNetTrainerTopk10Loss", "nnUNetTrainerTopk10LossLS01",
+    "nnUNetTrainerDiceTopK10Loss", "nnUNetTrainerDiceTopK10Loss_2000epochs",
+    "nnUNetTrainerNoDA", "nnUNetTrainerNoDeepSupervision",
+    "nnUNetTrainerNoMirroring", "nnUNetTrainerSkeletonRecall",
+    "nnUNetTrainerTopk10Loss", "nnUNetTrainerTopk10LossLS01",
     "nnUNetTrainerVanillaAdam", "nnUNetTrainerVanillaAdam1en3",
     "nnUNetTrainerVanillaAdam3en4",
     "nnUNetTrainer_1epoch", "nnUNetTrainer_5epochs", "nnUNetTrainer_10epochs",
@@ -46,11 +49,18 @@ PLANS_BUILT_TRAINERS = (
     "nnUNetTrainer_250epochs", "nnUNetTrainer_500epochs", "nnUNetTrainer_750epochs",
     "nnUNetTrainer_2000epochs", "nnUNetTrainer_4000epochs", "nnUNetTrainer_8000epochs",
     "nnUNetTrainer_250epochs_NoMirroring", "nnUNetTrainer_2000epochs_NoMirroring",
+    "nnUNetTrainer_2000epochs_NoMirroring_SV",
     "nnUNetTrainer_4000epochs_NoMirroring", "nnUNetTrainer_8000epochs_NoMirroring",
     "nnUNetTrainer_DASegOrd0", "nnUNetTrainer_DASegOrd0_NoMirroring",
+    "nnUNetTrainer_DASegOrd0_NoMirroring_SV",
+    "nnUNetTrainer_DASegOrd0_NoMirroring_2000epochs_SV",
+    "nnUNetTrainer_DASegOrd0_NoMirroring_5000epochs_SV",
+    "nnUNetTrainer_MOSAIC_1k_QuarterLR_NoMirroring",
+    "nnUNetTrainer_SV", "nnUNetTrainer_chunkedLoss", "nnUNetTrainer_chunkedLoss_5epochs",
     "nnUNetTrainer_noDummy2DDA", "nnUNetTrainer_onlyMirror01",
     "nnUNetTrainer_onlyMirror01_1500ep", "nnUNetTrainer_onlyMirror01_DA5",
-    "nnUNetTrainer_onlyMirror01_DASegOrd0", "nnUNetTrainer_probabilisticOversampling",
+    "nnUNetTrainer_onlyMirror01_DASegOrd0", "nnUNetTrainer_onlyMirror01_SV",
+    "nnUNetTrainer_probabilisticOversampling",
     "nnUNetTrainer_probabilisticOversampling_010",
     "nnUNetTrainer_probabilisticOversampling_033", "nnUNetTrainer_warmup",
     "nnUNet_Trainer_BS8",

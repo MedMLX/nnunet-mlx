@@ -1,0 +1,25 @@
+"""SegTHOR segments esophagus, heart, trachea and aorta on thoracic CT."""
+
+from nnunet_mlx.named_models._hub import HubModel
+
+_model = HubModel(
+    "nnunet-segthor",
+    "Dataset055_SegTHOR",
+    "CT",
+    (
+        ("esophagus", "esophagus"),
+        ("heart", "heart"),
+        ("trachea", "trachea"),
+        ("aorta", "aorta"),
+    ),
+)
+MODEL = _model.declaration(
+    __name__,
+    label="nnU-Net SegTHOR thoracic OARs CT",
+    summary="Esophagus, heart, trachea and aorta radiotherapy OARs on chest CT.",
+    image={"modality": "CT", "units": "HU"},
+    example="chest_ct.nii.gz",
+    peak_memory_gb=3.0,
+)
+run = _model.run
+load_model = _model.load_model

@@ -69,6 +69,41 @@ checkpoints directly. Each model card lists the dataset citations and weight ter
 | [EMIDEC](https://huggingface.co/MIC-DKFZ/nnUNet_emidec/tree/19dd9f0c1da05220d31bab454a9e85ba45a4c55d) | CC BY-NC-SA 4.0 |
 | [Soft-Tissue-Sarcoma](https://huggingface.co/MIC-DKFZ/nnUNet_soft-tissue-sarcoma/tree/8a80a69f4efa242eb8b54886695a589c127bca39) | CC BY 3.0 |
 | [MSD Hippocampus](https://huggingface.co/MIC-DKFZ/nnUNet_msd-hippocampus/tree/8ae0a40d04264b3f47acb769506a0a6d7ad4b79b) | CC BY-SA 4.0 |
+| [ACDC](https://huggingface.co/MIC-DKFZ/nnUNet_acdc/tree/afeaf6fc5ad480f5e14ef0c5bf53705f804f7644) | CC BY-NC-SA 4.0 |
+| [AIIB23](https://huggingface.co/MIC-DKFZ/nnUNet_aiib2023/tree/d6f39ebe4e6c49a783512c770c2f7217e46f4d98) | CC BY-NC-ND 4.0 |
+| [AMOS 2022](https://huggingface.co/MIC-DKFZ/nnUNet_amos2022/tree/69ebdbc233d5c6b1208d4a308a1645a661d5884d) | CC BY 4.0 |
+| [ATLAS 2022](https://huggingface.co/MIC-DKFZ/nnUNet_atlas2022-stroke/tree/3f17918b842298d913ad174272f0503ff7ef3bac) | CC BY-NC 4.0 |
+| [AtriaSeg 2018](https://huggingface.co/MIC-DKFZ/nnUNet_atriaseg2018/tree/5e77dc50e55a6459d605e644935a4d8dfbcf1e19) | CC BY-NC 4.0 |
+| [AutoPET II 2023](https://huggingface.co/MIC-DKFZ/nnUNet_autopet2023/tree/7bcc589f7ebf5affa4e728882e76d100b7777dc9) | CC BY-NC 4.0 |
+| [BraTS 2024 Africa](https://huggingface.co/MIC-DKFZ/nnUNet_brats2024-africa/tree/2089efec67f01d0cc875fecb5ecd6aca4d7b1e64) | CC BY-NC 4.0 |
+| [BraTS 2024 GoAT](https://huggingface.co/MIC-DKFZ/nnUNet_brats2024-goat/tree/7de19c23498fdbda457e45ce2831cef56afb1995) | CC BY-NC 4.0 |
+| [BraTS 2024 PED](https://huggingface.co/MIC-DKFZ/nnUNet_brats2024-ped/tree/e32fd4c3d2ba19674dc9143c44b7c917b08e91a1) | CC BY-NC 4.0 |
+| [BTCV](https://huggingface.co/MIC-DKFZ/nnUNet_btcv/tree/5b4219bb5ff037b3b1eb4533f417f7a45e1ca99a) | CC BY-NC 4.0 |
+| [CARE 2025 WHS](https://huggingface.co/MIC-DKFZ/nnUNet_care2025-whs/tree/ce0d59bf5737878e33e4dc949a90e505e7ed056a) | CC BY-NC-ND 4.0 |
+| [CHAOS MRI](https://huggingface.co/MIC-DKFZ/nnUNet_chaos-mri/tree/c151b3377b809ea077258599cc17b58b0ce0302e) | CC BY-NC-SA 4.0 |
+| [COVID-19-20](https://huggingface.co/MIC-DKFZ/nnUNet_covid-19-20/tree/ba04c2cfcb80dc6151424516f04a81bf7d6620c2) | CC BY 4.0 |
+| [CTSpine1K](https://huggingface.co/MIC-DKFZ/nnUNet_ctspine1k/tree/8ddd0c4737ebca3252eb376a6d98d304deaee9dc) | CC BY-NC-SA 4.0 |
+| [CURVAS](https://huggingface.co/MIC-DKFZ/nnUNet_curvas/tree/0582a63f63892877ed48a0d381cbd724d42b150d) | CC BY-NC 4.0 |
+| [Duke Liver](https://huggingface.co/MIC-DKFZ/nnUNet_duke-liver/tree/0df9b6f1b6edf12e38e85f73ef9576f508d91f01) | CC BY-NC 4.0 |
+| [Enhance-PET 1.6k CT](https://huggingface.co/MIC-DKFZ/nnUNet_enhance-pet-1-6k-ct/tree/dbfd090e9c64b6a7f43e5c2ceaf8419c6e7847eb) | CC BY 4.0 |
+| [FLARE 2022](https://huggingface.co/MIC-DKFZ/nnUNet_flare2022/tree/7660aeaa2e7dcdcc42f8d8b8e766d194449161a8) | CC BY-NC-SA 4.0 |
+| [HaN-Seg CT](https://huggingface.co/MIC-DKFZ/nnUNet_hanseg-ct/tree/175545f58ebb904e3adff54f8bc18c660ca2f7e3) | CC BY-NC 4.0 |
+| [KiTS19](https://huggingface.co/MIC-DKFZ/nnUNet_kits2019/tree/ed32588556da7e6f96e340ded65352f25c266b71) | CC BY-NC-SA 4.0 |
+| [KiTS21](https://huggingface.co/MIC-DKFZ/nnUNet_kits2021/tree/f47875527029c2ae1616a89847ccff590204ff41) | CC BY-NC-SA 4.0 |
+| [MouseTumorCT](https://huggingface.co/MIC-DKFZ/nnUNet_mouse-tumor-ct/tree/2b801043342c8e265a8b48bdb881977afb1ae793) | CC BY 4.0 |
+| [MRBrainS18](https://huggingface.co/MIC-DKFZ/nnUNet_mrbrains2018/tree/7244ee82d840fa8df382624e35ec181a9db90e01) | CC BY-NC 4.0 |
+| [MSD BrainTumour](https://huggingface.co/MIC-DKFZ/nnUNet_msd-braintumour/tree/b95a4b294635f2b586e86d2a6d3ed77be26ad363) | CC BY-SA 4.0 |
+| [MSD Heart](https://huggingface.co/MIC-DKFZ/nnUNet_msd-heart/tree/d4cbdf8c1b3fea2339b2647673994458ca11ffe5) | CC BY-SA 4.0 |
+| [MSD Spleen](https://huggingface.co/MIC-DKFZ/nnUNet_msd-spleen/tree/56074c79848f6ae4b3b4fbacea7acb2f7bf5b23e) | CC BY-SA 4.0 |
+| [NIH Pancreas-CT](https://huggingface.co/MIC-DKFZ/nnUNet_nih-pancreas-ct/tree/246acb8c543f46504d7c0acf677e8ab59e84766e) | CC BY 3.0 |
+| [NSCLC-Radiomics](https://huggingface.co/MIC-DKFZ/nnUNet_nsclc-radiomics/tree/aa4d4bfa982ba5e5a4b63ddc05143093f84c86c0) | CC BY-NC 4.0 |
+| [PROMISE12](https://huggingface.co/MIC-DKFZ/nnUNet_promise12/tree/8e6f9aa59728997acb83f1969b4cb1d3dbd0b061) | CC BY-NC 4.0 |
+| [SegTHOR](https://huggingface.co/MIC-DKFZ/nnUNet_segthor/tree/62fe12ada2848bf66b2d67bfa4c01d46f876fd7c) | CC BY-NC 4.0 |
+| [ToothFairy3](https://huggingface.co/MIC-DKFZ/nnUNet_toothfairy3/tree/1273774e49babf0779c6c4ca9a0b4a5593052edd) | CC BY-NC-SA 4.0 |
+| [UPENN-GBM](https://huggingface.co/MIC-DKFZ/nnUNet_upenn-gbm/tree/1e3613c77b5ec2ba578619891e9f32d8762ec8e1) | CC BY 4.0 |
+| [VerSe 2019](https://huggingface.co/MIC-DKFZ/nnUNet_verse2019/tree/11ef6c263c129458965151cceb18017aa1286577) | CC BY-SA 4.0 |
+| [VerSe 2020](https://huggingface.co/MIC-DKFZ/nnUNet_verse2020/tree/3103cc739400250f1b047fe5ddb6e562855a4567) | CC BY-NC-SA 4.0 |
+| [WORD](https://huggingface.co/MIC-DKFZ/nnUNet_word/tree/e160b9f812e88d8c052678beae7526394f5c33d1) | CC BY-NC 4.0 |
 
 ## batchgenerators
 

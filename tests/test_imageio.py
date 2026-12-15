@@ -709,3 +709,49 @@ def test_sitk_fast_nifti_reader_rejects_nifti2_and_scales_form_mismatch() -> Non
         ):
             actual, _ = read_images("SimpleITKIO", (meter_path,))
             assert actual.shape == (1, 4, 4, 4)
+
+
+@pytest.mark.parametrize(
+    "orientation",
+    ["RAS", "LPS", "LPI", "PIR"],
+)
+def test_simpleitk_reorient_reader_and_writer_roundtrip(
+    tmp_path: Path, orientation: str,
+) -> None:
+    """SimpleITKIOWithReorient reorients reads to RAS and restores original orientation on write."""
+    sitk = import_module("SimpleITK")
+    nibabel = import_module("nibabel")
+    rng = np.random.default_rng(7)
+    raw = rng.integers(0, 500, size=(5, 6, 7), dtype=np.int16)
+    base = sitk.GetImageFromArray(raw)
+    base.SetSpacing((0.7, 0.9, 1.5))
+    base.SetOrigin((-12.0, 24.0, -30.0))
+    oriented = sitk.DICOMOrient(base, orientation)
+    source = tmp_path / f"case_{orientation}_0000.nii.gz"
+    sitk.WriteImage(oriented, str(source))
+
+    actual, props = read_images("SimpleITKIOWithReorient", (source,))
+    canonical = nibabel.as_closest_canonical(nibabel.load(str(source)))
+    expected_ras = np.asarray(canonical.get_fdata(), dtype=np.float32).transpose(2, 1, 0)[None]
+    np.testing.assert_array_equal(actual, expected_ras)
+    sitk_stuff = cast(dict[str, object], props["sitk_stuff"])
+    assert sitk_stuff["original_orientation"] == orientation
+    assert np.allclose(
+        cast(tuple[float, ...], props["spacing"]),
+        tuple(reversed(sitk.DICOMOrient(oriented, "RAS").GetSpacing())),
+    )
+
+    labels_ras = (actual[0] % 5).astype(np.uint8)
+    out = tmp_path / f"pred_{orientation}.nii.gz"
+    write_segmentation("SimpleITKIOWithReorient", labels_ras, out, props, overwrite=False)
+    exported = sitk.ReadImage(str(out))
+    assert sitk.DICOMOrientImageFilter_GetOrientationFromDirectionCosines(
+        exported.GetDirection()
+    ) == orientation
+    np.testing.assert_allclose(exported.GetSpacing(), oriented.GetSpacing(), rtol=0, atol=1e-5)
+    np.testing.assert_allclose(exported.GetOrigin(), oriented.GetOrigin(), rtol=0, atol=1e-4)
+    np.testing.assert_allclose(exported.GetDirection(), oriented.GetDirection(), rtol=0, atol=1e-6)
+    np.testing.assert_array_equal(
+        sitk.GetArrayFromImage(exported),
+        (sitk.GetArrayFromImage(oriented) % 5).astype(np.uint8),
+    )

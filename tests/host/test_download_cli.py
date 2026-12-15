@@ -138,6 +138,17 @@ def test_download_rejects_manual_and_other_runtime_models_before_creating_a_cach
         "'nnunet-brain-mets-lung-mri', 'nnunet-brats2024-men-rt', 'nnunet-brats2024-gli', "
         "'nnunet-brats2024-met', 'nnunet-wmh2017', 'nnunet-crossmoda2022-cet1', "
         "'nnunet-tom500', 'nnunet-toothfairy2', 'nnunet-pddca', 'nnunet-emidec', "
-        "'nnunet-soft-tissue-sarcoma', 'nnunet-msd-hippocampus'."
+        "'nnunet-soft-tissue-sarcoma', 'nnunet-msd-hippocampus', 'nnunet-acdc', "
+        "'nnunet-aiib2023', 'nnunet-amos2022', 'nnunet-atlas2022-stroke', "
+        "'nnunet-atriaseg2018', 'nnunet-autopet2023', 'nnunet-brats2024-africa', "
+        "'nnunet-brats2024-goat', 'nnunet-brats2024-ped', 'nnunet-btcv', "
+        "'nnunet-care2025-whs', 'nnunet-chaos-mri', 'nnunet-covid-19-20', "
+        "'nnunet-ctspine1k', 'nnunet-curvas', 'nnunet-duke-liver', "
+        "'nnunet-enhance-pet-1-6k-ct', 'nnunet-flare2022', 'nnunet-hanseg-ct', "
+        "'nnunet-kits2019', 'nnunet-kits2021', 'nnunet-mouse-tumor-ct', "
+        "'nnunet-mrbrains2018', 'nnunet-msd-braintumour', 'nnunet-msd-heart', "
+        "'nnunet-msd-spleen', 'nnunet-nih-pancreas-ct', 'nnunet-nsclc-radiomics', "
+        "'nnunet-promise12', 'nnunet-segthor', 'nnunet-toothfairy3', "
+        "'nnunet-upenn-gbm', 'nnunet-verse2019', 'nnunet-verse2020', 'nnunet-word'."
     )
     assert not cache.exists()
