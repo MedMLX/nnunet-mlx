@@ -15,7 +15,6 @@ from math import prod
 from typing import TYPE_CHECKING, cast
 
 from medmlx_core.nax_conv import (
-    PackedWeightCache,
     nax_available,
     nax_conv3d,
     nax_conv3d_beneficial,
@@ -28,10 +27,9 @@ from medmlx_core.nax_dual_conv import (
     nax_add_projected_skip,
     nax_conv3d_with_sums,
     nax_dual_conv3d,
-    nax_skip_and_downsample,
     supports_nax_sums,
 )
-from medmlx_core.runtime import tf32_active
+from medmlx_core.runtime import apple_gpu_generation, tf32_active
 from medmlx_core.small_channel_conv import (
     small_channel_conv3d,
     small_channel_conv3d_eligible,
@@ -51,6 +49,7 @@ from nnunet_mlx.kernels.metal_residual_ops import (
     unpack_conv_transpose_3d,
 )
 from nnunet_mlx.kernels.metal_single_channel_conv import single_channel_conv3d, stem_with_sums
+from nnunet_mlx.model import network as _facade
 from nnunet_mlx.model.topology import PlainConvUNetSpec, ResidualEncoderUNetSpec, SpatialShape
 from nnunet_mlx.runtime import import_mlx
 
@@ -68,13 +67,6 @@ type NetworkSpec = PlainConvUNetSpec | ResidualEncoderUNetSpec
 type Network = PlainConvUNet | ResidualEncoderUNet
 type ArrayTransform = Callable[[array], array]
 type _LayerInput = array | tuple[array, array]
-
-# Bound whole stages at 512 MiB. Within such a stage, a stride-two block
-# leaves 210 to 384 MiB per activation on the large residual plans. Release
-# those between blocks before queuing the remaining small stages.
-_SETTLE_BYTES = 512 << 20
-_RESIDUAL_BLOCK_BYTES = 192 << 20
-_PLAIN_SETTLE_BYTES = 128 << 20
 
 
 def _convolution(spatial_dims: int):
@@ -155,8 +147,8 @@ class SpatialInstanceNorm(MlxModule):
 
     @property
     def differentiable(self) -> bool:
-        """Select the native operations with backward support during training."""
-        return self.use_differentiable_ops and self.training
+        """Select native operations with backward support during training."""
+        return self.use_differentiable_ops or self.training
 
     def _differentiable_normalize(self, values: array) -> array:
         """Compute per-instance spatial statistics and the affine transform in float32."""
@@ -207,7 +199,7 @@ def nonoverlapping_conv_transpose(
             not fp16_compute and bias is not None and nax_available(mx) and not tf32_active()
             and (
                 values.shape in ((1, 64, 64, 64, 64), (1, 32, 32, 32, 128))
-                or mx.device_info().get("architecture") == "applegpu_g17s"
+                or apple_gpu_generation(mx) == 17
             )
         ):
             direct = project_2x2x2(values, weight, bias)
@@ -466,7 +458,6 @@ class ConvNorm(MlxModule):
         return result
 
 
-_PACKED_WEIGHT_CACHE = PackedWeightCache()
 _SPLIT_WEIGHT_CACHE: dict[tuple[int, int, int, object], tuple[weakref.ref[array], array]] = {}
 _ZERO_BIAS_CACHE: dict[tuple[int, object], array] = {}
 
@@ -482,6 +473,12 @@ def _zero_bias(channels: int, dtype: Dtype) -> array:
     return zeros
 
 
+@lru_cache(maxsize=8)
+def _scalar_f32(value: float) -> array:
+    mx = _mx()
+    return mx.array([value], dtype=mx.float32)
+
+
 def _split_packed_weight(
     weight: array, start: int, end: int, *, dtype: Dtype | None = None
 ) -> array:
@@ -495,10 +492,16 @@ def _split_packed_weight(
     sliced = mx.contiguous(weight[..., start:end])
     source = sliced if sliced.dtype == target_dtype else sliced.astype(target_dtype)
     packed = pack_weight(source, mx, layout="ndhwc")
-    _SPLIT_WEIGHT_CACHE[key] = (
-        weakref.ref(weight, lambda _: _SPLIT_WEIGHT_CACHE.pop(key, None)),
-        packed,
-    )
+    ref_holder: list[weakref.ref[array]] = []
+
+    def _evict(_dead: weakref.ref[array]) -> None:
+        current = _SPLIT_WEIGHT_CACHE.get(key)
+        if current is not None and ref_holder and current[0] is ref_holder[0]:
+            _SPLIT_WEIGHT_CACHE.pop(key, None)
+
+    entry_ref = weakref.ref(weight, _evict)
+    ref_holder.append(entry_ref)
+    _SPLIT_WEIGHT_CACHE[key] = (entry_ref, packed)
     return packed
 
 
@@ -573,7 +576,9 @@ def _convolve_part_fp16(conv: Conv3d, values: array, weight: array) -> array:
     """Dispatch FP16 3-D convolution to NAX or native MLX ``mx.conv3d``."""
     mx = _mx()
     if _nax_applies_fp16(conv, values, weight):
-        packed = _PACKED_WEIGHT_CACHE.get(weight, layout="ndhwc", dtype=mx.float16, mx=mx)
+        packed = _facade.packed_weight_cache().get(
+            weight, layout="ndhwc", dtype=mx.float16, mx=mx,
+        )
         zero_bias = _zero_bias(int(weight.shape[0]), mx.float16)
         return nax_conv3d(values, packed, zero_bias, layout="ndhwc", mx=mx)
     return mx.conv3d(
@@ -593,7 +598,7 @@ def _large_nax_grid(x: array) -> bool:
     return (
         spatial >= 2**19 and x.shape[0] * spatial * max(32, x.shape[-1]) < 2**32
         and spatial % 256 == 0 and x.dtype == _mx().float32
-        and nax_available(_mx()) and _mx().device_info().get("architecture") == "applegpu_g17s"
+        and nax_available(_mx()) and apple_gpu_generation(_mx()) == 17
         and not tf32_active()
     )
 
@@ -609,7 +614,7 @@ def _convolve_with_sums(conv: Conv3d, values: _LayerInput) -> tuple[array, array
         skip = (right, _split_packed_weight(weight, channels, 2 * channels))
     else:
         x = values
-        packed = _PACKED_WEIGHT_CACHE.get(weight, layout="ndhwc", mx=mx)
+        packed = _facade.packed_weight_cache().get(weight, layout="ndhwc", mx=mx)
         skip = None
     return nax_conv3d_with_sums(x, packed, conv.bias, skip=skip, mx=mx)
 
@@ -650,7 +655,7 @@ def _use_wide_strips(conv: Conv3d) -> bool:
     """Only the M1 generation has been qualified for these register tiles."""
     return (
         not conv.training
-        and str(_mx().device_info().get("architecture", "")).startswith("applegpu_g13")
+        and apple_gpu_generation(_mx()) == 13
         and not tf32_active()
     )
 
@@ -796,7 +801,7 @@ def _convolve_part(conv: Conv3d, values: array, weight: array) -> array:
     """Dispatch 3-D convolution to NAX, small-channel, or tiled Metal kernels."""
     mx = _mx()
     if _nax_applies(conv, values, weight):
-        packed = _PACKED_WEIGHT_CACHE.get(weight, layout="ndhwc", mx=mx)
+        packed = _facade.packed_weight_cache().get(weight, layout="ndhwc", mx=mx)
         zero_bias = _zero_bias(int(weight.shape[0]), values.dtype)
         return _native_nax(conv, values, packed, zero_bias)
     if small_channel_conv3d_eligible(
@@ -969,10 +974,10 @@ class ConvNormAct(ConvNorm):
             values, getattr(norm, "weight", None), getattr(norm, "bias", None), norm.eps,
             input_bias=self.conv.bias, raw_sums=sums,
         )
-        slope = mx.array([self._leaky_slope], dtype=mx.float32)
+        slope = _scalar_f32(self._leaky_slope)
         activation = NaxActivation(mean, scale, bias, self.conv.bias, slope)
         conv = following.conv
-        packed = _PACKED_WEIGHT_CACHE.get(conv.weight, layout="ndhwc", mx=mx)
+        packed = _facade.packed_weight_cache().get(conv.weight, layout="ndhwc", mx=mx)
         return nax_conv3d_with_sums(
             values, packed, conv.bias, activation=activation, reuse_rows=reuse_rows, mx=mx,
         )
@@ -1107,7 +1112,7 @@ class StackedConvs(MlxModule):
         ):
             return None
         packed = _split_packed_weight(join.weight, c, 2 * c)
-        skip, values = nax_skip_and_downsample(x, packed, down.weight, mx=_mx())
+        skip, values = _facade.nax_skip_and_downsample(x, packed, down.weight, mx=_mx())
         return self._remaining(first.normalize_convolution(values)), skip
 
     def concatenated(self, parts: tuple[array, array]) -> array:
@@ -1285,7 +1290,8 @@ class PlainConvUNet(MlxModule):
                 del pair
             skips.append(hidden)
             if materialize and (
-                hidden.nbytes >= _PLAIN_SETTLE_BYTES or (head is None and index == 0)
+                hidden.nbytes >= _facade.plain_settle_bytes_threshold()
+                or (head is None and index == 0)
             ):
                 _mx().eval(hidden)
         return _decode(
@@ -1294,7 +1300,7 @@ class PlainConvUNet(MlxModule):
             self._decoders,
             head=head,
             projected_skips=projected,
-            settle_bytes=_PLAIN_SETTLE_BYTES,
+            settle_bytes=_facade.plain_settle_bytes_threshold(),
             materialize=materialize,
             recompute=recompute,
         )
@@ -1522,8 +1528,9 @@ class ResidualStack(MlxModule):
             block = getattr(self, f"block{index}")
             if type(block) is ResidualBlock:
                 limit = (
-                    _RESIDUAL_BLOCK_BYTES if large_grid and _native_block(block.conv1)
-                    else _SETTLE_BYTES
+                    _facade.residual_block_bytes_threshold()
+                    if large_grid and _native_block(block.conv1)
+                    else _facade.settle_bytes_threshold()
                 )
                 if values.nbytes >= limit and block.output_bytes(values) >= limit:
                     values = block.settled(values)
@@ -1600,7 +1607,7 @@ class ResidualEncoderUNet(MlxModule):
             stage = cast(MlxModule, getattr(self, f"res{index}"))
             if (
                 materialize
-                and hidden.nbytes >= _SETTLE_BYTES
+                and hidden.nbytes >= _facade.settle_bytes_threshold()
                 and type(stage) is ResidualStack
             ):
                 # One graph for the whole encoder keeps every activation of a
@@ -1739,7 +1746,7 @@ def _decode(
     projected_skips: set[int] | None = None,
     final_upsample: ArrayTransform | None = None,
     materialize: bool = False,
-    settle_bytes: int = _SETTLE_BYTES,
+    settle_bytes: int | None = None,
     recompute: int = 0,
 ) -> array:
     """Pop encoder ``skips`` from deepest to shallowest and optionally project the finest features.
@@ -1749,6 +1756,7 @@ def _decode(
     Consumed skips leave the caller-owned list before evaluation, so Python
     references do not retain their buffers after the graph's last use.
     """
+    resolved_settle = _facade.settle_bytes_threshold() if settle_bytes is None else settle_bytes
     hidden = skips.pop()
     for index in range(decoders):
         upsample = (
@@ -1766,10 +1774,10 @@ def _decode(
         if fused is not None and upsample is not final_upsample:
             hidden = fused(upsample, hidden, skip, settle=materialize and index == decoders - 1)
             del skip
-            if materialize and hidden.nbytes >= settle_bytes:
+            if materialize and hidden.nbytes >= resolved_settle:
                 _mx().eval(hidden)
         elif (
-            materialize and not early and skip.nbytes >= settle_bytes
+            materialize and not early and skip.nbytes >= resolved_settle
             and type(decoder) is StackedConvs
         ):
             # Drain smaller decoder stages first, then finish the upsample and
@@ -1805,7 +1813,7 @@ def _decode(
             else:
                 hidden = decoder(_mx().concatenate((hidden, skip), axis=-1))
             del skip
-            if materialize and hidden.nbytes >= settle_bytes:
+            if materialize and hidden.nbytes >= resolved_settle:
                 _mx().eval(hidden)
         if index < decoders - 1:
             _eval_stage(hidden, enabled=materialize)
