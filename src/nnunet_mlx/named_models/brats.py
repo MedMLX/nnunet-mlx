@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.files import PathLike, input_channels
 from medmlx_core.weights import model_folder
@@ -17,7 +18,7 @@ _CONFIGURATION = "3d_fullres"
 # Network channel order, as named in the checkpoint's dataset.json.
 CHANNELS = ("t1", "t1ce", "t2", "flair")
 
-MODEL = {
+MODEL: ModelDeclaration = {
     "id": "nnunet-brats2021", "label": "nnU-Net BraTS 2021", "task": "segmentation",
     "input_requirements": [{
         "images": {

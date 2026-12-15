@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.files import PathLike
 from medmlx_core.weights import model_folder
 
@@ -12,7 +13,7 @@ from nnunet_mlx.named_models._cohort import SingleImageModel
 
 _CONFIGURATION = "3d_fullres_bs4"
 
-MODEL = {
+MODEL: ModelDeclaration = {
     "id": "nnunet-pancreas", "label": "Pancreas segmentation", "task": "segmentation",
     "readiness": READINESS,
     "run": "nnunet_mlx.named_models.pancreas:run",

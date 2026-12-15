@@ -95,23 +95,25 @@ def _reported_as(failure: Failure) -> Generator[None]:
 
 
 def readiness() -> dict[str, object]:
-    """Report whether the installed MLX is the exact release every nnU-Net run requires.
+    """Report whether the installed MLX satisfies the range every nnU-Net run requires.
 
     MedMLX checks Metal and run arguments itself and accepts any MLX from 0.32.4 below
-    0.33; nnU-Net runs need exactly the pinned release. This reads package metadata
+    0.33; nnU-Net runs require ``>=0.32.5,<0.33``. This reads package metadata
     only and imports no MLX.
     """
-    from nnunet_mlx.runtime import MLX_VERSION
+    from nnunet_mlx.runtime import MLX_VERSION_SPEC, is_supported_mlx_version
 
     try:
         installed = version("mlx")
     except PackageNotFoundError:
         installed = None
-    if installed != MLX_VERSION:
+    if not is_supported_mlx_version(installed):
         return {
             "ready": False,
-            "reason": f"nnunet-mlx runs require MLX {MLX_VERSION}, found {installed or 'none'}",
-            "setup_hint": f"Install mlx=={MLX_VERSION} in this environment, for example by "
+            "reason": (
+                f"nnunet-mlx runs require MLX {MLX_VERSION_SPEC}, found {installed or 'none'}"
+            ),
+            "setup_hint": f"Install 'mlx{MLX_VERSION_SPEC}' in this environment, for example by "
             "reinstalling medmlx[segment].",
         }
     return {"ready": True, "reason": None, "setup_hint": None}
@@ -254,7 +256,7 @@ def run(
         AssetNotReadyError: A missing model folder, or one whose files,
             configuration, folds or checkpoints are missing, malformed,
             unsupported, or inconsistent with the selected configuration and profile.
-        MissingDependencyError: MLX is missing, is not version 0.32.5, or has
+        MissingDependencyError: MLX is missing, is outside >=0.32.5,<0.33, or has
             no usable accelerator.
         ModelExecutionError: Reading, predicting or publishing the case failed,
             including images that do not give the model's channel count.

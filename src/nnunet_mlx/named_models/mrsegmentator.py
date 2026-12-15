@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import cast
 
+from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.files import PathLike
 from medmlx_core.weights import model_folder
@@ -16,7 +17,7 @@ from nnunet_mlx.prediction.source import MRSEGMENTATOR_SOURCE_PROFILE
 
 _CONFIGURATION = "3d_fullres_bs8"
 
-MODEL = {
+MODEL: ModelDeclaration = {
     "id": "mrsegmentator", "label": "MRSegmentator", "task": "segmentation",
     "readiness": READINESS,
     "run": "nnunet_mlx.named_models.mrsegmentator:run",

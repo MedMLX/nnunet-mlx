@@ -25,6 +25,7 @@ classifiers = [
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
   "Topic :: Scientific/Engineering :: Image Processing",
   "Topic :: Scientific/Engineering :: Medical Science Apps.",
+  "Typing :: Typed",
 ]
 keywords = [
   "nnunet",
@@ -41,17 +42,17 @@ dependencies = [
   "httpx>=0.23,<1",
   "huggingface-hub>=0.34,<2",
   "imagecodecs>=2025,<2027",
-  "medmlx-core>=0.3.7,<0.4",
-  "mlx==0.32.5; platform_system == 'Darwin' and platform_machine == 'arm64'",
+  "medmlx-core>=0.3.8,<0.4",
+  "mlx>=0.32.5,<0.33; platform_system == 'Darwin' and platform_machine == 'arm64'",
   "nibabel>=5.3,<6",
   "numpy>=2.0,<3",
   "pillow>=13.0.0,<14",
   "safetensors>=0.6,<1",
-  "scikit-image==0.26.0",
-  "SimpleITK==2.5.6",
-  "scipy==1.18.1",
+  "scikit-image>=0.26.0,<1",
+  "SimpleITK>=2.5.6,<3",
+  "scipy>=1.18.1,<2",
   "tifffile>=2025,<2027",
-  "typer==0.27.1",
+  "typer>=0.27.1,<1",
 ]
 
 [project.optional-dependencies]

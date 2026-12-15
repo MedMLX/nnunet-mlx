@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import cast
 
+from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import (
     AssetNotReadyError,
     InvalidInputError,
@@ -26,7 +27,7 @@ from nnunet_mlx.siam_v4.catalog import (
     resolve_model_plan,
 )
 
-MODEL = {
+MODEL: ModelDeclaration = {
     "id": "siam-v4",
     "label": "SIAM v4 head tissue and sub-region segmentation",
     "task": "segmentation",

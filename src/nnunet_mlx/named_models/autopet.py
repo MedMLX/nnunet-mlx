@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.files import PathLike, input_channels
 from medmlx_core.weights import model_folder
 
@@ -14,7 +15,7 @@ from nnunet_mlx.named_models._cohort import MultiImageModel
 
 _CONFIGURATION = "3d_fullres_resenc_bs80"
 
-MODEL = {
+MODEL: ModelDeclaration = {
     "id": "nnunet-autopet", "label": "nnU-Net AutoPET II", "task": "segmentation",
     "input_requirements": [{
         "images": {

@@ -5,9 +5,11 @@ from __future__ import annotations
 import gc
 import json
 import pickle
+import subprocess
+import sys
 from collections.abc import Callable, Sequence
 from importlib import import_module
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from math import prod
 from pathlib import Path
 from shutil import copyfile
@@ -26,6 +28,7 @@ from nnunet_reference.oracle.network import real_image_input
 from nnunet_reference.runner_network import build_network
 
 from nnunet_mlx import medmlx
+from nnunet_mlx import runtime as nnunet_runtime
 from nnunet_mlx.model.factory import build_model_from_plans
 from nnunet_mlx.model.folder import load_model_bundle
 from nnunet_mlx.named_models import autopet, brats, liver, mrsegmentator, pancreas, siam
@@ -1054,3 +1057,76 @@ def test_folder_runner_and_cohort_handle_single_and_multichannel_inputs(
             image_paths=[str(source)],
             output_dir=str(tmp_path / "both"),
         )
+
+
+@pytest.mark.parametrize(
+    ("installed", "accepted"),
+    [
+        ("0.32.5", True),
+        ("0.32.6", True),
+        ("0.32.4", False),
+        ("0.33.0", False),
+        ("0.32.6rc1", False),
+    ],
+)
+def test_mlx_version_range_enforced_in_readiness_and_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+    installed: str,
+    accepted: bool,
+) -> None:
+    """readiness() and import_mlx() accept >=0.32.5,<0.33 and reject out-of-range releases."""
+
+    def fake_version(_name: str) -> str:
+        return installed
+
+    monkeypatch.setattr(medmlx, "version", fake_version)
+    status = medmlx.readiness()
+    assert status["ready"] is accepted
+    assert nnunet_runtime.is_supported_mlx_version(installed) is accepted
+    if accepted:
+        assert status["reason"] is None
+        assert status["setup_hint"] is None
+    else:
+        assert isinstance(status["reason"], str)
+        assert ">=0.32.5,<0.33" in status["reason"]
+        assert installed in status["reason"]
+        assert isinstance(status["setup_hint"], str)
+        assert "mlx>=0.32.5,<0.33" in status["setup_hint"]
+
+    probe = (
+        "import importlib.metadata as meta\n"
+        f"meta.version = lambda _name: {installed!r}\n"
+        "from nnunet_mlx.errors import ContractError\n"
+        "from nnunet_mlx.runtime import import_mlx\n"
+        f"if {accepted!r}:\n"
+        "    mx, _ = import_mlx()\n"
+        "    assert mx is not None\n"
+        "else:\n"
+        "    try:\n"
+        "        import_mlx()\n"
+        "    except ContractError as err:\n"
+        "        assert '>=0.32.5,<0.33' in str(err), str(err)\n"
+        "    else:\n"
+        "        raise AssertionError('expected ContractError')\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", probe],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, completed.stderr
+
+
+def test_readiness_reports_missing_mlx(monkeypatch: pytest.MonkeyPatch) -> None:
+    """readiness() reports a missing mlx package without importing MLX."""
+
+    def missing(_name: str) -> str:
+        raise PackageNotFoundError("mlx")
+
+    monkeypatch.setattr(medmlx, "version", missing)
+    status = medmlx.readiness()
+    assert status["ready"] is False
+    assert isinstance(status["reason"], str)
+    assert "none" in status["reason"]
+    assert ">=0.32.5,<0.33" in status["reason"]
