@@ -107,12 +107,12 @@ def test_probability_merge_rejects_executable_pickle_without_running_it(
     assert not marker.exists()
 
 
-@settings(max_examples=24, derandomize=True)
+@pytest.mark.parametrize("protocol", (4, pickle.HIGHEST_PROTOCOL))
+@pytest.mark.parametrize("fortran", (False, True))
+@settings(max_examples=12, derandomize=True)
 @given(
-    protocol=st.sampled_from((4, pickle.HIGHEST_PROTOCOL)),
     scale=st.integers(1, 256),
     offset=st.integers(-1000, 1000),
-    fortran=st.booleans(),
 )
 def test_case_properties_accept_plain_numpy_metadata(
     protocol: int, scale: int, offset: int, fortran: bool,

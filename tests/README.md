@@ -13,9 +13,11 @@ affected test file; `PYTEST_ARGS` passes through pytest options.
 ## Image I/O and upstream recordings
 
 The image I/O and Torch oracle tests read HCC-TACE-Seg HCC_063's contrast CT,
-its liver mask, and a chest X-ray from `~/.cache/medmlx/test-data/hcc_063_ct.nii.gz`,
-`hcc_063_liver.nii.gz`, and `chest_xray.jpg`. `MEDMLX_TEST_CT` and
-`MEDMLX_TEST_XRAY` override those paths. The CT I/O cases use crops and
+its liver/tumor masks, and a chest X-ray from `~/.cache/medmlx/test-data/`
+(`hcc_063_ct.nii.gz`, `hcc_063_liver.nii.gz`, `hcc_063_tumor.nii.gz`, and
+`chest_xray.jpg`). `MEDMLX_TEST_DATA_DIR`, `MEDMLX_TEST_CT`, `MEDMLX_TEST_LIVER`,
+`MEDMLX_TEST_TUMOR`, and `MEDMLX_TEST_XRAY` override those paths; tests skip when
+missing. The CT I/O cases use crops and
 set controlled geometry to compare the readers and writers with nnU-Net. The
 network, sliding-window, and ensemble parity tests use CT crops for 3D inputs
 and X-ray crops for 2D inputs.

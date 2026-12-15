@@ -360,7 +360,7 @@ class ModelFolderPredictor:
         restoration_export_s = perf_counter() - export_started + device_restoration_s
         if logits_path is not None:
             if isinstance(inference, RestoredPrediction):
-                raise AssertionError("requested logits export lacks host logits")
+                raise ContractError("requested logits export lacks host logits")
             logits_path.parent.mkdir(parents=True, exist_ok=True)
             with logits_path.open("wb") as stream:
                 np.save(stream, inference)
@@ -701,7 +701,8 @@ class ModelFolderPredictor:
             count=len(self.bundle.fold_plans),
             accumulation=self.predictor.accumulation,
         )
-        assert properties is not None and shape is not None
+        if properties is None or shape is None:
+            raise ContractError("fold prediction requires at least one fold")
         return averaged, properties, shape, preprocessing_s
 
     def _prepare_input(

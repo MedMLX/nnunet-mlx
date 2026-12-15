@@ -180,19 +180,20 @@ def read_exported_segmentation(
     return _validated_labels(data, name="segmentation"), properties
 
 
-def validate_segmentation_export(
-    reader_name: str, segmentation: HostArray, properties: Mapping[str, object],
+def validate_segmentation_geometry(
+    reader_name: str, shape: tuple[int, ...], properties: Mapping[str, object],
 ) -> None:
-    """Validate segmentation labels and geometry metadata in memory before/after write."""
+    """Validate export shape and geometry metadata without scanning voxel values."""
+    if len(shape) != 3:
+        raise ContractError("export segmentation must be an integer XYZ array")
     reader = resolve_image_reader(reader_name)
-    labels = _output_labels(segmentation)
     if reader == "SimpleITKIO":
         spacing, _, _ = _sitk_spatial_geometry(properties)
-        if len(spacing) == 2 and labels.shape[0] != 1:
+        if len(spacing) == 2 and shape[0] != 1:
             raise ContractError("2-D segmentation export requires singleton depth")
         return
     if reader == "NaturalImage2DIO":
-        if labels.shape[0] != 1:
+        if shape[0] != 1:
             raise ContractError("2-D segmentation export requires singleton depth")
         return
     if reader == "Tiff3DIO":
@@ -211,6 +212,14 @@ def validate_segmentation_export(
         affine_spacing = tuple(float(value) for value in norms[::-1])
         if not np.allclose(affine_spacing, expected_spacing):
             raise ContractError("segmentation has different spacing")
+
+
+def validate_segmentation_export(
+    reader_name: str, segmentation: HostArray, properties: Mapping[str, object],
+) -> None:
+    """Validate segmentation labels and geometry metadata in memory before write."""
+    validate_segmentation_geometry(reader_name, segmentation.shape, properties)
+    _output_labels(segmentation)
 
 
 def _read_voxels(
@@ -278,7 +287,7 @@ def write_segmentation(
         _write_natural_segmentation(segmentation, target)
     elif reader == "Tiff3DIO":
         if sidecar is None:
-            raise AssertionError("TIFF writer unexpectedly lacks a sidecar")
+            raise ContractError("TIFF writer unexpectedly lacks a sidecar")
         _write_tiff_segmentation(segmentation, target, sidecar, properties)
     else:
         _write_nibabel_segmentation(
@@ -580,7 +589,7 @@ def _read_nibabel_images(
         )
         for name, values in geometry_fields:
             if values and any(not np.allclose(item, values[0]) for item in values[1:]):
-                raise ContractError(f"segmentation has different {name}")
+                raise ContractError(f"input modalities have different {name}")
     else:
         _require_same_values(spacings, name="spacing")
         _warn_different_affines(active_affines, paths)
@@ -647,12 +656,13 @@ def _read_nifti_channel(
 
 
 def _decompress_nifti_gz_image(
-    path: Path, image: Nifti1Image | Nifti2Image,
+    path: Path, image: Nifti1Image | Nifti2Image, *, compressed_bytes: int | None = None,
 ) -> Nifti1Image | Nifti2Image | None:
     """Decode single-member ``.nii.gz`` payloads with imagecodecs when in block bounds."""
     if not path.name.casefold().endswith(".nii.gz"):
         return None
-    compressed_bytes = path.stat().st_size
+    if compressed_bytes is None:
+        compressed_bytes = path.stat().st_size
     offset = getattr(image.dataobj, "offset", None)
     if not isinstance(offset, int) or isinstance(offset, bool):
         return None
@@ -764,16 +774,25 @@ def _try_read_sitk_nifti_fast(
         origin = (0.0, 0.0, 0.0)
         # ITK uses an identity LPS direction when neither spatial form is set.
         direction = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
-    fast_image = _decompress_nifti_gz_image(path, cast("Nifti1Image | Nifti2Image", image))
+    fast_image = _decompress_nifti_gz_image(
+        path, cast("Nifti1Image | Nifti2Image", image), compressed_bytes=compressed_bytes,
+    )
     if fast_image is None:
         return None
     if scaled:
         unscaled = np.asanyarray(cast(_NiftiArrayProxy, fast_image.dataobj).get_unscaled())
         # ITK applies the header scaling in double precision before the float32 cast.
-        scaled_values = unscaled.astype(np.float64)
-        scaled_values *= proxy.slope
-        scaled_values += proxy.inter
-        values: HostArray = scaled_values.astype(np.float32)
+        # Scale in bounded Z slabs so large volumes avoid a full float64 allocation.
+        values = np.empty(unscaled.shape, dtype=np.float32)
+        plane_bytes = max(1, int(unscaled.shape[0]) * int(unscaled.shape[1]) * 8)
+        slab_slices = max(1, (16 << 20) // plane_bytes)
+        depth = int(unscaled.shape[2])
+        for start in range(0, depth, slab_slices):
+            end = min(start + slab_slices, depth)
+            slab = unscaled[..., start:end].astype(np.float64)
+            slab *= proxy.slope
+            slab += proxy.inter
+            values[..., start:end] = slab.astype(np.float32)
     else:
         values = np.asanyarray(fast_image.dataobj)
     spacing = tuple(float(value) for value in pixdim)

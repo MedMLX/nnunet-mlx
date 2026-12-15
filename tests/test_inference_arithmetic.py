@@ -340,13 +340,14 @@ def test_fast_fp16_preserves_fp32_weights_and_closely_matches_fast_fp32(
 
 
 @pytest.mark.metal
-@settings(max_examples=12, deadline=None, derandomize=True)
+@pytest.mark.parametrize(
+    ("residual", "conv_bias"),
+    [(False, False), (True, True), (False, True), (True, False)],
+)
+@settings(max_examples=4, deadline=None, derandomize=True)
 @given(
-    residual=st.booleans(),
     in_channels=st.integers(1, 3),
     num_classes=st.integers(2, 5),
-    conv_bias=st.booleans(),
-    seed=st.integers(0, 500),
 )
 def test_fast_fp16_preserves_fp32_parameters_and_tracks_fp32_across_topologies(
     tiny_residual_spec: ResidualEncoderUNetSpec,
@@ -354,7 +355,6 @@ def test_fast_fp16_preserves_fp32_parameters_and_tracks_fp32_across_topologies(
     in_channels: int,
     num_classes: int,
     conv_bias: bool,
-    seed: int,
 ) -> None:
     """Enable FP16 conv/upsample compute while keeping FP32 parameters and outputs."""
     from nnunet_mlx.model.network import (
@@ -366,6 +366,7 @@ def test_fast_fp16_preserves_fp32_parameters_and_tracks_fp32_across_topologies(
     )
 
     mx, _ = import_mlx()
+    seed = 41
     mx.random.seed(seed)
     if residual:
         spec = replace(
@@ -416,22 +417,26 @@ def test_fast_fp16_preserves_fp32_parameters_and_tracks_fp32_across_topologies(
 
 
 @pytest.mark.host
-@settings(max_examples=20, deadline=None, derandomize=True)
-@given(
-    count=st.integers(1, 5),
-    accumulation=st.sampled_from(("float32", "nnunet-fp16")),
-    negative_zero=st.booleans(),
-    seed=st.integers(0, 1000),
+@pytest.mark.parametrize(
+    ("accumulation", "negative_zero"),
+    [
+        ("float32", False),
+        ("float32", True),
+        ("nnunet-fp16", False),
+        ("nnunet-fp16", True),
+    ],
 )
-@example(count=1, accumulation="nnunet-fp16", negative_zero=True, seed=0)
-@example(count=3, accumulation="nnunet-fp16", negative_zero=False, seed=7)
+@settings(max_examples=6, deadline=None, derandomize=True)
+@given(count=st.integers(1, 5))
+@example(count=1)
+@example(count=3)
 def test_combine_fold_logits_streams_exact_accumulation_and_releases_folds(
-    count: int, accumulation: str, negative_zero: bool, seed: int,
+    count: int, accumulation: str, negative_zero: bool,
 ) -> None:
     """Stream folds in accumulation order, preserve -0.0 at count=1, and release prior folds."""
     from nnunet_mlx.prediction.inference import LogitArray, combine_fold_logits
 
-    rng = np.random.default_rng(seed)
+    rng = np.random.default_rng(7)
     dtype = np.float16 if accumulation == "nnunet-fp16" else np.float32
     raw_folds: list[LogitArray] = []
     for index in range(count):

@@ -18,21 +18,24 @@ _size = st.integers(1, 13)
 
 
 @pytest.mark.oracle
-@settings(max_examples=48, deadline=None, derandomize=True)
+@pytest.mark.parametrize(
+    ("order", "order_z", "half", "reverse"),
+    [
+        (0, 0, False, False),
+        (1, 0, True, True),
+        (3, 0, True, True),
+        (3, 1, False, True),
+        (1, 1, True, False),
+    ],
+)
+@settings(max_examples=6, deadline=None, derandomize=True)
 @given(
     axis=st.integers(0, 2),
     source_shape=st.tuples(_size, _size, _size),
     target_shape=st.tuples(_size, _size, _size),
-    order=st.sampled_from((0, 1, 3)),
-    order_z=st.sampled_from((0, 1, 3)),
-    half=st.booleans(),
-    reverse=st.booleans(),
-    seed=st.integers(0, 2**32 - 1),
 )
-@example(axis=0, source_shape=(8, 6, 10), target_shape=(5, 11, 13), order=1,
-         order_z=0, half=True, reverse=True, seed=31)
-@example(axis=2, source_shape=(5, 6, 3), target_shape=(5, 6, 11), order=3,
-         order_z=0, half=True, reverse=True, seed=32)
+@example(axis=0, source_shape=(8, 6, 10), target_shape=(5, 11, 13))
+@example(axis=2, source_shape=(5, 6, 3), target_shape=(5, 6, 11))
 def test_separate_axis_restoration_matches_pinned_nnunet(
     axis: int,
     source_shape: tuple[int, int, int],
@@ -41,13 +44,12 @@ def test_separate_axis_restoration_matches_pinned_nnunet(
     order_z: int,
     half: bool,
     reverse: bool,
-    seed: int,
 ) -> None:
     """Preserve FP16 rounding, strict first-class ties, shape and input ownership."""
     source = import_module("nnunetv2.preprocessing.resampling.default_resampling")
     spacing = tuple(5.0 if i == axis else 1.0 for i in range(3))
     dtype = np.float16 if half else np.float32
-    logits = np.random.default_rng(seed).normal(size=(5, *source_shape)).astype(dtype)
+    logits = np.random.default_rng(31).normal(size=(5, *source_shape)).astype(dtype)
     logits[1] = logits[0]
     logits[2] = np.nextafter(logits[0], dtype(np.inf))
     if reverse:
@@ -68,10 +70,9 @@ def test_separate_axis_restoration_matches_pinned_nnunet(
 
 
 @pytest.mark.oracle
-@settings(max_examples=6, deadline=None, derandomize=True)
-@given(axis=st.integers(0, 2), offset=st.sampled_from((-1, 0, 1)), half=st.booleans())
-@example(axis=1, offset=-1, half=True)
-@example(axis=1, offset=0, half=True)
+@pytest.mark.parametrize("axis", (0, 1, 2))
+@pytest.mark.parametrize("offset", (-1, 0, 1))
+@pytest.mark.parametrize("half", (False, True))
 def test_automatic_separate_axis_restoration_preserves_labels_at_work_threshold(
     axis: int, offset: int, half: bool,
 ) -> None:

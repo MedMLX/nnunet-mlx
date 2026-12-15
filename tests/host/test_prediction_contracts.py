@@ -67,13 +67,15 @@ def test_ensemble_releases_each_temporary_before_reading_the_next(
     assert len(references) == len(paths)
 
 
-@settings(max_examples=20, deadline=None, derandomize=True)
-@given(
-    alias=st.sampled_from(("same-path", "symlink", "hardlink", "linked-directory")),
-    voxel_size=st.one_of(st.none(), st.floats(0.1, 9.9)),
+@pytest.mark.parametrize(
+    ("alias", "voxel_size"),
+    [
+        ("same-path", None),
+        ("symlink", 1.4),
+        ("hardlink", 1.4),
+        ("linked-directory", None),
+    ],
 )
-@example(alias="linked-directory", voxel_size=None)
-@example(alias="hardlink", voxel_size=1.4)
 def test_siam_rejects_output_aliases_without_changing_input(
     alias: str, voxel_size: float | None,
 ) -> None:
@@ -190,11 +192,19 @@ def test_cascade_normalization_preserves_foreground_and_caller_array(
         np.testing.assert_array_equal(previous, before)
 
 
-@settings(deadline=None)
+@pytest.mark.parametrize(
+    ("padded", "masked", "strided", "connected"),
+    [
+        (False, False, False, False),
+        (True, True, True, True),
+        (True, False, True, False),
+        (False, True, False, True),
+    ],
+)
+@settings(max_examples=12, deadline=None)
 @given(
     shape=st.tuples(*(st.integers(3, 6) for _ in range(3))),
     order=st.permutations((0, 1, 2)),
-    padded=st.booleans(), masked=st.booleans(), strided=st.booleans(), connected=st.booleans(),
 )
 def test_raw_normalization_preserves_crop_and_input_ownership(
     shape: tuple[int, int, int], order: list[int], padded: bool, masked: bool, strided: bool,
@@ -306,8 +316,8 @@ def test_unknown_spline_option_is_rejected() -> None:
         )
 
 
-@settings(max_examples=9, deadline=None)
-@given(axis=st.integers(0, 2), spacing=st.sampled_from((0.5, 1.0, 2.0)))
+@pytest.mark.parametrize("axis", (0, 1, 2))
+@pytest.mark.parametrize("spacing", (0.5, 1.0, 2.0))
 def test_ensemble_rejects_different_probability_orientations(axis: int, spacing: float) -> None:
     """Reject different reader grids even when the contributing images have one affine."""
     with TemporaryDirectory() as directory:
@@ -346,12 +356,10 @@ def _check_ensemble_reader_geometry(tmp_path: Path, axis: int, spacing: float) -
     assert not (tmp_path / "merged.nii.gz").exists()
 
 
-@settings(max_examples=20, deadline=None, derandomize=True)
-@given(
-    suffix=st.sampled_from((".nii.gz", ".npz", ".pkl", ".complete.json")),
-    contents=st.binary(min_size=1, max_size=32),
-)
-@example(suffix=".npz", contents=b"competing probabilities")
+@pytest.mark.parametrize("suffix", (".nii.gz", ".npz", ".pkl", ".complete.json"))
+@settings(max_examples=8, deadline=None, derandomize=True)
+@given(contents=st.binary(min_size=1, max_size=32))
+@example(contents=b"competing probabilities")
 def test_publication_race_preserves_competitor_and_rolls_back_owned_files(
     suffix: str, contents: bytes,
 ) -> None:

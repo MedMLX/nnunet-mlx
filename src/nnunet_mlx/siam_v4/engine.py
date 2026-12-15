@@ -14,6 +14,7 @@ from typing import cast
 
 import numpy as np
 import numpy.typing as npt
+from medmlx_core.files import write_atomic
 
 from nnunet_mlx.data.preprocessing import preprocess_raw_case
 from nnunet_mlx.errors import ContractError
@@ -21,15 +22,19 @@ from nnunet_mlx.kernels.metal_restore import device_class_restore_supported
 from nnunet_mlx.model.folder import ModelBundle, load_model_bundle
 from nnunet_mlx.plans import read_json_object
 from nnunet_mlx.prediction.export import (
+    ExportedFiles,
     RestoredPrediction,
     canonical_prediction_identity,
     completion_receipt_path,
     file_signature,
     infer_prediction,
+    predict_mapped_ensemble,
     predict_streaming_restored_segmentation,
+    require_prediction_destination,
     restore_device_segmentation,
     restore_inference,
     restore_prediction,
+    should_map_fold_scores,
 )
 from nnunet_mlx.prediction.inference import ArrayPredictor, LogitArray, device_logits_to_host
 from nnunet_mlx.prediction.sliding_window import InputArray, compute_steps
@@ -173,7 +178,8 @@ def _write_receipt(
         "identity": canonical_prediction_identity(identity),
         "outputs": {path.name: file_signature(path) for path in written_files},
     }
-    receipt_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    text = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    write_atomic(receipt_path, lambda staged: staged.write_text(text, encoding="utf-8"))
 
 
 def _check_destination_files(
@@ -182,17 +188,14 @@ def _check_destination_files(
     input_files: Sequence[Path],
     overwrite: bool,
 ) -> None:
-    resolved_inputs = [p.resolve() for p in input_files]
-    for target in paths:
-        target_resolved = target.resolve()
-        for src, src_resolved in zip(input_files, resolved_inputs, strict=True):
-            if target_resolved == src_resolved or (
-                target.exists() and src.exists() and target.samefile(src)
-            ):
-                raise ContractError("prediction outputs must differ from every input image")
-    existing = [p for p in paths if p.exists() or p.is_symlink()]
-    if existing and not overwrite:
-        raise ContractError(f"prediction outputs already exist: {[str(p) for p in existing]}")
+    if not paths:
+        return
+    require_prediction_destination(
+        ExportedFiles(paths[0]),
+        overwrite=overwrite,
+        input_files=input_files,
+        extra_paths=paths[1:],
+    )
 
 
 def _write_highres_from_logits(
@@ -267,7 +270,6 @@ def _infer_stage_prediction(
     highres_mask_info: tuple[Path, tuple[int, ...]] | None,
 ) -> tuple[RestoredPrediction, float]:
     """Run sliding-window inference and restoration, honoring ``force_no_background``."""
-    import_mlx()
     need_host_logits = save_probabilities or save_highres_path is not None
     if not force_no_background and not need_host_logits:
         inference, device_restore_s = infer_prediction(
@@ -296,6 +298,15 @@ def _infer_stage_prediction(
         )
         if streamed is not None:
             return streamed, 0.0
+        if len(predictor.models) > 1 and should_map_fold_scores(predictor, network_input):
+            return predict_mapped_ensemble(
+                predictor,
+                network_input,
+                properties,
+                bundle.plans,
+                bundle.semantics,
+                background_override=BG_LOGIT,
+            )
         crop_shape = cast(
             tuple[int, int, int],
             tuple(
@@ -758,7 +769,10 @@ def run_pipeline(
         }
 
         for rspec in plan.region_models:
-            assert rspec.output_subdir is not None and rspec.region_name is not None
+            if rspec.output_subdir is None or rspec.region_name is None:
+                raise ContractError(
+                    f"region model {rspec.key} is missing output directory metadata"
+                )
             rfolds = rspec.selected_folds(plan.nb_fold)
             reg_out_dir = output_dir / rspec.output_subdir
             reg_seg_path = reg_out_dir / f"{out_prefix}{stem}.nii.gz"
@@ -773,7 +787,11 @@ def run_pipeline(
                 reg_tissue_mask_zyx: npt.NDArray[np.bool_] | None = None
                 hr_mask_info: tuple[Path, tuple[int, ...]] | None = None
             else:
-                tissue_id = dic_lab[rspec.tissue_label]
+                tissue_id = dic_lab.get(rspec.tissue_label)
+                if tissue_id is None:
+                    raise ContractError(
+                        f"tissue dataset.json lacks label {rspec.tissue_label!r} for {rspec.key}"
+                    )
                 mask_bool = tissue_xyz == tissue_id
                 if int(mask_bool.sum()) < MIN_REGION_VOXELS:
                     skipped_small.append(rspec.region_name)

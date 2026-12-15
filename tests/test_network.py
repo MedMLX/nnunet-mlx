@@ -188,16 +188,17 @@ def test_in_plane_layers_match_native_volume_bits(
 
 
 @pytest.mark.metal
-@settings(max_examples=16, deadline=None, derandomize=True)
+@pytest.mark.parametrize(
+    ("dims", "out_channels", "has_bias"),
+    [(2, 3, False), (2, 4, True), (3, 3, False), (3, 4, True)],
+)
+@settings(max_examples=4, deadline=None, derandomize=True)
 @given(
-    dims=st.sampled_from((2, 3)),
     grid=st.tuples(*(st.integers(1, 4) for _ in range(3))),
     kernel_extents=st.tuples(*(st.integers(1, 3) for _ in range(3))),
     batch=st.integers(1, 3),
-    out_channels=st.sampled_from((3, 4)),
-    has_bias=st.booleans(),
 )
-@example(dims=3, grid=(2, 3, 4), kernel_extents=(3, 1, 2), batch=2, out_channels=4, has_bias=True)
+@example(grid=(2, 3, 4), kernel_extents=(3, 1, 2), batch=2)
 def test_nonoverlapping_transpose_places_every_kernel_tap(
     dims: int,
     grid: tuple[int, ...],
@@ -253,15 +254,14 @@ def test_transpose_observes_updated_weights(compute_fp16: bool) -> None:
 
 
 @pytest.mark.metal
-@settings(max_examples=12, deadline=None, derandomize=True)
+@pytest.mark.parametrize(("stride", "bottleneck"), [(2, False), (2, True), (3, False), (3, True)])
+@settings(max_examples=4, deadline=None, derandomize=True)
 @given(
     axis=st.integers(0, 2),
     width=st.integers(3, 10),
-    stride=st.sampled_from((2, 3)),
-    bottleneck=st.booleans(),
 )
-@example(axis=0, width=3, stride=2, bottleneck=False)
-@example(axis=2, width=3, stride=2, bottleneck=True)
+@example(axis=0, width=3)
+@example(axis=2, width=3)
 def test_residual_shortcut_requires_matching_window_grid(
     tiny_residual_spec: ResidualEncoderUNetSpec,
     axis: int, width: int, stride: int, bottleneck: bool,
@@ -288,10 +288,10 @@ def test_residual_shortcut_requires_matching_window_grid(
 
 
 @pytest.mark.metal
-@settings(max_examples=8, deadline=None, derandomize=True)
+@pytest.mark.parametrize("backing_stride", (512, 1024, 1536))
+@settings(max_examples=4, deadline=None, derandomize=True)
 @given(
     shape=st.tuples(*(st.integers(2, 4).map(lambda size: size * 4) for _ in range(3))),
-    backing_stride=st.sampled_from((512, 1024, 1536)),
 )
 def test_eval_residual_decoder_releases_consumed_skip_storage(
     tiny_residual_spec: ResidualEncoderUNetSpec,
@@ -478,14 +478,14 @@ def test_residual_register_activation_matches_materialized_shortcut(
 ) -> None:
     """Fold replacement must release packed filters and use the new normalization parameters."""
     from medmlx_core.nax_conv import PackedWeightCache, nax_available
-    from medmlx_core.runtime import tf32_active
+    from medmlx_core.runtime import apple_gpu_generation, tf32_active
 
     from nnunet_mlx.model import network
 
     mx, _ = import_mlx()
     if (
         not nax_available(mx) or tf32_active()
-        or mx.device_info().get("architecture") != "applegpu_g17s"
+        or apple_gpu_generation(mx) != 17
     ):
         pytest.skip("M5 Max FP32 matrix products required")
     cache = PackedWeightCache()
@@ -522,14 +522,14 @@ def test_residual_decoder_logits_match_materialized_projection(
 ) -> None:
     """Exercise the partial final matrix fragment and both independently rounded branches."""
     from medmlx_core.nax_conv import nax_available
-    from medmlx_core.runtime import tf32_active
+    from medmlx_core.runtime import apple_gpu_generation, tf32_active
 
     from nnunet_mlx.model import network
 
     mx, nn = import_mlx()
     if (
         not nax_available(mx) or tf32_active()
-        or mx.device_info().get("architecture") != "applegpu_g17s"
+        or apple_gpu_generation(mx) != 17
     ):
         pytest.skip("M5 Max FP32 matrix products required")
     mx.random.seed(905)
@@ -560,9 +560,10 @@ def test_residual_decoder_logits_match_materialized_projection(
 @pytest.mark.metal
 @pytest.mark.parametrize("channels", [6, 8])
 def test_fused_residual_inference_kernels_match_unfused_bitwise(channels: int) -> None:
-    """Fused residual norm, 2x2x2 pool, unpack transpose and 1x1x1 head match MLX bit for bit."""
+    """Fused residual norm, 2x2x2 pool and unpack transpose match unfused equivalents bitwise."""
     from nnunet_mlx.kernels.metal_native_norm import instance_norm
-    from nnunet_mlx.model.network import ResidualEncoderUNet
+    from nnunet_mlx.kernels.metal_residual_ops import avg_pool3d_2x2x2
+    from nnunet_mlx.model.network import NonOverlappingConvTranspose3d, ResidualEncoderUNet
 
     mx, nn = import_mlx()
     rng = np.random.default_rng(912 + channels)
@@ -584,6 +585,18 @@ def test_fused_residual_inference_kernels_match_unfused_bitwise(channels: int) -
         host_array(expected_norm).view(np.uint32),
         strict=True,
     )
+    if channels % 4 == 0:
+        np.testing.assert_array_equal(
+            host_array(avg_pool3d_2x2x2(values)).view(np.uint32),
+            host_array(nn.AvgPool3d((2, 2, 2))(values)).view(np.uint32),
+            strict=True,
+        )
+    up = NonOverlappingConvTranspose3d(channels, channels, kernel_size=(2, 2, 2), bias=True)
+    up.train()
+    up_unfused = host_array(up(values), copy=True)
+    up.eval()
+    up_fused = host_array(up(values), copy=True)
+    np.testing.assert_array_equal(up_fused.view(np.uint32), up_unfused.view(np.uint32), strict=True)
 
     mx.random.seed(913 + channels)
     spec = ResidualEncoderUNetSpec(
@@ -602,4 +615,29 @@ def test_fused_residual_inference_kernels_match_unfused_bitwise(channels: int) -
     unfused = host_array(model(patch), copy=True)
     model.eval()
     fused = host_array(model(patch), copy=True)
-    np.testing.assert_array_equal(fused.view(np.uint32), unfused.view(np.uint32), strict=True)
+    # train() routes norms through differentiable MLX ops whose reduction differs slightly in ULP.
+    np.testing.assert_allclose(fused, unfused, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.metal
+def test_model_train_enables_differentiable_norms(tiny_spec: PlainConvUNetSpec) -> None:
+    """Calling train() enables differentiable instance normalization without separate setup."""
+    from mlx import core as mx
+    from mlx.nn import value_and_grad
+
+    from nnunet_mlx.model.network import PlainConvUNet, SpatialInstanceNorm
+
+    model = PlainConvUNet(tiny_spec)
+    model.eval()
+    norms = [mod for _, mod in model.named_modules() if isinstance(mod, SpatialInstanceNorm)]
+    assert norms and all(not norm.differentiable for norm in norms)
+    model.train()
+    assert all(norm.differentiable for norm in norms)
+    x = mx.ones((1, 8, 8, 8, tiny_spec.input_channels), dtype=mx.float32)
+
+    def objective(inp: mx.array) -> mx.array:
+        return mx.mean(model(inp) ** 2)
+
+    loss, _ = value_and_grad(model, objective)(x)
+    loss_host = host_array(loss)
+    assert np.all(np.isfinite(loss_host)) and np.all(loss_host >= 0.0)

@@ -22,7 +22,7 @@ pytestmark = pytest.mark.host
 def _tile_grid(
     draw: st.DrawFn,
 ) -> tuple[tuple[int, ...], tuple[int, ...], float]:
-    rank = draw(st.sampled_from((2, 3)))
+    rank = draw(st.integers(2, 3))
     patch = tuple(draw(st.integers(1, 96)) for _ in range(rank))
     image = tuple(p + draw(st.integers(0, 128)) for p in patch)
     return image, patch, draw(st.floats(0.0625, 1.0, allow_nan=False, allow_infinity=False))
@@ -57,9 +57,10 @@ def test_sliding_window_rejects_unrepresentable_axis_schedule() -> None:
         compute_steps((2, 2), (1, 1), step_fraction=float.fromhex("0x0.0000000000001p-1022"))
 
 
-@given(exponent=st.integers(-1074, 1023), axis=st.integers(0, 2), tied=st.booleans())
-@example(exponent=-1074, axis=2, tied=False)
-@example(exponent=1023, axis=0, tied=True)
+@pytest.mark.parametrize("tied", (False, True))
+@given(exponent=st.integers(-1074, 1023), axis=st.integers(0, 2))
+@example(exponent=-1074, axis=2)
+@example(exponent=1023, axis=0)
 def test_separate_axis_requires_a_unique_coarsest_spacing(
     exponent: int, axis: int, tied: bool,
 ) -> None:
@@ -76,7 +77,8 @@ def test_separate_axis_requires_a_unique_coarsest_spacing(
     )
 
 
-@given(side=st.integers(1, 9), significant=st.sampled_from((2.0**-26, 2.0**-25)))
+@pytest.mark.parametrize("significant", (2.0**-26, 2.0**-25))
+@given(side=st.integers(1, 9))
 def test_positive_region_logits_can_still_decode_as_background(
     side: int, significant: float,
 ) -> None:
@@ -88,10 +90,10 @@ def test_positive_region_logits_can_still_decode_as_background(
     assert not labels.any()
 
 
-@given(label=st.integers(65530, 65542), region=st.booleans())
-@example(label=65535, region=False)
-@example(label=65536, region=False)
-@example(label=65536, region=True)
+@pytest.mark.parametrize("region", (False, True))
+@given(label=st.integers(65530, 65542))
+@example(label=65535)
+@example(label=65536)
 def test_probability_labels_fit_the_output_dtype(label: int, region: bool) -> None:
     """Decoded class and region labels survive uint16 storage or raise before conversion."""
     probabilities = np.zeros((1 if region else label + 1, 1, 1), dtype=np.float32)

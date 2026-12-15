@@ -8,9 +8,10 @@ from importlib import import_module
 from pathlib import Path
 from typing import Protocol, cast
 
+from httpx import HTTPError
 from medmlx_core.errors import AssetNotReadyError, MissingDependencyError
 from medmlx_core.files import PathLike
-from medmlx_core.weights import weights_revision
+from medmlx_core.weights import cached_weights, pinned_revision, weights_repo, weights_revision
 
 from nnunet_mlx.siam_v4.catalog import HF_REPO, HF_REVISION, ModelPlan
 
@@ -83,11 +84,18 @@ def ensure_plan_weights(
             )
         return folder, weights_revision(folder)
 
+    repo = weights_repo("siam-v4") or HF_REPO
+    revision = pinned_revision("siam-v4") or HF_REVISION
+    cached_full = cached_weights("siam-v4")
+    if cached_full is not None and not missing_plan_files(cached_full, plan):
+        notify(f"Using cached SIAM v4 weights in {cached_full}.")
+        return cached_full, weights_revision(cached_full) or revision
+
     root = default_cache_root()
     missing = missing_plan_files(root, plan)
     if not missing:
         notify(f"Using cached SIAM v4 weights in {root}.")
-        return root, HF_REVISION
+        return root, revision
 
     if _hf_offline():
         raise AssetNotReadyError(
@@ -113,14 +121,14 @@ def ensure_plan_weights(
     if not (root / "config.json").is_file():
         to_fetch.insert(0, "config.json")
     notify(
-        f"Downloading {len(to_fetch)} SIAM v4 file(s) from {HF_REPO}@{HF_REVISION[:12]}..."
+        f"Downloading {len(to_fetch)} SIAM v4 file(s) from {repo}@{revision[:12]}..."
     )
     for rel_path in to_fetch:
         try:
-            hub.hf_hub_download(HF_REPO, rel_path, revision=HF_REVISION, local_dir=root)
-        except Exception as error:
+            hub.hf_hub_download(repo, rel_path, revision=revision, local_dir=root)
+        except (HTTPError, OSError) as error:
             raise AssetNotReadyError(
-                f"Failed to download {rel_path} from {HF_REPO}@{HF_REVISION}: {error}",
+                f"Failed to download {rel_path} from {repo}@{revision}: {error}",
                 reason="download failed",
                 hint="Check network access and retry to resume, or pass local weights_path.",
             ) from error
@@ -131,4 +139,4 @@ def ensure_plan_weights(
             f"SIAM v4 download incomplete; missing {still_missing[0]}",
             reason="incomplete download",
         )
-    return root, HF_REVISION
+    return root, revision

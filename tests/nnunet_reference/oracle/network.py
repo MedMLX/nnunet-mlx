@@ -17,9 +17,7 @@ if TYPE_CHECKING:
 if TYPE_CHECKING:
     from torch.nn import Module as TorchModule
 
-import os
 from importlib import import_module
-from pathlib import Path
 
 import numpy as np
 
@@ -31,19 +29,18 @@ from nnunet_reference.oracle.metrics import (
     ForwardParityResult,
     measure_forward_parity,
 )
+from nnunet_reference.real_cases import resolve_test_asset
 
 
 def real_image_input(shape: tuple[int, ...], channels: int) -> FloatArray:
     """Read a normalized CT or X-ray crop in channel-first network order."""
     if len(shape) == 3:
-        default = Path.home() / ".cache" / "medmlx" / "test-data" / "hcc_063_ct.nii.gz"
-        path = os.environ.get("MEDMLX_TEST_CT", str(default))
+        path = resolve_test_asset("MEDMLX_TEST_CT", "hcc_063_ct.nii.gz")
         nibabel = import_module("nibabel")
         ct = np.asarray(nibabel.load(path).dataobj, dtype=np.float32)
         image = ct[200:200 + shape[0], 200:200 + shape[1], 40:40 + shape[2]] / np.float32(1024)
     elif len(shape) == 2:
-        default = Path.home() / ".cache" / "medmlx" / "test-data" / "chest_xray.jpg"
-        path = os.environ.get("MEDMLX_TEST_XRAY", str(default))
+        path = resolve_test_asset("MEDMLX_TEST_XRAY", "chest_xray.jpg")
         image_io = import_module("skimage.io")
         xray = image_io.imread(path)
         if xray.ndim == 3:

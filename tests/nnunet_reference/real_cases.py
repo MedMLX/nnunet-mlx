@@ -1,5 +1,9 @@
 """Paired real CT and liver-mask crops for image preprocessing tests."""
 
+from __future__ import annotations
+
+import os
+import sys
 from importlib import import_module
 from pathlib import Path
 
@@ -7,13 +11,32 @@ import numpy as np
 import numpy.typing as npt
 
 
+def resolve_test_asset(env_var: str, filename: str) -> Path:
+    """Resolve an external qualification asset or skip under pytest when absent."""
+    override = os.environ.get(env_var)
+    if override:
+        path = Path(override)
+    else:
+        root = Path(
+            os.environ.get("MEDMLX_TEST_DATA_DIR", str(Path.home() / ".cache/medmlx/test-data"))
+        )
+        path = root / filename
+    if not path.is_file():
+        if "pytest" in sys.modules:
+            import pytest
+
+            pytest.skip(f"missing external test asset: {path}")
+        raise FileNotFoundError(f"missing external test asset: {path}")
+    return path
+
+
 def liver_crop(
     shape: tuple[int, int, int],
 ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.int16]]:
     """Load aligned HCC-TACE contrast CT and liver annotations on one source grid."""
-    root = Path.home() / ".cache/medmlx/test-data"
     nib = import_module("nibabel")
-    ct, liver = (nib.load(root / f"hcc_063_{name}.nii.gz") for name in ("ct", "liver"))
+    ct = nib.load(resolve_test_asset("MEDMLX_TEST_CT", "hcc_063_ct.nii.gz"))
+    liver = nib.load(resolve_test_asset("MEDMLX_TEST_LIVER", "hcc_063_liver.nii.gz"))
     if ct.shape != liver.shape or not np.allclose(ct.affine, liver.affine):
         raise ValueError("HCC-TACE CT and liver grids differ")
     region = tuple(
@@ -28,9 +51,9 @@ def liver_crop(
 
 def tumor_crop(shape: tuple[int, int, int]) -> npt.NDArray[np.int16]:
     """Load the HCC-TACE tumor annotation on the same crop as the liver."""
-    root = Path.home() / ".cache/medmlx/test-data"
     nib = import_module("nibabel")
-    ct, tumor = (nib.load(root / f"hcc_063_{name}.nii.gz") for name in ("ct", "tumor"))
+    ct = nib.load(resolve_test_asset("MEDMLX_TEST_CT", "hcc_063_ct.nii.gz"))
+    tumor = nib.load(resolve_test_asset("MEDMLX_TEST_TUMOR", "hcc_063_tumor.nii.gz"))
     if ct.shape != tumor.shape or not np.allclose(ct.affine, tumor.affine):
         raise ValueError("HCC-TACE CT and tumor grids differ")
     region = tuple(
@@ -44,11 +67,10 @@ def tumor_crop(shape: tuple[int, int, int]) -> npt.NDArray[np.int16]:
 
 def anatomical_labels() -> npt.NDArray[np.int16]:
     """Map HCC-TACE liver and tumor masks and other CT tissue to distinct IDs."""
-    root = Path.home() / ".cache/medmlx/test-data"
     nib = import_module("nibabel")
-    ct, liver, tumor = (
-        nib.load(root / f"hcc_063_{name}.nii.gz") for name in ("ct", "liver", "tumor")
-    )
+    ct = nib.load(resolve_test_asset("MEDMLX_TEST_CT", "hcc_063_ct.nii.gz"))
+    liver = nib.load(resolve_test_asset("MEDMLX_TEST_LIVER", "hcc_063_liver.nii.gz"))
+    tumor = nib.load(resolve_test_asset("MEDMLX_TEST_TUMOR", "hcc_063_tumor.nii.gz"))
     if any(
         image.shape != ct.shape or not np.allclose(image.affine, ct.affine)
         for image in (liver, tumor)

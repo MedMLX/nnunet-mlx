@@ -393,11 +393,9 @@ def test_many_class_validation_excludes_ignored_voxels(
 
 
 @pytest.mark.metal
-@settings(max_examples=24, deadline=None, derandomize=True)
-@given(
-    foreground=st.tuples(*(st.integers(1, 15) for _ in range(4))),
-    balanced=st.booleans(),
-)
+@pytest.mark.parametrize("balanced", (False, True))
+@settings(max_examples=12, deadline=None, derandomize=True)
+@given(foreground=st.tuples(*(st.integers(1, 15) for _ in range(4))))
 def test_dice_respects_patch_grouping_and_ce_class_weights(
     foreground: tuple[int, int, int, int], balanced: bool,
 ) -> None:
@@ -799,16 +797,6 @@ def test_resume_bounds_enforce_completed_epoch_limits(
     baseline = root / "baseline"
     train_model(prepared, baseline, epochs=2, options={"steps_per_epoch": 1, "validate_every": 2})
 
-    @settings(max_examples=8, deadline=None, derandomize=True)
-    @given(
-        target=st.integers(0, 3),
-        stop_immediately=st.booleans(),
-        change_lr=st.booleans(),
-    )
-    @example(target=0, stop_immediately=False, change_lr=False)
-    @example(target=1, stop_immediately=False, change_lr=False)
-    @example(target=2, stop_immediately=False, change_lr=False)
-    @example(target=3, stop_immediately=True, change_lr=False)
     def check_bounds(target: int, stop_immediately: bool, change_lr: bool) -> None:
         run = root / f"case-{target}-{int(stop_immediately)}-{int(change_lr)}"
         if run.exists():
@@ -842,4 +830,13 @@ def test_resume_bounds_enforce_completed_epoch_limits(
         metrics = json.loads((run / "metrics.json").read_text(encoding="utf-8"))
         assert len(metrics) == expected_epochs
 
-    check_bounds()
+    for target, stop_immediately, change_lr in (
+        (0, False, False),
+        (1, False, False),
+        (2, False, False),
+        (2, True, False),
+        (3, False, False),
+        (3, True, False),
+        (3, False, True),
+    ):
+        check_bounds(target, stop_immediately, change_lr)

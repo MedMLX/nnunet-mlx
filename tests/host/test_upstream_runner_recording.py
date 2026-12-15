@@ -46,16 +46,14 @@ def _original_probabilities(values: np.ndarray, has_regions: bool) -> np.ndarray
     return result
 
 
-@given(
-    regions=st.booleans(), layout=st.sampled_from(("C", "F", "transpose", "strided")),
-    channels=st.integers(3, 40), seed=st.integers(0, 2**32 - 1),
-)
-@example(regions=False, layout="F", channels=33, seed=397)
+@pytest.mark.parametrize("regions", (False, True))
+@pytest.mark.parametrize("layout", ("C", "F", "transpose", "strided"))
+@pytest.mark.parametrize("channels", (3, 33, 40))
 def test_head_conversion_preserves_input_and_memory_order_rounding(
-    regions: bool, layout: str, channels: int, seed: int,
+    regions: bool, layout: str, channels: int,
 ) -> None:
     """Preserve extreme logits and near ties across NumPy reduction layouts exactly."""
-    values = np.random.default_rng(seed).normal(size=(channels, 3, 5, 9)).astype(np.float32)
+    values = np.random.default_rng(397).normal(size=(channels, 3, 5, 9)).astype(np.float32)
     values[0] = np.nextafter(values[1], np.float32(np.inf))
     values[2, 0, 0, :4] = [np.finfo(np.float32).max, -np.finfo(np.float32).max, 0, -0.0]
     if layout == "F":

@@ -109,15 +109,21 @@ def test_padded_convolution_preserves_bias_rounding_with_zero_products() -> None
     )
 
 
-@settings(max_examples=18, deadline=None, derandomize=True)
+@pytest.mark.parametrize(
+    ("kernel", "channels", "outputs"),
+    [
+        ((1, 3, 5), 1, 3),
+        ((3, 3, 3), 3, 8),
+        ((5, 5, 5), 8, 17),
+        ((7, 3, 5), 3, 17),
+    ],
+)
+@settings(max_examples=6, deadline=None, derandomize=True)
 @given(
     spatial=st.tuples(st.integers(2, 7), st.integers(2, 7), st.integers(3, 8)),
-    kernel=st.sampled_from(((1, 3, 5), (3, 3, 3), (5, 5, 5), (7, 3, 5))),
     stride=st.tuples(*(st.integers(1, 2) for _ in range(3))),
-    channels=st.sampled_from((1, 3, 8)),
-    outputs=st.sampled_from((3, 8, 17)),
 )
-@example(spatial=(2, 3, 5), kernel=(5, 5, 5), stride=(1, 1, 1), channels=8, outputs=17)
+@example(spatial=(2, 3, 5), stride=(1, 1, 1))
 def test_ordered_convolution_covers_odd_filters_and_strides(
     spatial: tuple[int, int, int], kernel: tuple[int, int, int], stride: tuple[int, int, int],
     channels: int, outputs: int,

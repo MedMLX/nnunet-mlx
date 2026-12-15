@@ -101,7 +101,8 @@ def read_conversion_manifest(model_folder: str | Path) -> ConversionManifest:
         payload["source_profile"] == TOTALSEGMENTATOR_CT_SOURCE_PROFILE
         and "architecture" not in plans.configuration.raw
     ):
-        assert first_directory is not None
+        if first_directory is None:
+            raise ContractError("conversion manifest requires at least one fold")
         state = read_json_object(first_directory / "state.json")
         identity = parse_mapping(state.get("identity"), name="checkpoint identity")
         plans = normalize_inference_plans(

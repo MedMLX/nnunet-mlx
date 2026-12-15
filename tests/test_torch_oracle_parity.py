@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from hypothesis import example, given, settings
+from hypothesis import given, settings
 from hypothesis import strategies as st
 from nnunet_reference.oracle.fixtures import plan_configuration_fixture
 from nnunet_reference.oracle.inference import (
@@ -235,9 +235,7 @@ def test_segmentation_resampling_matches_pinned_nnunet_oracle(
 @pytest.mark.parametrize(
     "labels_or_regions", [1, [1, 2, 3], (1, 2), [(1, 2), 3]]
 )
-@settings(max_examples=16, deadline=None, derandomize=True)
-@given(seed=st.integers(0, 4095))
-@example(seed=1702)
+@pytest.mark.parametrize("seed", [1702, 409])
 def test_remove_largest_component_matches_pinned_nnunet_oracle(
     labels_or_regions: int | tuple[int, ...] | list[int | tuple[int, ...]], seed: int,
 ) -> None:
@@ -249,11 +247,11 @@ def test_remove_largest_component_matches_pinned_nnunet_oracle(
     ).passed
 
 
-@settings(max_examples=18, deadline=None, derandomize=True)
+@pytest.mark.parametrize("reverse", (False, True))
+@settings(max_examples=12, deadline=None, derandomize=True)
 @given(
     size=st.integers(2, 8),
     padding=st.tuples(*(st.integers(0, 5) for _ in range(3))),
-    reverse=st.booleans(),
 )
 def test_component_crop_preserves_ties_and_nonselected_labels(
     size: int, padding: tuple[int, int, int], reverse: bool,

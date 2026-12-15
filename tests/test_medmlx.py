@@ -18,8 +18,6 @@ from weakref import ReferenceType, ref
 import numpy as np
 import numpy.typing as npt
 import pytest
-from hypothesis import given, settings
-from hypothesis import strategies as st
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.outputs import validate_outputs
 from medmlx_core.testing import MaskFixture, assert_provider_outputs
@@ -294,8 +292,6 @@ def test_serial_folder_releases_outputs_before_next_case(
     bundle = load_model_bundle(folder, configuration="3d_fullres", folds=(0, 1))
     runner = ModelFolderPredictor(bundle, compile_models=False)
 
-    @settings(max_examples=8, deadline=None, derandomize=True)
-    @given(case_count=st.integers(2, 4), probabilities=st.booleans())
     def check(case_count: int, probabilities: bool) -> None:
         previous: list[ReferenceType[object]] = []
         inferences = 0
@@ -352,7 +348,8 @@ def test_serial_folder_releases_outputs_before_next_case(
         assert len(result.predictions) == inferences == exported == case_count
         assert all(reference() is None for reference in previous)
 
-    check()
+    for case_count, probabilities in ((2, False), (3, True), (4, False)):
+        check(case_count, probabilities)
 
 
 def test_runner_mask_only_overwrite_removes_previous_probabilities(

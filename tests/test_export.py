@@ -284,8 +284,12 @@ def test_staged_probability_check_streams_exact_comparison(
 
 
 @pytest.mark.host
+@pytest.mark.parametrize(
+    ("fortran", "negative_on_disk"),
+    [(False, False), (True, True), (False, True), (True, False)],
+)
 @given(
-    position=st.integers(0, 59), fortran=st.booleans(), negative_on_disk=st.booleans(),
+    position=st.integers(0, 59),
     read_bytes=st.integers(5, 71),
 )
 def test_staged_probability_check_distinguishes_signed_zero(
@@ -308,12 +312,12 @@ def test_staged_probability_check_distinguishes_signed_zero(
 
 
 @pytest.mark.host
+@pytest.mark.parametrize("fortran", (False, True))
 @given(
     values=st.lists(
         st.floats(width=32, allow_nan=False, allow_infinity=False),
         min_size=4, max_size=40,
     ),
-    fortran=st.booleans(),
     block_bytes=st.integers(5, 103),
     workers=st.integers(2, 6),
 )

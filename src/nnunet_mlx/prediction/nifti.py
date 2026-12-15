@@ -51,7 +51,8 @@ def predict_nifti_probabilities(
     segmentation, probabilities, properties = _predict_nifti(
         predictor, image, return_probabilities=True,
     )
-    assert probabilities is not None
+    if probabilities is None:
+        raise ContractError("probability prediction failed to produce array output")
     return NiftiPrediction(segmentation, probabilities, properties)
 
 
@@ -131,7 +132,8 @@ def _predict_nifti(
             accumulation=runner.accumulation,
         )
         del values, data, active
-        assert fold_properties is not None
+        if fold_properties is None:
+            raise ContractError("in-memory NIfTI ensemble requires at least one fold")
         properties = fold_properties
     else:
         prepared = preprocess_raw_case(data, properties, bundle.plans, prefer_mlx=True)

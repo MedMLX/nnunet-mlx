@@ -134,10 +134,10 @@ def test_cohort_checks_options_before_resolving_weights(
 
 
 @pytest.mark.parametrize("runner", RUNNERS)
+@pytest.mark.parametrize("ending", (".nii.gz", ".nii"))
 @settings(max_examples=20, deadline=None)
 @given(
     modality_index=st.integers(0, 3),
-    ending=st.sampled_from((".nii.gz", ".nii")),
     case=st.integers(1, 2**32),
 )
 def test_missing_modality_fails_before_weight_resolution(

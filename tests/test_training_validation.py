@@ -26,9 +26,10 @@ if TYPE_CHECKING:
 
 
 @pytest.mark.metal
-@settings(max_examples=10, deadline=None, derandomize=True)
-@given(classes=st.sampled_from((64, 118)), seed=st.integers(0, 1023), strided=st.booleans())
-@example(classes=64, seed=None, strided=True)
+@pytest.mark.parametrize(
+    ("classes", "seed", "strided"),
+    [(64, None, True), (64, 17, False), (118, 101, True), (118, 503, False)],
+)
 def test_validation_pools_exclusive_labels_and_excludes_ignore(
     tiny_spec: PlainConvUNetSpec, classes: int, seed: int | None, strided: bool,
 ) -> None:

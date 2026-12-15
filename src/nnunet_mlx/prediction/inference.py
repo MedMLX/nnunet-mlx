@@ -198,6 +198,7 @@ def _device_all_finite(volume: array) -> bool:
 def accumulate_mapped_folds(
     predictor: ArrayPredictor, data: InputArray, totals: HostArray,
     *, labels: npt.NDArray[np.uint16] | None,
+    background_override: float | None = None,
 ) -> None:
     """Accumulate ordered folds on Metal, staging only the running sums in mapped DHWC storage.
 
@@ -218,6 +219,8 @@ def accumulate_mapped_folds(
         last = index + 1 == folds
         if last:
             total = divide(total, count)
+            if background_override is not None:
+                total[..., 0] = background_override
         mx.eval(finite, total)
         if not bool(finite.item()):
             raise ContractError("sliding-window inference produced non-finite logits")

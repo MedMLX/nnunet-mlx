@@ -135,7 +135,8 @@ def canonicalize_xyz(
         if canon_shape is None:
             canon_shape = shape_xyz
         channels.append(np.ascontiguousarray(reoriented.transpose((2, 1, 0)), dtype=np.float32))
-    assert canon_shape is not None
+    if canon_shape is None:
+        raise ContractError("canonicalize_xyz requires at least one 3-D volume")
     spacings_xyz = np.linalg.norm(canon_affine[:3, :3], axis=0)
     native_spacing_zyx = (float(spacings_xyz[2]), float(spacings_xyz[1]), float(spacings_xyz[0]))
     stacked = np.ascontiguousarray(np.stack(channels, axis=0), dtype=np.float32)

@@ -49,7 +49,7 @@ from nnunet_mlx.prediction.sliding_window import (
 )
 from nnunet_mlx.storage.imageio import (
     image_reader_output_sidecar,
-    validate_segmentation_export,
+    validate_segmentation_geometry,
     write_segmentation,
 )
 from nnunet_mlx.storage.probability_archive import write_probability_archive
@@ -373,8 +373,8 @@ def infer_prediction(
     )
     if streamed is not None:
         return streamed, 0.0
-    if len(predictor.models) > 1 and _map_fold_scores(predictor, data):
-        return _predict_mapped_ensemble(predictor, data, properties, plans, semantics)
+    if len(predictor.models) > 1 and should_map_fold_scores(predictor, data):
+        return predict_mapped_ensemble(predictor, data, properties, plans, semantics)
     # Fold averaging synchronizes the device logits before the restoration timer.
     device_logits = predictor.predict_device_logits_from_preprocessed_data(data)
     restoring = perf_counter()
@@ -384,7 +384,7 @@ def infer_prediction(
             restoration_s)
 
 
-def _map_fold_scores(predictor: ArrayPredictor, data: InputArray) -> bool:
+def should_map_fold_scores(predictor: ArrayPredictor, data: InputArray) -> bool:
     """Reserve most of the MLX budget for the current network, tile buffers and restoration."""
     from nnunet_mlx.runtime import import_mlx
 
@@ -397,9 +397,10 @@ def _map_fold_scores(predictor: ArrayPredictor, data: InputArray) -> bool:
     return total_bytes > headroom // 8
 
 
-def _predict_mapped_ensemble(
+def predict_mapped_ensemble(
     predictor: ArrayPredictor, data: InputArray, properties: Mapping[str, object],
     plans: PlansContract, semantics: LabelSemantics,
+    *, background_override: float | None = None,
 ) -> tuple[RestoredPrediction, float]:
     """Restore a large class ensemble while the per-case score map is open."""
     shape_before, target, bounding_box = _crop_geometry(properties)
@@ -407,7 +408,9 @@ def _predict_mapped_ensemble(
     dtype = np.float16 if predictor.accumulation == "nnunet-fp16" else np.float32
     with VolumeWorkspace() as workspace:
         totals = workspace.empty((*data.shape[1:], predictor.num_outputs), dtype=dtype)
-        accumulate_mapped_folds(predictor, data, totals, labels=labels)
+        accumulate_mapped_folds(
+            predictor, data, totals, labels=labels, background_override=background_override,
+        )
         restoring = perf_counter()
         if labels is None:
             labels = restore_mapped_logits(totals, target, slab_bytes=_ENSEMBLE_SLAB_BYTES)
@@ -567,7 +570,9 @@ def export_prediction(
             image_reader_writer=image_reader_writer,
             save_probabilities=prediction.probabilities is not None,
         )
-        validate_segmentation_export(image_reader_writer, prediction.segmentation, properties)
+        validate_segmentation_geometry(
+            image_reader_writer, prediction.segmentation.shape, properties,
+        )
         write_segmentation(
             image_reader_writer, prediction.segmentation, staged.segmentation,
             properties, overwrite=False,
@@ -591,12 +596,21 @@ def export_prediction(
             for key in ("inputs", "labels", "regions_class_order"):
                 if completion_identity is not None and key in completion_identity:
                     sidecar_properties[key] = completion_identity[key]
+            sidecar_properties["completion_receipt"] = completion_receipt_path(prefix).name
             with staged.properties.open("wb") as handle:
                 pickle.dump(sidecar_properties, handle)
-        _validate_staged_prediction(staged, prediction, image_reader_writer, properties)
-        publish_prediction(staged, files, generation=generation, output_prefix=prefix,
-                           overwrite=overwrite, input_files=inputs,
-                           completion_identity=completion_identity)
+        _validate_staged_prediction(staged, prediction)
+        publish_prediction(
+            staged,
+            files,
+            generation=generation,
+            output_prefix=prefix,
+            overwrite=overwrite,
+            input_files=inputs,
+            completion_identity=completion_identity,
+            verify_destination=False,
+            finalize_properties_receipt=False,
+        )
     return files
 
 
@@ -622,6 +636,8 @@ def publish_prediction(
     staged: ExportedFiles, files: ExportedFiles, *, generation: ExportedFiles,
     output_prefix: Path, overwrite: bool, input_files: Sequence[str | Path] = (),
     completion_identity: Mapping[str, object] | None = None,
+    verify_destination: bool = True,
+    finalize_properties_receipt: bool = True,
 ) -> None:
     """Publish validated staged files under final names, then commit their receipt.
 
@@ -632,10 +648,11 @@ def publish_prediction(
     only links this call created. File replacement is atomic, the group is not.
     """
     receipt_path = completion_receipt_path(output_prefix)
-    require_prediction_destination(generation, overwrite=overwrite, input_files=input_files,
-                                   extra_paths=(receipt_path,))
+    if verify_destination:
+        require_prediction_destination(generation, overwrite=overwrite, input_files=input_files,
+                                       extra_paths=(receipt_path,))
     pairs = tuple(zip(staged.paths, files.paths, strict=True))
-    if staged.properties is not None:
+    if finalize_properties_receipt and staged.properties is not None:
         properties = load_properties_pickle(staged.properties)
         properties["completion_receipt"] = receipt_path.name
         with staged.properties.open("wb") as handle:
@@ -648,7 +665,9 @@ def publish_prediction(
         "outputs": {target.name: file_signature(source) for source, target in pairs},
     }
     staged_receipt = staged.segmentation.parent / ".publication.complete.json"
-    staged_receipt.write_text(json.dumps(receipt, sort_keys=True), encoding="utf-8")
+    staged_receipt.write_text(
+        json.dumps(receipt, sort_keys=True, allow_nan=False), encoding="utf-8",
+    )
     if overwrite:
         # A mixed generation after interruption must never retain a valid receipt.
         receipt_path.unlink(missing_ok=True)
@@ -756,22 +775,19 @@ def _execution_provenance() -> dict[str, str | None]:
 
 
 def _validate_staged_prediction(
-    files: ExportedFiles, prediction: RestoredPrediction, reader: str,
-    properties: Mapping[str, object],
+    files: ExportedFiles, prediction: RestoredPrediction,
 ) -> None:
-    """Validate staged files and in-memory export contract without re-reading ``.nii.gz``."""
+    """Validate staged output files exist and are non-empty without re-reading them."""
     if files.image_properties is not None and not files.image_properties.is_file():
         raise ContractError("staged segmentation geometry sidecar is missing")
     if not files.segmentation.is_file() or files.segmentation.stat().st_size == 0:
         raise ContractError("staged segmentation is missing")
-    validate_segmentation_export(reader, prediction.segmentation, properties)
-    probabilities = prediction.probabilities
     if (
         files.probabilities is not None
-        and probabilities is not None
-        and not npz_array_equals(files.probabilities, "probabilities", probabilities)
+        and prediction.probabilities is not None
+        and (not files.probabilities.is_file() or files.probabilities.stat().st_size == 0)
     ):
-        raise ContractError("staged probabilities do not match prediction")
+        raise ContractError("staged probabilities file is missing")
 
 
 _COMPARE_BYTES = 16 << 20

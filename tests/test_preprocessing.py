@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import os
 from importlib import import_module
-from pathlib import Path
 
 import numpy as np
 import pytest
+from nnunet_reference.real_cases import resolve_test_asset
 
 
 @pytest.mark.oracle
@@ -18,11 +17,11 @@ def test_filled_mask_crop_bounds_match_pinned_upstream() -> None:
     )
 
     source = pytest.importorskip("nnunetv2.preprocessing.cropping.cropping").crop_to_nonzero
-    root = Path.home() / ".cache/medmlx/test-data"
-    ct_path = Path(os.environ.get("MEDMLX_TEST_CT", str(root / "hcc_063_ct.nii.gz")))
+    ct_path = resolve_test_asset("MEDMLX_TEST_CT", "hcc_063_ct.nii.gz")
+    liver_path = resolve_test_asset("MEDMLX_TEST_LIVER", "hcc_063_liver.nii.gz")
     nibabel = import_module("nibabel")
     ct = nibabel.load(ct_path)
-    liver = nibabel.load(root / "hcc_063_liver.nii.gz")
+    liver = nibabel.load(liver_path)
     assert ct.shape == liver.shape and np.allclose(ct.affine, liver.affine)
     voxels = np.asarray(ct.dataobj, dtype=np.float32)
     mask = np.asarray(liver.dataobj, dtype=np.int16) > 0

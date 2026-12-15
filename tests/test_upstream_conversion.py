@@ -147,17 +147,24 @@ def test_legacy_plans_match_upstream_reconstruction(
 
 
 @pytest.mark.metal
-@settings(max_examples=8, deadline=None, derandomize=True)
+@pytest.mark.parametrize(
+    ("missing", "fold"),
+    [
+        ("weights.safetensors", 0),
+        ("state.json", 1),
+        ("plans.json", 0),
+        ("dataset.json", 1),
+    ],
+)
+@settings(max_examples=4, deadline=None, derandomize=True)
 @given(
     spacing=st.tuples(st.integers(2, 8), st.integers(2, 8), st.integers(2, 8)),
     label=st.text(alphabet="abcdefghijklmnopqrstuvwxyz", min_size=1, max_size=12),
-    missing=st.sampled_from(("weights.safetensors", "state.json", "plans.json", "dataset.json")),
-    fold=st.integers(0, 1),
 )
-@example(spacing=(2, 2, 2), label="updated", missing="weights.safetensors", fold=0)
-@example(spacing=(3, 4, 5), label="changed", missing="state.json", fold=1)
-@example(spacing=(2, 4, 6), label="liver", missing="plans.json", fold=0)
-@example(spacing=(2, 5, 4), label="tumor", missing="dataset.json", fold=1)
+@example(spacing=(2, 2, 2), label="updated")
+@example(spacing=(3, 4, 5), label="changed")
+@example(spacing=(2, 4, 6), label="liver")
+@example(spacing=(2, 5, 4), label="tumor")
 def test_cache_tracks_metadata_and_repairs_missing_payloads(
     spacing: tuple[int, int, int], label: str, missing: str, fold: int,
 ) -> None:

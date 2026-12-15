@@ -356,7 +356,8 @@ def _select_region_resolution(lowres: bool) -> dict[str, ModelSpec]:
     """Select one model per logical region: P2 (0.5 mm) by default, P4 (1 mm) with ``lowres``."""
     grouped: dict[str, list[ModelSpec]] = {}
     for model in REGION_MODELS:
-        assert model.region_name is not None
+        if model.region_name is None:
+            raise ValueError(f"region model {model.key} lacks region_name")
         grouped.setdefault(model.region_name, []).append(model)
     selected: list[ModelSpec] = []
     for candidates in grouped.values():

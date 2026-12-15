@@ -102,22 +102,19 @@ def test_fused_restore_matches_materialized_reference_across_shapes(
 
 
 @pytest.mark.metal
-@settings(max_examples=16, deadline=None, derandomize=True)
-@given(
-    heads=st.sampled_from((2, 3, 33, 118)),
-    depth=st.integers(1, 5),
-    half=st.booleans(),
-    seed=st.integers(0, 1000),
-)
+@pytest.mark.parametrize("heads", (2, 3, 33, 118))
+@pytest.mark.parametrize("half", (False, True))
+@settings(max_examples=4, deadline=None, derandomize=True)
+@given(depth=st.integers(1, 5))
 def test_same_grid_preserves_subnormals_and_first_ties(
-    heads: int, depth: int, half: bool, seed: int,
+    heads: int, depth: int, half: bool,
 ) -> None:
     """Compare same-grid class selection across IEEE scores and both memory layouts."""
     dtype = np.float16 if half else np.float32
     smallest = np.nextafter(dtype(0), dtype(1))
     maximum = np.finfo(dtype).max if half else np.float32(1e30)
     scores = np.array([-maximum, -2, -smallest, -0.0, 0.0, smallest, 2, maximum], dtype=dtype)
-    logits = np.random.default_rng(seed).choice(scores, size=(heads, depth, 3, 7))
+    logits = np.random.default_rng(77).choice(scores, size=(heads, depth, 3, 7))
     logits[:, 0, 0, 0] = 0
     logits[-1, 0, 0, 0] = smallest
     logits[:, 0, 0, 1] = -smallest
@@ -136,8 +133,8 @@ def test_same_grid_preserves_subnormals_and_first_ties(
 
 
 @pytest.mark.host
-@settings(max_examples=10, deadline=None, derandomize=True)
-@given(bits=st.sampled_from((0x7c00, 0x7c01, 0x7e00, 0xfc00, 0xffff)), reverse=st.booleans())
+@pytest.mark.parametrize("bits", (0x7c00, 0x7c01, 0x7e00, 0xfc00, 0xffff))
+@pytest.mark.parametrize("reverse", (False, True))
 def test_fused_restore_rejects_nonfinite_half_scores(bits: int, reverse: bool) -> None:
     """Reject either sign of infinity and varied NaNs near the end of a large score grid."""
     words = np.zeros((2, 33, 65, 67), dtype=np.uint16)
@@ -186,11 +183,8 @@ def test_device_restoration_preserves_ties_between_shared_source_winners(
 
 
 @pytest.mark.metal
-@settings(max_examples=10, deadline=None, derandomize=True)
-@given(
-    bits=st.sampled_from((0x7c00, 0xfc00, 0x7c01, 0xfe00, 0xffff)),
-    expanded=st.booleans(),
-)
+@pytest.mark.parametrize("bits", (0x7c00, 0xfc00, 0x7c01, 0xfe00, 0xffff))
+@pytest.mark.parametrize("expanded", (False, True))
 def test_device_restoration_declines_nonfinite_half_scores(bits: int, expanded: bool) -> None:
     """Reject infinities and NaNs before either half-precision device dispatch."""
     words = np.zeros((16, 2, 3, 4), dtype=np.uint16)

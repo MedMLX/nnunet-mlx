@@ -50,12 +50,12 @@ def test_label_only_matches_normalized_host_logits(
 
 
 @pytest.mark.metal
-@settings(max_examples=16, deadline=None, derandomize=True)
+@pytest.mark.parametrize("retained", (False, True))
+@settings(max_examples=8, deadline=None, derandomize=True)
 @given(
     axis=st.integers(0, 2),
     padding=st.integers(1, 4),
     overlap=st.integers(0, 3),
-    retained=st.booleans(),
 )
 def test_label_only_checks_nonfinite_scores_in_the_retained_crop(
     axis: int, padding: int, overlap: int, retained: bool,
@@ -90,13 +90,11 @@ def test_label_only_checks_nonfinite_scores_in_the_retained_crop(
 
 
 @pytest.mark.metal
-@settings(max_examples=16, deadline=None, derandomize=True)
-@given(
-    score=st.integers(0x3800, 0x4BFF),
-    denominator=st.sampled_from((0.25, 0.75, 1.5, 2.0, 3.0, 7.0)),
-    classes=st.sampled_from((2, 33, 65)),
-)
-@example(score=0x3F00, denominator=1.5, classes=33)
+@pytest.mark.parametrize("denominator", (0.25, 0.75, 1.5, 2.0, 3.0, 7.0))
+@pytest.mark.parametrize("classes", (2, 33, 65))
+@settings(max_examples=4, deadline=None, derandomize=True)
+@given(score=st.integers(0x3800, 0x4BFF))
+@example(score=0x3F00)
 def test_normalized_label_preserves_half_ties(score: int, denominator: float, classes: int) -> None:
     """Select the earliest maximum after division and the optional half cast."""
     from nnunet_mlx.kernels.metal_normalized_labels import normalized_labels

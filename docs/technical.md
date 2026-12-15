@@ -260,12 +260,12 @@ trailing data. A released `postprocessing.pkl` may hold one payload up to 1 MiB 
 the one supported upstream postprocessing function. These checks cover structure, not
 provenance.
 
-## CT normalization experiment (removed)
+## CT normalization comparison
 
 CT normalization uses NumPy clipping, subtraction and division before resampling.
-An experimental no-resampling route retained normalization, padding and patch
-extraction in MLX. It was removed because the complete-prediction comparison
-below found no reliable end-to-end benefit.
+A tested no-resampling route retained normalization, padding and patch extraction in
+MLX and was not adopted because the complete-prediction comparison below found no
+reliable end-to-end benefit.
 
 The experiment supported CT-only, non-cascade cases whose target shape matched
 the cropped input. Validated parameters were passed per channel as a float32
@@ -273,7 +273,7 @@ array containing `[lower, upper, mean, max(std, 1e-8)]`. One compiled function
 specialized on input shape and dtype, with statistics kept as explicit inputs.
 Padding used normalized zero, as in the host path.
 
-Measured on 13 November 2026 with Apple M5 Max (128 GB), macOS 27.2, Python
+Measured on Apple M5 Max (128 GB), macOS 27.2, Python
 3.13.18 and MLX 0.32.4 on Metal. HCC-TACE HCC-063 CT supplied 25,952,256
 float32 voxels. Liver checkpoint statistics were lower -15 HU, upper 197 HU,
 mean 99.48019 HU and standard deviation 37.138412 HU. Six paired fresh-process
@@ -301,7 +301,7 @@ increasing first-call latency and process memory for this workload.
 
 ### Complete prediction on three real CT volumes
 
-A follow-up on 14 November 2026 used six paired runs on the same Mac and runtime,
+A follow-up used six paired runs on the same Mac and runtime,
 with liver fold 0, 128³ patches, step fraction 0.5, float32 network arithmetic,
 float16 accumulation, model compilation disabled and mirroring disabled. Timings
 include file reading through segmentation export, with model loading excluded.
@@ -377,7 +377,7 @@ kernel described under
 
 ### Results
 
-Paired benchmarks alternate the two versions in fresh processes (perfkit,
+Paired benchmarks alternate the two versions in fresh processes (
 99% intervals for the forward pass, 97% for the mirrored tile):
 
 | Measurement | 0.6.4 | This change |
@@ -459,8 +459,8 @@ preserves subnormal storage. MLX 0.32.5's built-in `Upsample` uses a different
 coordinate expression and intermediate rounding, and does not supply the
 nearest-exact and label-selection contract used here.
 
-On Apple M5 Max, macOS 27.2, MLX 0.32.4, NumPy 2.5.4 and SciPy 1.18.1
-(November 14, 2026), one float32 HCC_063 CT channel cropped to 128×128×48
+On Apple M5 Max, macOS 27.2, MLX 0.32.4, NumPy 2.5.4 and SciPy 1.18.1,
+one float32 HCC_063 CT channel cropped to 128×128×48
 and divided by 1024 was linearly resampled to 512³. The public NumPy-to-NumPy
 resampling call includes transfers and finite-value validation. Six paired fresh
 processes each ran one cold and one subsequent warm call, with device startup
@@ -619,7 +619,7 @@ with the field of view. A 400×400×300 mm CT (300 tiles) peaked at 23.7 GB in
 finalization, synchronized in-place device slab updates, and compiled in-place
 fold averaging, leaving all 14,257,800 labels unchanged.
 
-### Five-fold CPU comparisons, 2026-11-17
+### Five-fold CPU comparisons
 
 Both cases used the pinned CPU predictor described above, with FP32 network
 execution and nnU-Net's FP16 sliding-window accumulation. Each of the five
@@ -822,7 +822,7 @@ diagnostic probe. With conditional materialization, that tile measured 792 ms an
 the same 2,999 MiB MLX peak. In a float32 128³, 30-channel `tanh(x * [1,...,30])` buffer
 probe, the peak fell from 1,976 to 736 MiB with bitwise-equal outputs.
 
-Checks on Apple M5 Max, MLX 0.32.4, `MLX_ENABLE_TF32=0` (November 13, 2026):
+Checks on Apple M5 Max, MLX 0.32.4, `MLX_ENABLE_TF32=0`:
 
 | Comparison | Result |
 | --- | --- |
@@ -859,8 +859,8 @@ tile. The update owns its inputs, so the accumulator can release its Python
 references to the tile output and weighted scores sooner. The same additions
 run in tile order.
 
-Measured November 18, 2026 on an Apple M1 Max (64 GB, macOS 27.2.1, Python
-3.13.17, MLX 0.32.4, `MLX_ENABLE_TF32=0`). Perfkit alternated fresh processes
+Measured on an Apple M1 Max (64 GB, macOS 27.2.1, Python
+3.13.17, MLX 0.32.4, `MLX_ENABLE_TF32=0`). Paired fresh processes alternated
 at baseline `2cdbac7` and with the tile lifetime change under the shared GPU
 lock. Both variants used float32 network arithmetic, float16 sliding-window
 accumulation, step 0.5 and `save_probabilities=True`. SIAM ran five folds
@@ -893,7 +893,7 @@ existing stage boundaries.
 
 ## Full liver CT and TotalSegmentator on M5 Max
 
-On November 22, 2026, nnunet-mlx 0.9.0 and the optimized wheel ran the full
+In paired runs, nnunet-mlx 0.9.0 and the optimized wheel ran the full
 HCC-TACE-Seg HCC_063 CT (512×512×99) on an M5 Max with 128 GB, macOS 27.2.1,
 Python 3.13.17 and MLX 0.32.4. The liver model used fold 0, 192 tiles of 128³,
 step 0.5, eight mirrored views per tile and float32 probability export.
@@ -1100,7 +1100,7 @@ finishes and retains its geometry and shape for export.
 
 ### Paired results
 
-Measured November 18, 2026 on an Apple M1 Max with 64 GB of unified memory,
+Measured on an Apple M1 Max with 64 GB of unified memory,
 macOS 27.2.1, Python 3.13.17 and MLX 0.32.4. The baseline was `2cdbac7`
 with the sliding-window tile-lifetime change above. Each fresh process called
 `medmlx.run` with fold 0, step 0.5, mirroring disabled, FP32 network arithmetic
@@ -1118,11 +1118,11 @@ pancreas and BraTS checkpoints were from Hugging Face revisions
 The runs processed 144, 80, 18 and 8 tiles for AutoPET, AMOS22, MSD and BraTS,
 respectively.
 
-Perfkit interleaved full processes under the shared GPU lock. One warm-up per
+Fresh processes interleaved in paired runs under the shared GPU lock. One warm-up per
 variant was excluded. Wall time includes loading through output publication.
 Tile time is the runner's inference-stage metric. The memory columns show the
 largest counted MLX allocator peak and macOS `time -l` physical footprint.
-Six-round ratios use perfkit's 96.875% paired-sign interval. Ratio bounds from
+Six-round ratios use 96.875% paired-sign intervals. Ratio bounds from
 two-round sweeps are observed ranges. The AMOS22 sweeps each have their own
 paired default-limit baseline.
 
@@ -1185,9 +1185,9 @@ convolution; their fold-0 logits on one HCC_063 CT patch each (256×256×192 and
 are also bitwise unchanged, as are the liver fold-0 logits summed over eight mirrored
 passes of one 128³ tile.
 
-Measured on Apple M5 Max, MLX 0.32.4, `MLX_ENABLE_TF32=0` (November 17, 2026). Paired
+Measured on Apple M5 Max, MLX 0.32.4, `MLX_ENABLE_TF32=0`. Paired
 runs alternate the two paths in fresh processes under the shared GPU lock for six
-rounds (perfkit, 97% intervals):
+rounds (97% intervals):
 
 | Measurement | `mx.conv3d` | Metal kernel |
 | --- | ---: | ---: |
@@ -1219,7 +1219,7 @@ same peak in every run. With saved probabilities the peak fell from 3,694 to 3,0
 
 The label-only and saved-probability outputs of the two paths are identical: the masks
 agree in all 25,952,256 voxels and the 77,856,768 saved float32 probabilities have
-equal bit patterns, which are also those of the November 13 Metal outputs. The
+equal bit patterns, matching the earlier Metal outputs. The
 comparisons with the pinned CPU predictor above are therefore unchanged: no label
 disagreements, liver and cancer Dice 1.0, maximum absolute probability difference
 9.39e-4 and mean 6.86e-10.

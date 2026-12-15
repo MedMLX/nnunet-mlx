@@ -33,90 +33,85 @@ from nnunet_mlx.storage.upstream import detect_upstream_folds
 ROOT = Path(__file__).resolve().parents[1]
 _SOURCE_TILE = "_internal_maybe_mirror_and_predict"
 _SOURCE_SLICERS = "_internal_get_sliding_window_slicers"
-sys.path.insert(0, str(ROOT / "tests"))
-from nnunet_reference.arrays import NumericArray  # noqa: E402
-from nnunet_reference.model_folder import (  # noqa: E402
-    SourceConfiguration,
-    SourceLabels,
-    SourcePlans,
-    SourcePredictor,
-)
-from nnunet_reference.runner_network import TorchApi  # noqa: E402
 
 if TYPE_CHECKING:
+    from nnunet_reference.arrays import NumericArray
+    from nnunet_reference.model_folder import (
+        SourceConfiguration,
+        SourceLabels,
+        SourcePlans,
+        SourcePredictor,
+    )
+    from nnunet_reference.runner_network import TorchApi
     from torch import Tensor
     from torch import device as Device
 
+    class ReferenceTorch(TorchApi, Protocol):
+        def set_num_interop_threads(self, count: int) -> None:
+            """Bound inter-operation CPU scheduling."""
+            ...
 
-class ReferenceTorch(TorchApi, Protocol):
-    def set_num_interop_threads(self, count: int) -> None:
-        """Bound inter-operation CPU scheduling."""
-        ...
+    class ReferencePredictor(SourcePredictor, Protocol):
+        plans_manager: SourcePlans
+        configuration_manager: SourceConfiguration
+        label_manager: SourceLabels
+        dataset_json: dict[str, object]
+        predict_sliding_window_return_logits: Callable[[Tensor], Tensor]
 
+        def initialize_from_trained_model_folder(
+            self,
+            folder: str,
+            use_folds: tuple[int | str, ...],
+            checkpoint_name: str,
+        ) -> None:
+            """Load the requested trained folds using the upstream loader."""
+            ...
 
-class ReferencePredictor(SourcePredictor, Protocol):
-    plans_manager: SourcePlans
-    configuration_manager: SourceConfiguration
-    label_manager: SourceLabels
-    dataset_json: dict[str, object]
-    predict_sliding_window_return_logits: Callable[[Tensor], Tensor]
+        def predict_logits_from_preprocessed_data(self, data: Tensor) -> Tensor:
+            """Return upstream fold-averaged logits."""
+            ...
 
-    def initialize_from_trained_model_folder(
-        self,
-        folder: str,
-        use_folds: tuple[int | str, ...],
-        checkpoint_name: str,
-    ) -> None:
-        """Load the requested trained folds using the upstream loader."""
-        ...
+    class ReferenceFactory(Protocol):
+        def nnUNetPredictor(
+            self,
+            *,
+            tile_step_size: float,
+            use_gaussian: bool,
+            use_mirroring: bool,
+            perform_everything_on_device: bool,
+            device: Device,
+            verbose: bool,
+            allow_tqdm: bool,
+        ) -> ReferencePredictor:
+            """Construct the pinned CPU inference predictor."""
+            ...
 
-    def predict_logits_from_preprocessed_data(self, data: Tensor) -> Tensor:
-        """Return upstream fold-averaged logits."""
-        ...
+    class ReferenceExport(Protocol):
+        @overload
+        def convert_predicted_logits_to_segmentation_with_correct_shape(
+            self,
+            logits: Tensor,
+            plans: SourcePlans,
+            configuration: SourceConfiguration,
+            labels: SourceLabels,
+            properties: dict[str, object],
+            *,
+            return_probabilities: Literal[False],
+            num_threads_torch: int,
+        ) -> NumericArray: ...
 
-
-class ReferenceFactory(Protocol):
-    def nnUNetPredictor(
-        self,
-        *,
-        tile_step_size: float,
-        use_gaussian: bool,
-        use_mirroring: bool,
-        perform_everything_on_device: bool,
-        device: Device,
-        verbose: bool,
-        allow_tqdm: bool,
-    ) -> ReferencePredictor:
-        """Construct the pinned CPU inference predictor."""
-        ...
-
-
-class ReferenceExport(Protocol):
-    @overload
-    def convert_predicted_logits_to_segmentation_with_correct_shape(
-        self,
-        logits: Tensor,
-        plans: SourcePlans,
-        configuration: SourceConfiguration,
-        labels: SourceLabels,
-        properties: dict[str, object],
-        *,
-        return_probabilities: Literal[False],
-        num_threads_torch: int,
-    ) -> NumericArray: ...
-
-    @overload
-    def convert_predicted_logits_to_segmentation_with_correct_shape(
-        self,
-        logits: Tensor,
-        plans: SourcePlans,
-        configuration: SourceConfiguration,
-        labels: SourceLabels,
-        properties: dict[str, object],
-        *,
-        return_probabilities: Literal[True],
-        num_threads_torch: int,
-    ) -> tuple[NumericArray, NumericArray]: ...
+        @overload
+        def convert_predicted_logits_to_segmentation_with_correct_shape(
+            self,
+            logits: Tensor,
+            plans: SourcePlans,
+            configuration: SourceConfiguration,
+            labels: SourceLabels,
+            properties: dict[str, object],
+            *,
+            return_probabilities: Literal[True],
+            num_threads_torch: int,
+        ) -> tuple[NumericArray, NumericArray]: ...
 
 
 def _signature(path: Path) -> dict[str, object]:
@@ -149,7 +144,7 @@ def _load_array(path: Path, shape: tuple[int, ...], *, half: bool) -> NumericArr
     loaded: object = np.load(path, allow_pickle=False)
     if not isinstance(loaded, np.ndarray):
         raise ContractError(f"invalid reference cache array: {path}")
-    values = cast(NumericArray, loaded)
+    values = cast("NumericArray", loaded)
     if (
         values.shape != shape
         or values.dtype != (np.float16 if half else np.float32)
@@ -198,7 +193,7 @@ class CachedReference:
             **fields,
         }
         _write_json(self.work / "progress.json", payload)
-        print(json.dumps(payload), flush=True)
+        print(json.dumps(payload, allow_nan=False), flush=True)
 
     def fold(self, data: Tensor) -> Tensor:
         self.fold_index += 1
@@ -217,7 +212,7 @@ class CachedReference:
         self.tile_count = len(self.slicers(tuple(padded)))
         self.progress("fold_started", fold=fold)
         output = self.fold_call(data)
-        _save_array(path, cast(NumericArray, output.numpy()))
+        _save_array(path, cast("NumericArray", output.numpy()))
         # Completed folds replace their much larger per-tile FP32 cache.
         for tile in self.work.glob(f"fold_{fold}-tile_*.npy"):
             tile.unlink()
@@ -239,7 +234,7 @@ class CachedReference:
         else:
             output = self.tile_call(data)
             if self.cache_tiles:
-                _save_array(path, cast(NumericArray, output.numpy()))
+                _save_array(path, cast("NumericArray", output.numpy()))
             cached = False
         self.tile_index += 1
         self.progress("tile_complete", fold=fold, cache_hit=cached)
@@ -304,11 +299,14 @@ def main() -> None:
     _write_json(marker, identity)
     # An interrupted rerun must not leave a completion marker over partial exports.
     (work / "reference.json").unlink(missing_ok=True)
-    torch = cast(ReferenceTorch, import_module("torch"))
+    tests_dir = str(ROOT / "tests")
+    if tests_dir not in sys.path:
+        sys.path.insert(0, tests_dir)
+    torch = cast("ReferenceTorch", import_module("torch"))
     torch.set_num_threads(options.threads)
     torch.set_num_interop_threads(1)
-    factory = cast(ReferenceFactory, import_module("nnunetv2.inference.predict_from_raw_data"))
-    exporter = cast(ReferenceExport, import_module("nnunetv2.inference.export_prediction"))
+    factory = cast("ReferenceFactory", import_module("nnunetv2.inference.predict_from_raw_data"))
+    exporter = cast("ReferenceExport", import_module("nnunetv2.inference.export_prediction"))
     predictor = factory.nnUNetPredictor(
         tile_step_size=0.5,
         use_gaussian=True,
@@ -337,7 +335,7 @@ def main() -> None:
     )
     cached.progress("preprocessing_complete", preprocessed_shape=list(processed.shape))
     logits = predictor.predict_logits_from_preprocessed_data(torch.from_numpy(processed))
-    _save_array(work / "logits.npy", cast(NumericArray, logits.numpy()))
+    _save_array(work / "logits.npy", cast("NumericArray", logits.numpy()))
     ending = str(dataset["file_ending"])
     segmentation = exporter.convert_predicted_logits_to_segmentation_with_correct_shape(
         logits,

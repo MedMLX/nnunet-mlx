@@ -35,10 +35,12 @@ def main() -> int:
 
         metal = mx.metal.is_available() and "gpu" in str(mx.default_device()).lower()
     checks.append({"dependency": "Metal on Apple silicon", "ready": metal})
-    data = Path.home() / ".cache/medmlx/test-data"
+    default_data_dir = Path.home() / ".cache/medmlx/test-data"
+    data = Path(os.environ.get("MEDMLX_TEST_DATA_DIR", str(default_data_dir)))
     for path in (
         Path(os.environ.get("MEDMLX_TEST_CT", str(data / "hcc_063_ct.nii.gz"))),
-        data / "hcc_063_liver.nii.gz", data / "hcc_063_tumor.nii.gz",
+        Path(os.environ.get("MEDMLX_TEST_LIVER", str(data / "hcc_063_liver.nii.gz"))),
+        Path(os.environ.get("MEDMLX_TEST_TUMOR", str(data / "hcc_063_tumor.nii.gz"))),
         Path(os.environ.get("MEDMLX_TEST_XRAY", str(data / "chest_xray.jpg"))),
     ):
         checks.append({"asset": str(path), "ready": path.is_file(),
@@ -62,7 +64,7 @@ def main() -> int:
         checks.append({"asset": str(path.relative_to(ROOT)), "ready": ready,
                        "prepare": preparation})
     ready = all(item["ready"] for item in checks)
-    print(json.dumps({"ready": ready, "checks": checks}, indent=2))
+    print(json.dumps({"ready": ready, "checks": checks}, indent=2, allow_nan=False))
     return 0 if ready else 1
 
 

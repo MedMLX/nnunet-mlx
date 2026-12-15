@@ -174,6 +174,24 @@ def _kernels() -> tuple[MetalKernel, MetalKernel, MetalKernel]:
     return sums, affine, affine4
 
 
+@lru_cache(maxsize=1)
+def _dummy_f32() -> array:
+    mx, _ = import_mlx()
+    return mx.zeros((1,), dtype=mx.float32)
+
+
+@lru_cache(maxsize=8)
+def _zero_matrix(batch: int, channels: int) -> array:
+    mx, _ = import_mlx()
+    return mx.zeros((batch, channels), dtype=mx.float32)
+
+
+@lru_cache(maxsize=16)
+def _scalar_f32(value: float) -> array:
+    mx, _ = import_mlx()
+    return mx.array([value], dtype=mx.float32)
+
+
 def instance_norm_parameters(
     values: array, weight: array | None, bias: array | None, eps: float, *,
     input_bias: array | None, raw_sums: array | None,
@@ -188,7 +206,7 @@ def instance_norm_parameters(
     partitions = (spatial + _ROWS - 1) // _ROWS
     grid = (batch * partitions * channels, 1, 1)
     # Unused inputs still need a buffer; the template flags skip their reads.
-    offsets = mx.zeros((1,), dtype=mx.float32) if input_bias is None else input_bias
+    offsets = _dummy_f32() if input_bias is None else input_bias
 
     def partial_sums(mean: array, *, centered: bool) -> array:
         """Launch partial sums for raw values or values centered on the mean."""
@@ -210,7 +228,7 @@ def instance_norm_parameters(
         )[0]
 
     if raw_sums is None:
-        unused = mx.zeros((batch, channels), dtype=mx.float32)
+        unused = _zero_matrix(batch, channels)
         raw_sums = partial_sums(unused, centered=False)
     elif raw_sums.shape != (batch, partitions, channels, 1) or raw_sums.dtype != mx.float32:
         raise ContractError("instance normalization requires FP32 sums for each spatial partition")
@@ -222,7 +240,7 @@ def instance_norm_parameters(
     scale = mx.rsqrt(variance + eps)
     if weight is not None:
         scale = weight * scale
-    shift = mx.zeros((channels,), dtype=mx.float32) if bias is None else bias
+    shift = _zero_matrix(1, channels)[0] if bias is None else bias
     return mean, scale, shift
 
 
@@ -265,9 +283,9 @@ def instance_norm(
     _, affine_kernel, affine4_kernel = _kernels()
     batch, channels = values.shape[0], values.shape[-1]
     spatial = values.size // (batch * channels)
-    offsets = mx.zeros((1,), dtype=mx.float32) if input_bias is None else input_bias
-    skip = mx.zeros((1,), dtype=mx.float32) if residual is None else residual
-    slope = mx.array([0.0 if negative_slope is None else negative_slope], dtype=mx.float32)
+    offsets = _dummy_f32() if input_bias is None else input_bias
+    skip = _dummy_f32() if residual is None else residual
+    slope = _scalar_f32(0.0 if negative_slope is None else float(negative_slope))
     if projection is not None:
         head_weight, head_bias = projection
         outputs = head_bias.size

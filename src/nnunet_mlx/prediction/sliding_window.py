@@ -282,7 +282,7 @@ def queue_single_tile_slices(
     dtype = mx.float16 if half else mx.float32
     gaussian = mx.array(nnunet_fp16_gaussian(patch) if half else gaussian_importance(patch))
     zero = mx.array(0, dtype=dtype)
-    weight = mx.compile(_add_weighted_tile, shapeless=True)
+    weight = _weighted_tile_adder()
     normalize = _slab_normalizer(dtype)
     all_finite = mx.array(True)
 
@@ -351,9 +351,6 @@ def predict_device_logits(
             mx.eval(slab, finite)
         else:
             mx.eval(slab)
-        # Wait for prior Metal completion handlers to drop views of the volume
-        # so the slice update reuses its buffer instead of copying the whole grid.
-        mx.synchronize()
         volume[destination] = slab
         del slab
         mx.eval(volume)
@@ -610,6 +607,12 @@ def _slab_normalizer(dtype: Dtype) -> Callable[[array, array], array]:
     return mx.compile(normalize, shapeless=True)
 
 
+@lru_cache(maxsize=1)
+def _weighted_tile_adder() -> Callable[[array, array, array], array]:
+    mx, _ = import_mlx()
+    return mx.compile(_add_weighted_tile, shapeless=True)
+
+
 def _add_weighted_tile(window: array, scores: array, weights: array) -> array:
     """Weight and add in float32 before rounding to the accumulator dtype."""
     weighted = scores * weights.astype(scores.dtype)
@@ -757,7 +760,7 @@ def _accumulate_logits(
     finalize_chunk = max(1, _FINALIZE_SLAB_BUDGET_BYTES // plane_bytes)
     weights = nnunet_fp16_gaussian(patch) if upstream_fp16 else gaussian_importance(patch)
     gaussian = mx.array(weights)[..., None]
-    add_weighted_tile = mx.compile(_add_weighted_tile, shapeless=True)
+    add_weighted_tile = _weighted_tile_adder()
     permutation = (*range(1, padded.ndim), 0)
     if isinstance(padded, np.ndarray):
         host_input: HostArray | None = padded
@@ -772,7 +775,8 @@ def _accumulate_logits(
             return mx.array(
                 np.ascontiguousarray(np.transpose(host_input[(slice(None), *slices)], permutation))
             )
-        assert volume is not None
+        if volume is None:
+            raise ContractError("device sliding-window buffer was not initialized")
         return volume[slices]
 
     tiles: Iterator[tuple[slice, ...]] = (
@@ -878,7 +882,7 @@ def _accumulate_logits(
         upcoming = next(tiles, None)
         prediction = queued.pop()
         if slices[0].start != origin or slices[0].stop != origin + depth:
-            raise AssertionError("tile depth slice must align with the active ring window")
+            raise ContractError("tile depth slice must align with the active ring window")
         parts = _ring_slices(slices[1:], ring, depth)
         pending_updates: list[tuple[tuple[slice, ...], array]] = []
         if upstream_fp16:
@@ -935,12 +939,13 @@ def _accumulate_logits(
                         chunk_weights = normalizer[chunk]
                         finalize(logical, logical + count, chunk_logits, chunk_weights)
                         del chunk_weights
-                    else:
-                        assert gather is not None
+                    elif gather is not None:
                         finalize(
                             logical, logical + count, chunk_logits,
                             gather(logical, logical + count),
                         )
+                    else:
+                        raise ContractError("sliding-window weight gather was not initialized")
                     del chunk_logits
                     logical += count
             if upcoming is None:

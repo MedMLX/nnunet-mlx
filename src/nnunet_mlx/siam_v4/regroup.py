@@ -11,7 +11,9 @@ from __future__ import annotations
 import csv
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
+from types import MappingProxyType
 from typing import cast
 
 import numpy as np
@@ -44,11 +46,11 @@ class LabelTable:
     """Parsed ``All_lab_*_remaps.csv`` lookup tables."""
 
     table_name: str
-    name_to_label: dict[str, int]
-    label_to_name: dict[int, str]
-    name_to_lobe_name: dict[str, str]
-    lobe_name_to_value: dict[str, int]
-    tissue_to_first_label: dict[str, int]
+    name_to_label: Mapping[str, int]
+    label_to_name: Mapping[int, str]
+    name_to_lobe_name: Mapping[str, str]
+    lobe_name_to_value: Mapping[str, int]
+    tissue_to_first_label: Mapping[str, int]
 
 
 def all_lab_table_name(region_models: Sequence[ModelSpec]) -> str:
@@ -69,20 +71,19 @@ def all_lab_prefix(region_models: Sequence[ModelSpec]) -> str:
     )
 
 
+@lru_cache(maxsize=4)
 def load_label_table(table_name: str) -> LabelTable:
-    """Load one pinned CSV table from ``siam_v4/labels``."""
+    """Load and cache one pinned CSV table from ``siam_v4/labels``."""
     csv_path = LABELS_DIR / f"{table_name}.csv"
     if not csv_path.is_file():
         raise ContractError(f"missing SIAM v4 label table: {csv_path}")
-    assn_path = LABELS_DIR / f"{ALL_LAB_TABLE_ASSN}.csv"
-    lobe_name_to_value: dict[str, int] = {}
-    with assn_path.open(newline="", encoding="utf-8") as handle:
-        for row in csv.DictReader(handle):
-            lobe_val = row.get("Lobes", "").strip()
-            lobe_name = row.get("Lobes_Name", "").strip()
-            if lobe_val and lobe_name:
-                lobe_name_to_value[lobe_name] = int(float(lobe_val))
 
+    lobe_name_to_value: Mapping[str, int] = (
+        {}
+        if table_name == ALL_LAB_TABLE_ASSN
+        else load_label_table(ALL_LAB_TABLE_ASSN).lobe_name_to_value
+    )
+    assn_lobes: dict[str, int] = {}
     name_to_label: dict[str, int] = {}
     label_to_name: dict[int, str] = {}
     name_to_lobe_name: dict[str, str] = {}
@@ -98,6 +99,8 @@ def load_label_table(table_name: str) -> LabelTable:
             lobe_name = row.get("Lobes_Name", "").strip()
             if lobe_val and lobe_name:
                 name_to_lobe_name[name] = lobe_name
+                if table_name == ALL_LAB_TABLE_ASSN:
+                    assn_lobes[lobe_name] = int(float(lobe_val))
             if label > 0:
                 for col in _TISSUE_GROUP_COLUMNS:
                     group_val = row.get(col, "").strip()
@@ -111,13 +114,18 @@ def load_label_table(table_name: str) -> LabelTable:
         for group_name, min_label in tissue_mins[col].items():
             tissue_to_first.setdefault(group_name, min_label)
 
+    resolved_lobes = (
+        MappingProxyType(assn_lobes)
+        if table_name == ALL_LAB_TABLE_ASSN
+        else lobe_name_to_value
+    )
     return LabelTable(
         table_name=table_name,
-        name_to_label=name_to_label,
-        label_to_name=label_to_name,
-        name_to_lobe_name=name_to_lobe_name,
-        lobe_name_to_value=lobe_name_to_value,
-        tissue_to_first_label=tissue_to_first,
+        name_to_label=MappingProxyType(name_to_label),
+        label_to_name=MappingProxyType(label_to_name),
+        name_to_lobe_name=MappingProxyType(name_to_lobe_name),
+        lobe_name_to_value=resolved_lobes,
+        tissue_to_first_label=MappingProxyType(tissue_to_first),
     )
 
 
@@ -126,15 +134,17 @@ def _remap_array(
     mapping: Mapping[int, int],
 ) -> npt.NDArray[np.int16]:
     """Remap discrete non-negative integer labels according to ``mapping``."""
-    out = values.copy()
-    if not mapping:
-        return out
-    max_src = max(int(values.max()) if values.size else 0, max(mapping))
+    if not mapping or values.size == 0:
+        return np.ascontiguousarray(values, dtype=np.int16)
+    min_val = int(values.min())
+    if min_val < 0:
+        raise ContractError(f"SIAM v4 label array contains negative label {min_val}")
+    max_src = max(int(values.max()), max(mapping))
     lut = np.arange(max_src + 1, dtype=np.int16)
     for src_val, dst_val in mapping.items():
         if 0 <= src_val <= max_src:
             lut[src_val] = np.int16(dst_val)
-    return np.ascontiguousarray(lut[out], dtype=np.int16)
+    return np.ascontiguousarray(lut[values], dtype=np.int16)
 
 
 def _read_dataset_labels(dataset_json_path: Path) -> dict[str, int]:
@@ -219,7 +229,8 @@ def regroup_case(
         on_grid = place_label_on_target_grid(reg_xyz, reg_affine, tissue_shape, tissue_affine)
         remap_dict = {local_id: table.name_to_label[name] for name, local_id in reg_labels.items()}
         remapped = _remap_array(on_grid, remap_dict)
-        merged += remapped
+        nonzero = remapped != 0
+        merged[nonzero] = remapped[nonzero]
         if spec.tissue_label is not None:
             dic_lab_tissue.pop(spec.tissue_label, None)
         merged_region_names.append(spec.region_name or spec.key)

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import gzip
-import os
 from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -29,8 +28,9 @@ from nnunet_mlx.storage.imageio import (
 @pytest.fixture(scope="module")
 def real_ct() -> np.ndarray[tuple[int, ...], np.dtype[np.int16]]:
     """Read an HCC-TACE-Seg contrast CT crop; the input remains outside Git."""
-    default = Path.home() / ".cache" / "medmlx" / "test-data" / "hcc_063_ct.nii.gz"
-    path = os.environ.get("MEDMLX_TEST_CT", str(default))
+    from nnunet_reference.real_cases import resolve_test_asset
+
+    path = resolve_test_asset("MEDMLX_TEST_CT", "hcc_063_ct.nii.gz")
     nibabel = import_module("nibabel")
     image = nibabel.load(path)
     return np.asarray(image.dataobj[200:206, 200:207, 40:48], dtype=np.int16)
@@ -132,9 +132,10 @@ def test_simpleitk_compound_reader_matches_oracle_and_exports_spatial_geometry(
 def test_natural_rgb_reader_and_writer_match_upstream_layout(tmp_path: Path) -> None:
     """Match upstream RGB channel layout through natural image I/O."""
     image_io = import_module("skimage.io")
+    from nnunet_reference.real_cases import resolve_test_asset
+
     source = tmp_path / "case_0000.png"
-    default = Path.home() / ".cache" / "medmlx" / "test-data" / "chest_xray.jpg"
-    xray = os.environ.get("MEDMLX_TEST_XRAY", str(default))
+    xray = resolve_test_asset("MEDMLX_TEST_XRAY", "chest_xray.jpg")
     rgb = image_io.imread(xray)[100:132, 150:190]
     if rgb.ndim == 2:
         rgb = np.repeat(rgb[..., None], 3, axis=2)
@@ -241,19 +242,17 @@ def test_nibabel_reader_writer_matches_pinned_oracle(
     assert np.array_equal(np.asarray(nibabel.load(str(output)).dataobj), raw % 3)
 
 
-@settings(max_examples=16, deadline=None, derandomize=True)
-@given(
-    dtype=st.sampled_from(("int16", "int32", "uint32", "int64", "float32", "float64")),
-    scale=st.sampled_from((1.0, 0.25, -0.5, 3.25)),
-    offset=st.sampled_from((0.0, 0.125, -23.0)),
-    reorient=st.booleans(),
-    container=st.sampled_from(("single", "two-members", "padded")),
-    nifti2=st.booleans(),
+@pytest.mark.parametrize(
+    ("dtype", "scale", "offset", "reorient", "container", "nifti2"),
+    [
+        ("int16", 1.0, 0.0, True, "padded", False),
+        ("int32", 1.0, 0.0, False, "single", False),
+        ("float32", 1.0, 0.0, False, "two-members", True),
+        ("uint32", 3.25, 0.125, False, "single", True),
+        ("int64", -0.5, -23.0, True, "single", False),
+        ("float64", 0.25, -23.0, True, "padded", True),
+    ],
 )
-@example(dtype="int16", scale=1, offset=0, reorient=True, container="padded", nifti2=False)
-@example(dtype="int32", scale=1, offset=0, reorient=False, container="single", nifti2=False)
-@example(dtype="float32", scale=1, offset=0, reorient=False, container="two-members", nifti2=True)
-@example(dtype="uint32", scale=3.25, offset=0.125, reorient=False, container="single", nifti2=True)
 def test_nifti_reader_retains_scaling_and_geometry(
     dtype: str, scale: float, offset: float, reorient: bool, container: str, nifti2: bool,
 ) -> None:
@@ -319,19 +318,19 @@ def test_training_modalities_require_matching_original_affines(axis: int, spacin
 
         actual, _ = read_images(reader, (first, second))
         np.testing.assert_array_equal(actual, np.stack((raw.T, raw.T)))
-        with pytest.raises(ContractError, match="different original affine"):
+        with pytest.raises(ContractError, match="input modalities have different original affine"):
             read_images(reader, (first, second), strict_geometry=True)
 
 
-@settings(max_examples=14, deadline=None, derandomize=True)
-@given(
-    maximum=st.integers(0, 65535),
-    layout=st.booleans(),
-    dtype=st.sampled_from((np.uint16, np.int32, np.uint64)),
+@pytest.mark.parametrize(
+    ("layout", "dtype"),
+    [(True, np.uint16), (True, np.int32), (False, np.uint64)],
 )
-@example(maximum=254, layout=True, dtype=np.uint16)
-@example(maximum=255, layout=True, dtype=np.int32)
-@example(maximum=65535, layout=False, dtype=np.uint64)
+@settings(max_examples=6, deadline=None, derandomize=True)
+@given(maximum=st.integers(0, 65535))
+@example(maximum=254)
+@example(maximum=255)
+@example(maximum=65535)
 def test_label_writer_keeps_values_and_storage_cutoff(
     maximum: int, layout: bool, dtype: type[np.uint16] | type[np.int32] | type[np.uint64],
 ) -> None:
@@ -355,11 +354,14 @@ def test_label_writer_keeps_values_and_storage_cutoff(
     np.testing.assert_allclose(image.affine, affine, rtol=0, atol=1e-6)
 
 
-@settings(max_examples=14, deadline=None, derandomize=True)
-@given(label=st.integers((1 << 24) + 1, (1 << 31) - 1),
-       compressed=st.booleans(), reorient=st.booleans())
-@example(label=(1 << 24) + 1, compressed=True, reorient=True)
-@example(label=(1 << 31) - 1, compressed=False, reorient=False)
+@pytest.mark.parametrize(
+    ("compressed", "reorient"),
+    [(True, True), (False, False), (True, False), (False, True)],
+)
+@settings(max_examples=4, deadline=None, derandomize=True)
+@given(label=st.integers((1 << 24) + 1, (1 << 31) - 1))
+@example(label=(1 << 24) + 1)
+@example(label=(1 << 31) - 1)
 def test_nifti_label_reader_preserves_int32_ids_above_float32_precision(
     label: int, compressed: bool, reorient: bool,
 ) -> None:
@@ -379,10 +381,11 @@ def test_nifti_label_reader_preserves_int32_ids_above_float32_precision(
     np.testing.assert_array_equal(actual, expected.T[None], strict=True)
 
 
-@settings(max_examples=12, deadline=None, derandomize=True)
-@given(offset=st.integers(-512, 512), signed=st.booleans())
-@example(offset=0, signed=False)
-@example(offset=-512, signed=False)
+@pytest.mark.parametrize("signed", (False, True))
+@settings(max_examples=8, deadline=None, derandomize=True)
+@given(offset=st.integers(-512, 512))
+@example(offset=0)
+@example(offset=-512)
 def test_float_label_range_is_checked_before_narrowing(offset: int, signed: bool) -> None:
     """Reject a float32 value at the first integer outside the int32 label range."""
     tifffile = import_module("tifffile")
@@ -512,9 +515,13 @@ def test_simpleitk_writer_matches_sitk_roundtrip_and_nrrd_fallback(
             np.testing.assert_allclose(actual.GetDirection(), direction, rtol=0.0, atol=1e-7)
 
 
-@settings(max_examples=20, deadline=None, derandomize=True)
+@pytest.mark.parametrize("dims", (2, 3))
+@pytest.mark.parametrize(
+    "signs",
+    [(1.0, 1.0, 1.0), (-1.0, 1.0, -1.0), (-1.0, -1.0, 1.0)],
+)
+@settings(max_examples=4, deadline=None, derandomize=True)
 @given(
-    dims=st.sampled_from((2, 3)),
     angles=st.tuples(
         *(st.floats(-3.14, 3.14, allow_nan=False, allow_infinity=False) for _ in range(3))
     ),
@@ -523,11 +530,6 @@ def test_simpleitk_writer_matches_sitk_roundtrip_and_nrrd_fallback(
     ),
     origin=st.tuples(
         *(st.floats(-100.0, 100.0, allow_nan=False, allow_infinity=False) for _ in range(3))
-    ),
-    signs=st.tuples(
-        st.sampled_from((-1.0, 1.0)),
-        st.sampled_from((-1.0, 1.0)),
-        st.sampled_from((-1.0, 1.0)),
     ),
 )
 def test_sitk_nifti_affine_lps_ras_roundtrips_orthonormal_and_rejects_invalid(
@@ -591,15 +593,18 @@ def test_sitk_nifti_affine_lps_ras_roundtrips_orthonormal_and_rejects_invalid(
             write_segmentation("SimpleITKIO", labels, bad_spacing, bad_props, overwrite=False)
 
 
-@settings(max_examples=12, deadline=None, derandomize=True)
-@given(
-    dtype=st.sampled_from((np.uint8, np.int16, np.float32)),
-    unit=st.sampled_from(("unknown", "mm", "meter", "micron")),
-    theta=st.floats(-1.5, 1.5, allow_nan=False, allow_infinity=False),
-    scale_inter=st.booleans(),
-    form=st.sampled_from(("qform", "sform", "uncoded")),
+@pytest.mark.parametrize(
+    ("dtype", "unit", "scale_inter", "form"),
+    [
+        (np.int16, "mm", True, "uncoded"),
+        (np.uint8, "unknown", False, "qform"),
+        (np.float32, "meter", True, "sform"),
+        (np.int16, "micron", False, "sform"),
+    ],
 )
-@example(dtype=np.int16, unit="mm", theta=0.0, scale_inter=True, form="uncoded")
+@settings(max_examples=4, deadline=None, derandomize=True)
+@given(theta=st.floats(-1.5, 1.5, allow_nan=False, allow_infinity=False))
+@example(theta=0.0)
 def test_sitk_fast_nifti_reader_matches_simpleitk_across_geometries(
     dtype: type[np.uint8] | type[np.int16] | type[np.float32],
     unit: str,

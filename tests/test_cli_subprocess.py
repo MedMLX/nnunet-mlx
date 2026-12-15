@@ -226,7 +226,9 @@ def test_model_apply_postprocessing_subprocess_matches_pinned_nnunet_oracle(
     input_folder = root / "postprocessing-input"
     input_folder.mkdir()
     nib = pytest.importorskip("nibabel")
-    tumor_path = Path.home() / ".cache/medmlx/test-data/hcc_063_tumor.nii.gz"
+    from nnunet_reference.real_cases import resolve_test_asset
+
+    tumor_path = resolve_test_asset("MEDMLX_TEST_TUMOR", "hcc_063_tumor.nii.gz")
     labels = np.asarray(nib.load(tumor_path).dataobj, dtype=np.uint8)[90:155, 205:305, 50:80]
     image = sitk.GetImageFromArray(labels)
     sitk.WriteImage(image, str(input_folder / "case_0.nii.gz"))
