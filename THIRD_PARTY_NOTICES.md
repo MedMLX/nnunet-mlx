@@ -42,6 +42,33 @@ checkpoints directly. Each model card lists the dataset citations and weight ter
 | [ImageCAS](https://huggingface.co/MIC-DKFZ/nnUNet_imagecas/tree/de476001c2d4709bf2067826fd75986420788fe6) | CC BY-NC 4.0 |
 | [ISLES 2022](https://huggingface.co/MIC-DKFZ/nnUNet_isles2022/tree/3f54edfa81d380830a0e50af999bbb2096e69648) | CC BY 4.0 |
 | [MAMA-MIA](https://huggingface.co/MIC-DKFZ/nnUNet_mama-mia/tree/aec34399857bd1d7961ebe840b95179ec9495d31) | CC BY-NC 4.0 |
+| [LIDC-IDRI](https://huggingface.co/MIC-DKFZ/nnUNet_lidc-idri/tree/5049c0a96718c3dd897a51a3df9bb03b74721ac7) | CC BY 3.0 |
+| [MSD Lung](https://huggingface.co/MIC-DKFZ/nnUNet_msd-lung/tree/583a9ce1f8ca59023671a367c09a83595a075b83) | CC BY-SA 4.0 |
+| [ATM22](https://huggingface.co/MIC-DKFZ/nnUNet_atm2022/tree/01db5062f1c7401195c41ef4da04a868a25c2a2e) | CC BY-NC 4.0 |
+| [AeroPath](https://huggingface.co/MIC-DKFZ/nnUNet_aeropath/tree/c17104b531ca2d07b6c4a9f1035518137e676f49) | CC BY 4.0 |
+| [RibFrac](https://huggingface.co/MIC-DKFZ/nnUNet_ribfrac/tree/326bc0f7edd730b705014c50e1165ae05c5e54ef) | CC BY-NC 4.0 |
+| [CirrMRI600+](https://huggingface.co/MIC-DKFZ/nnUNet_cirrmri600/tree/f76ca63ca85b63a783c8251e98f5b280a202dc83) | CC BY 4.0 |
+| [LLD-MMRI](https://huggingface.co/MIC-DKFZ/nnUNet_lld-mmri/tree/b28eefddb6ab02bb0e2ed5eca894d52f8fc01c7b) | CC BY-NC 4.0 |
+| [TriALS 2025 Task 3](https://huggingface.co/MIC-DKFZ/nnUNet_trials2025-task3/tree/a4f5af61ed889a1400e5dc7632a47433a06a2bbb) | CC BY-NC 4.0 |
+| [MRE-Bowel](https://huggingface.co/MIC-DKFZ/nnUNet_mre-bowel/tree/2ecc2a528412d38db795d4a3007ed253305be1bf) | CC BY 4.0 |
+| [MSD Colon](https://huggingface.co/MIC-DKFZ/nnUNet_msd-colon/tree/99587ff9d151b943062b6fa783aa494b0f1fdbbd) | CC BY-SA 4.0 |
+| [NCI-ISBI 2013](https://huggingface.co/MIC-DKFZ/nnUNet_nci-isbi2013/tree/9bf5989c2c3dd9fa6f173dad3e8561bbc8c99ef1) | CC BY 3.0 |
+| [MSD Prostate](https://huggingface.co/MIC-DKFZ/nnUNet_msd-prostate/tree/f7159ca1f3ee756fe75a05c07f4b7731d9ab233c) | CC BY-SA 4.0 |
+| [FedBCa](https://huggingface.co/MIC-DKFZ/nnUNet_fedbca/tree/aeb2b6743a636458372a0dc3e59cd167d6581ba3) | CC BY 4.0 |
+| [CC-Tumor-Heterogeneity](https://huggingface.co/MIC-DKFZ/nnUNet_cc-tumor-heterogeneity/tree/5bec3e07d0c36fd9af061923977bcb1e0c68d2f3) | CC BY 4.0 |
+| [Adrenal-ACC-Ki67-Seg](https://huggingface.co/MIC-DKFZ/nnUNet_adrenal-acc-ki67/tree/04b83e3af6b5a7e3803e0d40ec0fa0be5d7307ca) | CC BY 4.0 |
+| [Brain-Mets-Lung-MRI](https://huggingface.co/MIC-DKFZ/nnUNet_brain-mets-lung-mri/tree/260155bdeece787e054b3cc882f50315e84d75b8) | CC BY 4.0 |
+| [BraTS 2024 MEN-RT](https://huggingface.co/MIC-DKFZ/nnUNet_brats2024-men-rt/tree/d7d17aa6faec66dcc66246f99e7aa248b1296163) | CC BY-NC 4.0 |
+| [BraTS 2024 GLI](https://huggingface.co/MIC-DKFZ/nnUNet_brats2024-gli/tree/cda8fd13175a76a756305dd133caa46c5355ede8) | CC BY-NC 4.0 |
+| [BraTS 2024 MET](https://huggingface.co/MIC-DKFZ/nnUNet_brats2024-met/tree/9e94a8a2bf592f597f56e5fe450378081db78b18) | CC BY-NC 4.0 (research and educational use only; cite UCSF-BMSR) |
+| [WMH 2017](https://huggingface.co/MIC-DKFZ/nnUNet_wmh2017/tree/39304d450d63fb1269e177edb3ebe322e9f87e3d) | CC BY-NC 4.0 |
+| [crossMoDA 2022](https://huggingface.co/MIC-DKFZ/nnUNet_crossmoda2022-cet1/tree/488e1840016a284c44cbaee521e477dbfb968d2a) | CC BY-NC-SA 4.0 |
+| [TOM500](https://huggingface.co/MIC-DKFZ/nnUNet_tom500/tree/0fa6af86285442ac7a56bd25d6f0bc15236ef880) | CC0 1.0 |
+| [ToothFairy2](https://huggingface.co/MIC-DKFZ/nnUNet_toothfairy2/tree/78415961a2670ca3fd8e9942d50b084994dab6e0) | CC BY-SA 4.0 |
+| [PDDCA](https://huggingface.co/MIC-DKFZ/nnUNet_pddca/tree/5ae9d7916a1557bfdec2c67cbbd306a44b28ecfe) | CC BY-NC 4.0 |
+| [EMIDEC](https://huggingface.co/MIC-DKFZ/nnUNet_emidec/tree/19dd9f0c1da05220d31bab454a9e85ba45a4c55d) | CC BY-NC-SA 4.0 |
+| [Soft-Tissue-Sarcoma](https://huggingface.co/MIC-DKFZ/nnUNet_soft-tissue-sarcoma/tree/8a80a69f4efa242eb8b54886695a589c127bca39) | CC BY 3.0 |
+| [MSD Hippocampus](https://huggingface.co/MIC-DKFZ/nnUNet_msd-hippocampus/tree/8ae0a40d04264b3f47acb769506a0a6d7ad4b79b) | CC BY-SA 4.0 |
 
 ## batchgenerators
 

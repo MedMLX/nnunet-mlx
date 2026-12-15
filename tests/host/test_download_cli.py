@@ -130,6 +130,14 @@ def test_download_rejects_manual_and_other_runtime_models_before_creating_a_cach
         "'nnunet-atlas2023-liver', 'nnunet-aortaseg2024', 'nnunet-panorama', "
         "'nnunet-kits2023', 'nnunet-kipa2022', 'nnunet-topcow2024', 'nnunet-parse2022', "
         "'nnunet-spider', 'nnunet-mnms', 'nnunet-imagecas', 'nnunet-isles2022', "
-        "'nnunet-mama-mia'."
+        "'nnunet-mama-mia', 'nnunet-lidc-idri', 'nnunet-msd-lung', 'nnunet-atm2022', "
+        "'nnunet-aeropath', 'nnunet-ribfrac', 'nnunet-cirrmri600', 'nnunet-lld-mmri', "
+        "'nnunet-trials2025-task3', 'nnunet-mre-bowel', 'nnunet-msd-colon', "
+        "'nnunet-nci-isbi2013', 'nnunet-msd-prostate', 'nnunet-fedbca', "
+        "'nnunet-cc-tumor-heterogeneity', 'nnunet-adrenal-acc-ki67', "
+        "'nnunet-brain-mets-lung-mri', 'nnunet-brats2024-men-rt', 'nnunet-brats2024-gli', "
+        "'nnunet-brats2024-met', 'nnunet-wmh2017', 'nnunet-crossmoda2022-cet1', "
+        "'nnunet-tom500', 'nnunet-toothfairy2', 'nnunet-pddca', 'nnunet-emidec', "
+        "'nnunet-soft-tissue-sarcoma', 'nnunet-msd-hippocampus'."
     )
     assert not cache.exists()

@@ -1,0 +1,17 @@
+"""CirrMRI600+ segments the liver (1), including cirrhotic livers, on T1 or T2 MRI."""
+
+from nnunet_mlx.named_models._hub import HubModel
+
+_model = HubModel(
+    "nnunet-cirrmri600", "Dataset197_LiverCirrMRI", "MRI T1 or T2",
+    (("liver", "liver"),),
+)
+MODEL = _model.declaration(
+    __name__, label="nnU-Net CirrMRI600+ liver MRI",
+    summary="Liver segmentation including cirrhotic livers on T1- or T2-weighted abdominal MRI.",
+    image={"modality": "MRI", "sequence": "t1"},
+    extra_images=({"modality": "MRI", "sequence": "t2"},),
+    example="liver_mri.nii.gz", peak_memory_gb=3.69,
+)
+run = _model.run
+load_model = _model.load_model

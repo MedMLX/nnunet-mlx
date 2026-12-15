@@ -41,6 +41,33 @@ Train and run nnU-Net models for 3D medical image segmentation.
 | `nnunet-imagecas` | 205 MB | 3.95 GB | 112×100×88 cardiac CT |
 | `nnunet-isles2022` | 33 MB | 2.39 GB | 240×240×155 two-channel brain MRI |
 | `nnunet-mama-mia` | 283 MB | 4.71 GB | 256×200×48 three-channel MRI |
+| `nnunet-lidc-idri` | 205 MB | 3.69 GB | 240×200×170 chest CT |
+| `nnunet-msd-lung` | 62 MB | 2.03 GB | 240×200×170 chest CT |
+| `nnunet-atm2022` | 204 MB | 3.46 GB | 240×200×170 chest CT |
+| `nnunet-aeropath` | 204 MB | 2.79 GB | 240×200×170 chest CT |
+| `nnunet-ribfrac` | 205 MB | 3.24 GB | 240×200×170 chest CT |
+| `nnunet-cirrmri600` | 283 MB | 3.69 GB | 320×260×72 abdominal MRI |
+| `nnunet-lld-mmri` | 283 MB | 4.35 GB | 320×260×72 abdominal MRI |
+| `nnunet-trials2025-task3` | 205 MB | 3.07 GB | 512×512×99 abdominal CT |
+| `nnunet-mre-bowel` | 282 MB | 3.09 GB | 320×260×72 abdominal MRI |
+| `nnunet-msd-colon` | 283 MB | 4.31 GB | 512×512×99 abdominal CT |
+| `nnunet-nci-isbi2013` | 281 MB | 3.44 GB | 256×256×28 pelvic MRI |
+| `nnunet-msd-prostate` | 281 MB | 3.05 GB | 256×256×28 two-channel pelvic MRI |
+| `nnunet-fedbca` | 281 MB | 3.49 GB | 256×256×28 pelvic MRI |
+| `nnunet-cc-tumor-heterogeneity` | 90 MB | 1.54 GB | 256×256×28 pelvic MRI |
+| `nnunet-adrenal-acc-ki67` | 205 MB | 3.66 GB | 512×512×99 abdominal CT |
+| `nnunet-brain-mets-lung-mri` | 205 MB | 3.55 GB | 240×240×155 two-channel brain MRI |
+| `nnunet-brats2024-men-rt` | 205 MB | 3.48 GB | 240×240×155 brain T1ce MRI |
+| `nnunet-brats2024-gli` | 204 MB | 2.76 GB | 240×240×155 four-sequence brain MRI |
+| `nnunet-brats2024-met` | 62 MB | 1.96 GB | 240×240×155 four-sequence brain MRI |
+| `nnunet-wmh2017` | 204 MB | 2.78 GB | 240×240×155 two-channel brain MRI |
+| `nnunet-crossmoda2022-cet1` | 283 MB | 4.21 GB | 240×240×155 brain T1ce MRI |
+| `nnunet-tom500` | 88 MB | 2.89 GB | 100×80×48 orbital MRI slab |
+| `nnunet-toothfairy2` | 205 MB | 4.77 GB | 40×40×18 jaw CT crop (82×82×54 mm) |
+| `nnunet-pddca` | 205 MB | 2.84 GB | 120×120×60 head and neck CT crop |
+| `nnunet-emidec` | 60 MB | 2.06 GB | 256×256×16 cardiac MRI slab |
+| `nnunet-soft-tissue-sarcoma` | 63 MB | 1.39 GB | 192×160×48 MRI slab |
+| `nnunet-msd-hippocampus` | 12 MB | 0.82 GB | 64×64×48 hippocampus MRI crop |
 | `nnunet-pancreas` | 410 MB | 7.2 GB | 768×768×101 abdominal CT |
 | `nnunet-brats2021` | 628 MB | 7.4 GB | 240×240×155 four-sequence brain MRI |
 | `nnunet-autopet` | 2.0 GB | 4.8 GB | 400×400×284 whole-body PET/CT |
@@ -91,6 +118,33 @@ Each model in `nnunet_mlx.named_models` provides its own `run` function.
 | `nnunet-imagecas` | `imagecas` | Coronary CTA in HU | [ImageCAS](https://huggingface.co/MIC-DKFZ/nnUNet_imagecas) · CC BY-NC 4.0 |
 | `nnunet-isles2022` | `isles2022` | `image_paths={"adc": ..., "dwi": ...}`: co-registered brain MRI | [ISLES 2022](https://huggingface.co/MIC-DKFZ/nnUNet_isles2022) · CC BY 4.0 |
 | `nnunet-mama-mia` | `mama_mia` | `image_paths={"baseline": ..., "post1": ..., "post2": ...}`: co-registered breast DCE-MRI | [MAMA-MIA](https://huggingface.co/MIC-DKFZ/nnUNet_mama-mia) · CC BY-NC 4.0 |
+| `nnunet-lidc-idri` | `lidc_idri` | Chest CT in HU | [LIDC-IDRI](https://huggingface.co/MIC-DKFZ/nnUNet_lidc-idri) · CC BY 3.0 |
+| `nnunet-msd-lung` | `msd_lung` | Chest CT in HU | [MSD Lung](https://huggingface.co/MIC-DKFZ/nnUNet_msd-lung) · CC BY-SA 4.0 |
+| `nnunet-atm2022` | `atm2022` | Chest CT in HU | [ATM22](https://huggingface.co/MIC-DKFZ/nnUNet_atm2022) · CC BY-NC 4.0 |
+| `nnunet-aeropath` | `aeropath` | Chest CT in HU | [AeroPath](https://huggingface.co/MIC-DKFZ/nnUNet_aeropath) · CC BY 4.0 |
+| `nnunet-ribfrac` | `ribfrac` | Chest CT in HU | [RibFrac](https://huggingface.co/MIC-DKFZ/nnUNet_ribfrac) · CC BY-NC 4.0 |
+| `nnunet-cirrmri600` | `cirrmri600` | T1 or T2 abdominal MRI | [CirrMRI600+](https://huggingface.co/MIC-DKFZ/nnUNet_cirrmri600) · CC BY 4.0 |
+| `nnunet-lld-mmri` | `lld_mmri` | Abdominal MRI | [LLD-MMRI](https://huggingface.co/MIC-DKFZ/nnUNet_lld-mmri) · CC BY-NC 4.0 |
+| `nnunet-trials2025-task3` | `trials2025_task3` | Abdominal CT in HU | [TriALS 2025](https://huggingface.co/MIC-DKFZ/nnUNet_trials2025-task3) · CC BY-NC 4.0 |
+| `nnunet-mre-bowel` | `mre_bowel` | MR enterography | [MRE-Bowel](https://huggingface.co/MIC-DKFZ/nnUNet_mre-bowel) · CC BY 4.0 |
+| `nnunet-msd-colon` | `msd_colon` | Abdominal CT in HU | [MSD Colon](https://huggingface.co/MIC-DKFZ/nnUNet_msd-colon) · CC BY-SA 4.0 |
+| `nnunet-nci-isbi2013` | `nci_isbi2013` | T2-weighted prostate MRI | [NCI-ISBI 2013](https://huggingface.co/MIC-DKFZ/nnUNet_nci-isbi2013) · CC BY 3.0 |
+| `nnunet-msd-prostate` | `msd_prostate` | `image_paths={"t2": ..., "adc": ...}`: co-registered prostate MRI | [MSD Prostate](https://huggingface.co/MIC-DKFZ/nnUNet_msd-prostate) · CC BY-SA 4.0 |
+| `nnunet-fedbca` | `fedbca` | Pelvic MRI | [FedBCa](https://huggingface.co/MIC-DKFZ/nnUNet_fedbca) · CC BY 4.0 |
+| `nnunet-cc-tumor-heterogeneity` | `cc_tumor_heterogeneity` | Pelvic MRI | [CC-Tumor-Heterogeneity](https://huggingface.co/MIC-DKFZ/nnUNet_cc-tumor-heterogeneity) · CC BY 4.0 |
+| `nnunet-adrenal-acc-ki67` | `adrenal_acc_ki67` | Abdominal CT in HU | [Adrenal-ACC-Ki67](https://huggingface.co/MIC-DKFZ/nnUNet_adrenal-acc-ki67) · CC BY 4.0 |
+| `nnunet-brain-mets-lung-mri` | `brain_mets_lung_mri` | `image_paths={"t1ce": ..., "flair": ...}`: co-registered brain MRI | [Brain-Mets-Lung-MRI](https://huggingface.co/MIC-DKFZ/nnUNet_brain-mets-lung-mri) · CC BY 4.0 |
+| `nnunet-brats2024-men-rt` | `brats2024_men_rt` | Contrast-enhanced T1 brain MRI | [BraTS 2024 MEN-RT](https://huggingface.co/MIC-DKFZ/nnUNet_brats2024-men-rt) · CC BY-NC 4.0 |
+| `nnunet-brats2024-gli` | `brats2024_gli` | `image_paths={"t1": ..., "t1ce": ..., "t2": ..., "flair": ...}`: co-registered brain MRI | [BraTS 2024 GLI](https://huggingface.co/MIC-DKFZ/nnUNet_brats2024-gli) · CC BY-NC 4.0 |
+| `nnunet-brats2024-met` | `brats2024_met` | `image_paths={"t1": ..., "t1ce": ..., "t2": ..., "flair": ...}`: co-registered brain MRI | [BraTS 2024 MET](https://huggingface.co/MIC-DKFZ/nnUNet_brats2024-met) · CC BY-NC 4.0 |
+| `nnunet-wmh2017` | `wmh2017` | `image_paths={"t1": ..., "flair": ...}`: co-registered brain MRI | [WMH 2017](https://huggingface.co/MIC-DKFZ/nnUNet_wmh2017) · CC BY-NC 4.0 |
+| `nnunet-crossmoda2022-cet1` | `crossmoda2022_cet1` | Contrast-enhanced T1 MRI | [crossMoDA 2022](https://huggingface.co/MIC-DKFZ/nnUNet_crossmoda2022-cet1) · CC BY-NC-SA 4.0 |
+| `nnunet-tom500` | `tom500` | T2-weighted orbital MRI | [TOM500](https://huggingface.co/MIC-DKFZ/nnUNet_tom500) · CC0 1.0 |
+| `nnunet-toothfairy2` | `toothfairy2` | Dental CBCT in HU | [ToothFairy2](https://huggingface.co/MIC-DKFZ/nnUNet_toothfairy2) · CC BY-SA 4.0 |
+| `nnunet-pddca` | `pddca` | Head and neck CT in HU | [PDDCA](https://huggingface.co/MIC-DKFZ/nnUNet_pddca) · CC BY-NC 4.0 |
+| `nnunet-emidec` | `emidec` | Late gadolinium enhancement cardiac MRI | [EMIDEC](https://huggingface.co/MIC-DKFZ/nnUNet_emidec) · CC BY-NC-SA 4.0 |
+| `nnunet-soft-tissue-sarcoma` | `soft_tissue_sarcoma` | Extremity MRI | [Soft-Tissue-Sarcoma](https://huggingface.co/MIC-DKFZ/nnUNet_soft-tissue-sarcoma) · CC BY 3.0 |
+| `nnunet-msd-hippocampus` | `msd_hippocampus` | Brain MRI | [MSD Hippocampus](https://huggingface.co/MIC-DKFZ/nnUNet_msd-hippocampus) · CC BY-SA 4.0 |
 | `nnunet-autopet` | `autopet` | `image_paths={"ct": ..., "pet": ...}`: co-registered CT and SUV PET | [MedMLX/nnunet-autopet-mlx](https://huggingface.co/MedMLX/nnunet-autopet-mlx) |
 | `nnunet-pancreas` | `pancreas` | `image_path`: CT | [MedMLX/nnunet-pancreas-mlx](https://huggingface.co/MedMLX/nnunet-pancreas-mlx) |
 | `nnunet-brats2021` | `brats` | `image_paths={"t1": ..., "t1ce": ..., "t2": ..., "flair": ...}`: co-registered MRI | [MedMLX/nnunet-brats-mlx](https://huggingface.co/MedMLX/nnunet-brats-mlx) |
@@ -105,10 +159,13 @@ map on the input grid as `outputs["mask"]`, with a `label_map` artifact listing 
 
 Each DKFZ Hub runner downloads only the pinned `fold_all` checkpoint and its metadata.
 Mirrored checkpoints default to the publisher's mirroring axes; pass `use_mirroring=False`
-for one view (`nnunet-aortaseg2024` runs without mirroring). `nnunet-kits2023` decodes
-overlapping regions into kidney (1), tumor (2) and cyst (3). `nnunet-isles2022` and
-`nnunet-mama-mia` accept co-registered NIfTI maps in `image_paths`. For offline use, run
-`nnunet-mlx download <model-id>` in advance or pass its printed folder as `weights_path`.
+for one view (`nnunet-aortaseg2024` runs without mirroring). `nnunet-kits2023` decodes overlapping regions into kidney (1), tumor (2) and cyst (3),
+and `nnunet-emidec` decodes overlapping regions into cavity (1), myocardium (2),
+myocardial infarction (3) and no-reflow (4). Multi-channel runners (`nnunet-isles2022`,
+`nnunet-mama-mia`, `nnunet-msd-prostate`, `nnunet-brain-mets-lung-mri`,
+`nnunet-brats2024-gli`, `nnunet-brats2024-met`, `nnunet-wmh2017`) accept co-registered
+NIfTI maps in `image_paths`. For offline use, run `nnunet-mlx download <model-id>` in
+advance or pass its printed folder as `weights_path`.
 
 ```python
 from nnunet_mlx.named_models import hepaticvessel
