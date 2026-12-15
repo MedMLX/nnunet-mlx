@@ -26,7 +26,7 @@ Train and run nnU-Net models for 3D medical image segmentation.
 
 | Model | Weights download | Peak MLX memory | Measured on |
 | :--- | ---: | ---: | :--- |
-| `nnunet-liver` | 125 MB | 5.5 GB | 768×768×101 abdominal CT |
+| `nnunet-liver` | 125 MB | 5.6 GB | 768×768×101 abdominal CT |
 | `nnunet-hepaticvessel` | 204 MB | 3.31 GB | 512×512×46 portal venous CT |
 | `nnunet-veela` | 204 MB | 3.35 GB | 512×512×46 portal venous CT |
 | `nnunet-atlas2023-liver` | 204 MB | 3.16 GB | 320×260×72 contrast-enhanced T1 MRI |
@@ -104,9 +104,10 @@ Train and run nnU-Net models for 3D medical image segmentation.
 | `nnunet-verse2020` | 206 MB | 4.84 GB | 256×256×99 spine CT crop |
 | `nnunet-word` | 205 MB | 4.07 GB | 256×256×99 abdominal CT crop |
 | `nnunet-pancreas` | 410 MB | 7.2 GB | 768×768×101 abdominal CT |
-| `nnunet-brats2021` | 628 MB | 7.4 GB | 240×240×155 four-sequence brain MRI |
+| `nnunet-brats2021` | 628 MB | 7.5 GB | 240×240×155 four-sequence brain MRI |
 | `nnunet-autopet` | 2.0 GB | 4.8 GB | 400×400×284 whole-body PET/CT |
-| `siam-v4` | 0.4–20.4 GB (selective) | 13.6 GB | 192×192×160 full-head T1 (11.9 GB tissue cascade; 13.6 GB with `Head` at 0.5 mm) |
+| `siam` | 2.83 GB | 8.7 GB | full-head T1 MRI, five folds (40 tiles) |
+| `siam-v4` | 0.4–20.4 GB (selective) | 9.9 GB | 192×192×160 T1 MRI, one fold, 0.5 mm `Head_P2` stage |
 
 ## Install
 
@@ -116,7 +117,7 @@ source .venv/bin/activate
 uv pip install "nnunet-mlx>=0.11.0"
 ```
 
-The DKFZ Hub models and SIAM v4 require the [development version](https://github.com/MedMLX/nnunet-mlx/tree/dev).
+The package includes the DKFZ Hub models and SIAM v4.
 
 ## Run
 

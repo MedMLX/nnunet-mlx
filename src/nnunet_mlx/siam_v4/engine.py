@@ -59,7 +59,6 @@ from nnunet_mlx.siam_v4.regroup import RegroupResult, regroup_case
 ACCUMULATION = "nnunet-fp16"
 BG_LOGIT = -1e4
 MIN_REGION_VOXELS = 1000
-STAGE_RECEIPT_SCHEMA = "nnunet-mlx.siam-v4.stage.v1"
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,8 +158,7 @@ def _receipt_matches(
         data = cast(dict[str, object], payload)
         expected_outputs = {path.name: file_signature(path) for path in expected_files}
         return (
-            data.get("schema_version") == STAGE_RECEIPT_SCHEMA
-            and data.get("identity") == canonical_prediction_identity(identity)
+            data.get("identity") == canonical_prediction_identity(identity)
             and data.get("outputs") == expected_outputs
         )
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, ContractError):
@@ -174,7 +172,6 @@ def _write_receipt(
 ) -> None:
     receipt_path = completion_receipt_path(output_prefix)
     payload = {
-        "schema_version": STAGE_RECEIPT_SCHEMA,
         "identity": canonical_prediction_identity(identity),
         "outputs": {path.name: file_signature(path) for path in written_files},
     }
