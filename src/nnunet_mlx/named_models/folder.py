@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from typing import Literal
 
+from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.files import PathLike
 
@@ -12,7 +13,7 @@ from nnunet_mlx import medmlx
 from nnunet_mlx.medmlx_types import RunResult
 from nnunet_mlx.named_models import READINESS
 
-MODEL = {
+MODEL: ModelDeclaration = {
     "id": "nnunet",
     "label": "nnU-Net (local model folder)",
     "task": "segmentation",

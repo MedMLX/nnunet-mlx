@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.files import PathLike, input_channels
 from medmlx_core.weights import model_folder
@@ -12,11 +13,11 @@ from nnunet_mlx import medmlx
 from nnunet_mlx.medmlx_types import RunResult
 from nnunet_mlx.named_models import READINESS
 
-MODEL = {
+MODEL: ModelDeclaration = {
     "id": "nnunet-brats2021", "label": "nnU-Net BraTS 2021", "task": "segmentation",
     "readiness": READINESS,
     "run": "nnunet_mlx.named_models.brats:run",
-    # Measured MLX peak for a 240x240x155 four-sequence MRI; larger inputs need more.
+    # Memory declared for a 240x240x155 four-sequence MRI.
     "peak_memory_gb": 7.5,
     "summary": "Zenodo 11582627 Dataset002_BRATS19 with its original BAMF labels.",
     "labels": {"1": "edema", "2": "nonenhancing", "3": "empty", "4": "enhancing"},

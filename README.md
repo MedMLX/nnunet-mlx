@@ -24,10 +24,11 @@ Train and run nnU-Net models on Apple Silicon with native MLX.
 
 | Model | Weights download | Peak MLX memory | Measured on |
 | :--- | ---: | ---: | :--- |
-| `nnunet-liver` | 125 MB | 5.5 GB | 768×768×101 abdominal CT |
+| `nnunet-liver` | 125 MB | 5.5 GB measured, 5.6 GB declared to MedMLX | 768×768×101 abdominal CT |
 | `nnunet-pancreas` | 410 MB | 14.5 GB | 768×768×101 abdominal CT |
-| `nnunet-brats2021` | 628 MB | 7.4 GB | 240×240×155 four-sequence brain MRI |
+| `nnunet-brats2021` | 628 MB | 7.4 GB measured, 7.5 GB declared to MedMLX | 240×240×155 four-sequence brain MRI |
 | `nnunet-autopet` | 2.0 GB | 4.8 GB | 400×400×284 whole-body PET/CT |
+| `siam` | 2.83 GB | 8.7 GB | Full-head T1 MRI on an M5 Max, five folds and 40 tiles |
 | `siam-v4` | 0.4–20.4 GB (selective) | 13.6 GB | 192×192×160 full-head T1 (11.9 GB tissue cascade; 13.6 GB with `Head` at 0.5 mm) |
 
 ## Install
@@ -249,7 +250,7 @@ is a label map on the input image's grid. With `save_probabilities`, `probabilit
 
 ```sh
 hf download MedMLX/nnunet-liver-mlx \
-  --revision 574a9c601b9b1a9e906ce985fbd46b106c5b7caa \
+  --revision efdb43a4944f5e9deb7890b8a122218972685fee \
   --local-dir mlx-model
 ```
 
@@ -378,7 +379,7 @@ Use the [MedMLX MCP server](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.
 Published weights download on first use; MRSegmentator needs a local `weights_path`.
 
 ```sh
-uv tool install --python 3.13 "medmlx[segment,mcp]"
+uv tool install --python 3.13 --with "medmlx-core>=0.3.6,<0.3.7" "medmlx[segment,mcp]"
 MEDMLX="$(uv tool dir --bin --color never)/medmlx"
 mkdir -p "$HOME/medmlx-work"
 claude mcp add --scope user medmlx -- "$MEDMLX" serve --root "$HOME/medmlx-work"

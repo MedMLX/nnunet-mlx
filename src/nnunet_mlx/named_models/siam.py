@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import cast
 
+from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.files import PathLike
 from medmlx_core.volumes import save_nifti
@@ -16,7 +17,7 @@ from nnunet_mlx.medmlx_types import RunResult
 from nnunet_mlx.named_models import READINESS
 from nnunet_mlx.prediction.source import SIAM_SOURCE_PROFILE
 
-MODEL = {
+MODEL: ModelDeclaration = {
     "id": "siam", "label": "SIAM head tissue segmentation", "task": "segmentation",
     "readiness": READINESS,
     "run": "nnunet_mlx.named_models.siam:run",

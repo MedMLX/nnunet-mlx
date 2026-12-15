@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.files import PathLike
 from medmlx_core.weights import model_folder
 
@@ -9,12 +10,12 @@ from nnunet_mlx import medmlx
 from nnunet_mlx.medmlx_types import RunResult
 from nnunet_mlx.named_models import READINESS
 
-MODEL = {
+MODEL: ModelDeclaration = {
     "id": "nnunet-liver", "label": "nnU-Net liver CT", "task": "segmentation",
     "readiness": READINESS,
     "run": "nnunet_mlx.named_models.liver:run",
     "cohort": "nnunet_mlx.named_models.liver:load_model",
-    # Measured MLX peak for a 768x768x101 abdominal CT; larger inputs need more.
+    # Memory declared for a 768x768x101 abdominal CT.
     "peak_memory_gb": 5.6,
     "summary": "Liver and liver cancer segmentation of one CT volume.",
     "labels": {"1": "liver", "2": "cancer"},

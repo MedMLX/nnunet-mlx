@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.files import PathLike, input_channels
 from medmlx_core.weights import model_folder
 
@@ -11,7 +12,7 @@ from nnunet_mlx import medmlx
 from nnunet_mlx.medmlx_types import RunResult
 from nnunet_mlx.named_models import READINESS
 
-MODEL = {
+MODEL: ModelDeclaration = {
     "id": "nnunet-autopet", "label": "nnU-Net AutoPET II", "task": "segmentation",
     "readiness": READINESS,
     "run": "nnunet_mlx.named_models.autopet:run",
