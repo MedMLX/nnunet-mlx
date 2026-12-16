@@ -298,6 +298,41 @@ def test_nifti_reader_retains_scaling_and_geometry(
         np.testing.assert_array_equal(geometry["reoriented_affine"], reference.affine)
 
 
+@pytest.mark.parametrize("reader", ["SimpleITKIO", "NibabelIO", "NibabelIOWithReorient"])
+def test_shifted_grid_is_not_hidden_by_a_large_origin(tmp_path: Path, reader: str) -> None:
+    """An origin shift is the same physical error anywhere in the coordinate system."""
+    scan, mask = tmp_path / "scan.nii", tmp_path / "mask.nii"
+    voxels = np.ones((3, 4, 5), dtype=np.float32)
+    _write_image(scan, voxels, origin=(1024.0, 0.0, 0.0))
+    _write_image(mask, voxels, origin=(1024.0078125, 0.0, 0.0))
+    _, properties = read_images(reader, [scan])
+    with pytest.raises(ContractError, match="segmentation has different"):
+        imageio.read_segmentation(reader, mask, properties)
+    with pytest.raises(ContractError, match="input modalities have different"):
+        read_images(reader, [scan, mask], strict_geometry=True)
+
+
+def test_segmentation_export_checks_spacing_against_affine() -> None:
+    """Export and modality checks use the same absolute spacing tolerance."""
+    geometry = {"original_affine": np.eye(4)}
+    for delta in (0.0, 5e-7):
+        imageio.validate_segmentation_geometry(
+            "NibabelIO", (3, 4, 5),
+            {"nibabel_stuff": geometry, "spacing": (1 + delta, 1, 1)},
+        )
+    with pytest.raises(ContractError, match="different spacing"):
+        imageio.validate_segmentation_geometry(
+            "NibabelIO", (3, 4, 5),
+            {"nibabel_stuff": geometry, "spacing": (1.000008, 1, 1)},
+        )
+
+
+def test_segmentation_spacing_requires_a_value_per_axis() -> None:
+    """A single unit spacing must not broadcast across an isotropic volume."""
+    with pytest.raises(ContractError, match="spacing"):
+        imageio.require_matching_geometry("Tiff3DIO", {"spacing": [1, 1, 1]}, {"spacing": [1]})
+
+
 @settings(max_examples=12, deadline=None, derandomize=True)
 @given(axis=st.integers(0, 2), spacing=st.integers(1, 4))
 def test_training_modalities_require_matching_original_affines(axis: int, spacing: int) -> None:
@@ -589,6 +624,8 @@ def test_sitk_nifti_affine_lps_ras_roundtrips_orthonormal_and_rejects_invalid(
                 "direction": dir_arg,
             },
         }
+        with pytest.raises(ContractError, match="SimpleITK spacing"):
+            imageio.validate_segmentation_geometry("SimpleITKIO", labels.shape, bad_props)
         with pytest.raises(RuntimeError):
             write_segmentation("SimpleITKIO", labels, bad_spacing, bad_props, overwrite=False)
 

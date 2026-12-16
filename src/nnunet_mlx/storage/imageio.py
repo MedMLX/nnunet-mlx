@@ -190,6 +190,8 @@ def validate_segmentation_geometry(
     reader = resolve_image_reader(reader_name)
     if reader in ("SimpleITKIO", "SimpleITKIOWithReorient"):
         spacing, _, _ = _sitk_spatial_geometry(properties)
+        if any(value <= 0 for value in spacing):
+            raise ContractError("SimpleITK spacing must contain positive numbers")
         if reader == "SimpleITKIOWithReorient":
             _sitk_original_orientation(properties)
         if len(spacing) == 2 and shape[0] != 1:
@@ -210,10 +212,10 @@ def validate_segmentation_geometry(
         else original_affine
     )
     if "spacing" in properties:
-        expected_spacing = _positive_float_tuple(properties.get("spacing"), name="spacing")
+        expected_spacing = _three_positive_floats(properties.get("spacing"), name="spacing")
         norms = np.linalg.norm(active_affine[:3, :3], axis=0)
         affine_spacing = tuple(float(value) for value in norms[::-1])
-        if not np.allclose(affine_spacing, expected_spacing):
+        if not _same_geometry(affine_spacing, expected_spacing):
             raise ContractError("segmentation has different spacing")
 
 
@@ -618,7 +620,7 @@ def _read_nibabel_images(
             ("reoriented affine", active_affines if reorient else ()),
         )
         for name, values in geometry_fields:
-            if values and any(not np.allclose(item, values[0]) for item in values[1:]):
+            if values and any(not _same_geometry(item, values[0]) for item in values[1:]):
                 raise ContractError(f"input modalities have different {name}")
     else:
         _require_same_values(spacings, name="spacing")
@@ -872,7 +874,7 @@ def _write_nibabel_segmentation(
     )
     image = nifti_label_image(segmentation, original_affine, reoriented_affine=reoriented_affine)
     output_affine = image.affine
-    if reorient and (output_affine is None or not np.allclose(original_affine, output_affine)):
+    if reorient and (output_affine is None or not _same_geometry(original_affine, output_affine)):
         warnings.warn(
             f"restored Nibabel affine does not match the source for {target.name}",
             RuntimeWarning, stacklevel=2,
@@ -911,11 +913,18 @@ def _require_same_shapes(arrays: Sequence[HostArray]) -> None:
         raise ContractError(f"input modalities have different shapes: {shapes}")
 
 
+def _same_geometry(left: npt.ArrayLike, right: npt.ArrayLike) -> bool:
+    """Use the ensemble grid tolerance, independent of distance from the origin."""
+    return np.shape(left) == np.shape(right) and bool(
+        np.allclose(left, right, rtol=0.0, atol=1e-6)
+    )
+
+
 def _require_same_values(
     values: Sequence[Sequence[float]], *, name: str
 ) -> None:
     """Reject modality metadata values that do not agree numerically."""
-    if any(not np.allclose(values[0], value) for value in values[1:]):
+    if any(not _same_geometry(values[0], value) for value in values[1:]):
         raise ContractError(f"input modalities have different {name}")
 
 
@@ -923,7 +932,7 @@ def _warn_different_affines(
     affines: Sequence[npt.NDArray[np.float64]], paths: Sequence[Path]
 ) -> None:
     """Warn when Nibabel modality affines differ."""
-    if any(not np.allclose(affines[0], affine) for affine in affines[1:]):
+    if any(not _same_geometry(affines[0], affine) for affine in affines[1:]):
         warnings.warn(
             f"input modalities have different Nibabel affines: {[path.name for path in paths]}",
             RuntimeWarning,
@@ -944,16 +953,16 @@ def require_matching_geometry(
             ("spacing", "origin", "direction"),
             _sitk_spatial_geometry(actual), _sitk_spatial_geometry(expected), strict=True,
         ):
-            if not np.allclose(observed, reference):
+            if not _same_geometry(observed, reference):
                 raise ContractError(f"segmentation has different {name}")
         if reader == "SimpleITKIOWithReorient" and (
             _sitk_original_orientation(actual) != _sitk_original_orientation(expected)
         ):
             raise ContractError("segmentation has different orientation")
         return
-    actual_spacing = _positive_float_tuple(actual.get("spacing"), name="spacing")
-    expected_spacing = _positive_float_tuple(expected.get("spacing"), name="spacing")
-    if not np.allclose(actual_spacing, expected_spacing):
+    actual_spacing = _three_positive_floats(actual.get("spacing"), name="spacing")
+    expected_spacing = _three_positive_floats(expected.get("spacing"), name="spacing")
+    if not _same_geometry(actual_spacing, expected_spacing):
         raise ContractError("segmentation has different spacing")
     if not reader.startswith("NibabelIO"):
         return
@@ -965,7 +974,7 @@ def require_matching_geometry(
         else ("original_affine",)
     )
     for key in keys:
-        if not np.allclose(
+        if not _same_geometry(
             _affine(actual_geometry.get(key), name=key),
             _affine(expected_geometry.get(key), name=key),
         ):
