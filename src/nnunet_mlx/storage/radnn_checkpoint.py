@@ -131,7 +131,12 @@ def read_radnn_checkpoint_metadata(source: Path) -> dict[str, object]:
         with handle as file:
             return _read_state_root(file)
     except (
-        SafetensorError, OSError, OverflowError, UnicodeDecodeError, json.JSONDecodeError,
+        SafetensorError,
+        OSError,
+        OverflowError,
+        RecursionError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
     ) as error:
         raise ContractError(f"cannot read RadNN SafeTensors {source}: {error}") from error
 
@@ -150,6 +155,11 @@ def read_radnn_checkpoint(source: Path) -> dict[str, object]:
             root["network_weights"] = _read_weights(file, root.get("network_weights"))
             return root
     except (
-        SafetensorError, OSError, OverflowError, UnicodeDecodeError, json.JSONDecodeError,
+        SafetensorError,
+        OSError,
+        OverflowError,
+        RecursionError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
     ) as error:
         raise ContractError(f"cannot read RadNN SafeTensors {source}: {error}") from error

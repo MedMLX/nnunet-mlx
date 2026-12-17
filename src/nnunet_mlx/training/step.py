@@ -146,7 +146,16 @@ class TrainingStep:
         loss_and_grad = value_and_grad(model, objective)
 
         def update(images: mx.array, labels: mx.array) -> tuple[mx.array, mx.array]:
-            value, gradients = loss_and_grad(images, labels)
+            if precision == "float32":
+                value, gradients = loss_and_grad(images, labels)
+            else:
+                master = model.trainable_parameters()
+                try:
+                    value, gradients = loss_and_grad(images, labels)
+                finally:
+                    # Activation checkpointing restores bfloat16 weights onto checkpointed
+                    # modules during VJP backward; restore FP32 master weights before AdamW.
+                    model.update(master)
             clipped, norm = clip_grad_norm(gradients, 12.0)
             optimizer.update(model, clipped)
             return value, norm

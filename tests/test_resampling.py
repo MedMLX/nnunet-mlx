@@ -16,6 +16,7 @@ from nnunet_reference.oracle.network import real_image_input
 from nnunet_reference.real_cases import anatomical_labels
 
 from nnunet_mlx.data.resampling import resample_probabilities_or_data, resample_segmentation
+from nnunet_mlx.errors import ContractError
 from nnunet_mlx.plans import ResamplingContract
 
 
@@ -88,6 +89,7 @@ def test_axis_gather_matches_installed_scipy_half_pixel_mapping(
     np.testing.assert_array_equal(result[0], expected, strict=True)
 
 
+@pytest.mark.host
 @pytest.mark.parametrize(
     ("unsigned", "descending"),
     [(False, False), (True, False), (False, True), (True, True)],
@@ -360,3 +362,33 @@ def test_spline_plan_options_match_pinned_upstream(
     np.testing.assert_array_equal(
         resample_class_logits_argmax_optimized(values, *args, contract), expected.argmax(0),
     )
+
+
+@pytest.mark.host
+def test_resampling_rejects_non_positive_dimensions_and_preserves_unchanged_out_of_plane(
+) -> None:
+    """Reject empty input/target shapes and skip cubic out-of-plane when shape matches."""
+    from nnunet_mlx.data.resampling import coordinate_map, nearest_axis_indices, resize_plane
+
+    contract = ResamplingContract("resample_data_or_seg_to_shape", 1, 0, False)
+    with pytest.raises(ContractError, match="positive"):
+        resample_probabilities_or_data(
+            np.empty((1, 0, 2, 2), dtype=np.float32), (1, 2, 2), (1, 1, 1), (1, 1, 1), contract,
+        )
+    with pytest.raises(ContractError, match="positive"):
+        resample_segmentation(
+            np.empty((0, 2, 2, 2), dtype=np.int32), (2, 2, 2), (1, 1, 1), (1, 1, 1), contract,
+        )
+    with pytest.raises(ContractError, match="positive"):
+        resize_plane(np.zeros((0, 2), dtype=np.float32), (2, 2), order=1)
+    with pytest.raises(ContractError, match="positive"):
+        nearest_axis_indices(0, 2)
+    with pytest.raises(ContractError, match="positive"):
+        coordinate_map((2, 0, 2), (2, 2, 2))
+
+    seg = np.array([[[[0, 1], [1, 0]], [[1, 0], [0, 1]]]], dtype=np.int32)
+    same_z_contract = ResamplingContract("resample_data_or_seg_to_shape", 0, 3, True)
+    with patch("scipy.ndimage.map_coordinates", side_effect=AssertionError("must not interpolate")):
+        out = resample_segmentation(seg, (2, 3, 3), (5.0, 1.0, 1.0), (1.0, 1.0, 1.0),
+                                    same_z_contract)
+    assert out.shape == (1, 2, 3, 3)

@@ -371,6 +371,15 @@ def _select_region_resolution(lowres: bool) -> dict[str, ModelSpec]:
     return {m.region_name: m for m in selected if m.region_name is not None}
 
 
+def regroupable_regions(region_models: Sequence[ModelSpec]) -> tuple[ModelSpec, ...]:
+    """Return sub-regions that merge into ``All_lab_*`` (excludes ``Lesion``)."""
+    return tuple(
+        model
+        for model in region_models
+        if model.tissue_label is not None and model.output_subdir != "reg_Lesion"
+    )
+
+
 def check_one_gm(region_models: Sequence[ModelSpec]) -> None:
     """Reject regrouping when both ``GM_allen`` and ``GM_AssN`` (``GM_vascular``) are selected."""
     gm = [model for model in region_models if model.tissue_label == "GM"]
@@ -421,6 +430,11 @@ def resolve_model_plan(
         if not chosen_regions:
             raise ContractError(
                 "regroup_regions=True requires at least one sub-region in regions (not 'none')"
+            )
+        if not regroupable_regions(chosen_regions):
+            raise ContractError(
+                "regroup_regions=True requires at least one sub-region with a tissue label "
+                "(Lesion is kept separate and cannot be regrouped alone)"
             )
         check_one_gm(chosen_regions)
     tissue = (TISSUE_LOWRES,) if lowres else (TISSUE_LOWRES, TISSUE_CASCADE_FULLRES)

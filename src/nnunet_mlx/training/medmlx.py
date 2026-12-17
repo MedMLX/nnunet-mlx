@@ -22,7 +22,7 @@ from nnunet_mlx.errors import ContractError
 from nnunet_mlx.model.metadata import validate_folds
 from nnunet_mlx.plans import read_json_object
 from nnunet_mlx.runtime import import_mlx, runtime_info
-from nnunet_mlx.training.data import PreparedDataset, prepare_training_data
+from nnunet_mlx.training.data import PreparedDataset, Split, prepare_training_data
 from nnunet_mlx.training.runner import Precision, TrainingOverrides, train_model
 
 type Configuration = Literal["2d", "3d_fullres"]
@@ -71,7 +71,9 @@ def train_folder(
     work_root.mkdir(parents=True, exist_ok=True)
 
     try:
-        folds, splits_file = _resolve_split(split, dataset=dataset, work_root=work_root)
+        folds, splits_file = _resolve_split(
+            split, dataset=dataset, work_root=work_root, resume=resume
+        )
     except ContractError as error:
         raise InvalidInputError(str(error)) from error
 
@@ -110,89 +112,96 @@ def train_folder(
         if stop_requested():
             status = "stopped"
             break
-        prepared_dir = work_root / f"prepared_fold_{fold}"
-        run_dir = work_root / f"run_fold_{fold}"
         try:
-            if resume and (prepared_dir / "prepared.json").is_file():
-                progress(
-                    stage="preparing",
-                    fold=fold,
-                    message=f"Reusing prepared dataset for fold {fold}",
-                )
-                prepared = PreparedDataset.load(prepared_dir)
-                if prepared.plans.configuration.name != configuration:
-                    raise ContractError(
-                        f"resume cannot change configuration from "
-                        f"{prepared.plans.configuration.name!r} to {configuration!r}"
+            prepared_dir = work_root / f"prepared_fold_{fold}"
+            run_dir = work_root / f"run_fold_{fold}"
+            try:
+                if resume and (prepared_dir / "prepared.json").is_file():
+                    progress(
+                        stage="preparing",
+                        fold=fold,
+                        message=f"Reusing prepared dataset for fold {fold}",
                     )
-            else:
-                progress(
-                    stage="preprocessing",
-                    fold=fold,
-                    message=f"Preparing fold {fold} ({configuration})",
-                )
-                prepared = prepare_training_data(
-                    dataset,
-                    prepared_dir,
-                    plans_file=shared_plans,
-                    configuration=configuration,
-                    splits_file=splits_file,
-                    fold=fold,
-                    refit_ct_intensities=shared_plans is not None,
-                )
-            if shared_plans is None:
-                shared_plans = prepared_dir / "plans.json"
-        except ContractError as error:
-            raise ModelExecutionError(str(error)) from error
+                    prepared = PreparedDataset.load(prepared_dir)
+                    if prepared.plans.configuration.name != configuration:
+                        raise ContractError(
+                            f"resume cannot change configuration from "
+                            f"{prepared.plans.configuration.name!r} to {configuration!r}"
+                        )
+                else:
+                    progress(
+                        stage="preprocessing",
+                        fold=fold,
+                        message=f"Preparing fold {fold} ({configuration})",
+                    )
+                    prepared = prepare_training_data(
+                        dataset,
+                        prepared_dir,
+                        plans_file=shared_plans,
+                        configuration=configuration,
+                        splits_file=splits_file,
+                        fold=fold,
+                        refit_ct_intensities=shared_plans is not None,
+                    )
+                if shared_plans is None:
+                    shared_plans = prepared_dir / "plans.json"
+            except ContractError as error:
+                raise ModelExecutionError(str(error)) from error
 
-        if stop_requested():
-            status = "stopped"
-            break
+            if stop_requested():
+                status = "stopped"
+                break
 
-        label_names = _foreground_label_names(prepared)
-        existing_history = _read_history(run_dir / "metrics.json") if resume else []
-        reporter = _EpochReporter(
-            progress,
-            fold=fold,
-            epochs=epochs,
-            label_names=label_names,
-            history=existing_history,
-        )
-        fold_resume = resume and (run_dir / "training.json").is_file()
-        try:
-            train_model(
-                prepared,
-                run_dir,
-                epochs=epochs,
-                options=overrides,
-                resume=fold_resume,
-                initialize_from=None if fold_resume else initial_path,
-                progress=reporter,
-                stop_requested=stop_requested,
-            )
-        except ContractError as error:
-            raise ModelExecutionError(str(error)) from error
-
-        history = _read_history(run_dir / "metrics.json")
-        completed_epochs = len(history)
-        fold_stopped = completed_epochs < epochs
-        if completed_epochs > 0:
-            progress(stage="exporting", fold=fold, message=f"Exporting fold {fold} checkpoints")
-            _export_fold_to_model_dir(
-                run_dir,
-                model_root,
+            label_names = _foreground_label_names(prepared)
+            existing_history = _read_resume_history(run_dir / "metrics.json") if resume else []
+            reporter = _EpochReporter(
+                progress,
                 fold=fold,
-                update_root_plans=fold == folds[0],
-            )
-            written.append(fold)
-            fold_results[str(fold)] = _fold_summary(
-                history=history,
+                epochs=epochs,
                 label_names=label_names,
-                stopped=fold_stopped,
+                history=existing_history,
+                best_label=best_label,
             )
-        if fold_stopped:
-            status = "stopped"
-            break
+            fold_resume = resume and (run_dir / "training.json").is_file()
+            try:
+                train_model(
+                    prepared,
+                    run_dir,
+                    epochs=epochs,
+                    options=overrides,
+                    resume=fold_resume,
+                    initialize_from=None if fold_resume else initial_path,
+                    progress=reporter,
+                    stop_requested=stop_requested,
+                )
+            except ContractError as error:
+                raise ModelExecutionError(str(error)) from error
+
+            history = _read_history(run_dir / "metrics.json")
+            completed_epochs = len(history)
+            fold_stopped = completed_epochs < epochs
+            if completed_epochs > 0:
+                progress(
+                    stage="exporting", fold=fold, message=f"Exporting fold {fold} checkpoints"
+                )
+                _export_fold_to_model_dir(
+                    run_dir,
+                    model_root,
+                    fold=fold,
+                    update_root_plans=fold == folds[0],
+                )
+                written.append(fold)
+                fold_results[str(fold)] = _fold_summary(
+                    history=history,
+                    label_names=label_names,
+                    stopped=fold_stopped,
+                    best_label=best_label,
+                )
+            if fold_stopped:
+                status = "stopped"
+                break
+        finally:
+            mx.clear_cache()
 
     elapsed = perf_counter() - started
     peak_gb = round(int(mx.get_peak_memory()) / 1024**3, 3)
@@ -282,7 +291,7 @@ def _training_overrides(
 
 
 def _resolve_split(
-    split: Mapping[str, object], *, dataset: Path, work_root: Path
+    split: Mapping[str, object], *, dataset: Path, work_root: Path, resume: bool = False
 ) -> tuple[tuple[FoldId, ...], Path | None]:
     mode = split.get("mode")
     if mode == "explicit":
@@ -294,6 +303,15 @@ def _resolve_split(
             parse_string(item, name="validation_case_ids")
             for item in parse_sequence(split.get("validation_case_ids"), name="validation_case_ids")
         ]
+        prepared_file = work_root / "prepared_fold_0" / "prepared.json"
+        if resume and prepared_file.exists():
+            prepared_meta = read_json_object(prepared_file)
+            existing_split = Split.from_payload(
+                prepared_meta.get("split"),
+                allow_empty_validation=prepared_meta.get("fold") == "all",
+            )
+            if existing_split.train != tuple(train_ids) or existing_split.val != tuple(val_ids):
+                raise ContractError("resume cannot change explicit split case IDs")
         splits_file = work_root / "splits_final.json"
         payload = json.dumps([{"train": train_ids, "val": val_ids}], indent=2) + "\n"
         with TemporaryDirectory(dir=work_root, prefix=".splits-") as temporary:
@@ -328,11 +346,71 @@ def _read_history(metrics_path: Path) -> list[dict[str, object]]:
     return [parse_mapping(item, name="epoch metrics") for item in cast(list[object], raw)]
 
 
+def _read_resume_history(metrics_path: Path) -> list[dict[str, object]]:
+    try:
+        return _read_history(metrics_path)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ContractError):
+        return []
+
+
 def _finite(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
     number = float(value)
     return number if math.isfinite(number) else None
+
+
+def _valid_epoch(value: object) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def _selection_score(row: Mapping[str, object], *, best_label: int | None) -> float | None:
+    if best_label is None:
+        return _finite(row.get("validation_dice"))
+    per_output = row.get("validation_per_output")
+    index = best_label - 1
+    if not isinstance(per_output, list | tuple):
+        return None
+    scores = cast(list[object] | tuple[object, ...], per_output)
+    if not 0 <= index < len(scores):
+        return None
+    return _finite(scores[index])
+
+
+def _select_best(
+    rows: Iterable[Mapping[str, object]], *, best_label: int | None
+) -> tuple[tuple[float, int] | None, bool]:
+    marked: tuple[float, int] | None = None
+    highest: tuple[float, int] | None = None
+    for row in rows:
+        score = _selection_score(row, best_label=best_label)
+        epoch = _valid_epoch(row.get("epoch"))
+        if score is None or epoch is None:
+            continue
+        flag = row.get("best")
+        if flag is True:
+            marked = (score, epoch)
+        if flag is not False and (highest is None or score > highest[0]):
+            highest = (score, epoch)
+    if marked is not None:
+        return marked, True
+    return highest, False
+
+
+def _label_metrics(
+    per_output: object, label_names: tuple[str, ...], *, decimals: int | None = None
+) -> dict[str, dict[str, float]]:
+    if not isinstance(per_output, list | tuple):
+        return {}
+    scores = cast(list[object] | tuple[object, ...], per_output)
+    metrics: dict[str, dict[str, float]] = {}
+    for name, raw_score in zip(label_names, scores, strict=False):
+        score = _finite(raw_score)
+        if score is not None:
+            metrics[name] = {"dice": score if decimals is None else round(score, decimals)}
+    return metrics
 
 
 class _EpochReporter:
@@ -346,22 +424,14 @@ class _EpochReporter:
         epochs: int,
         label_names: tuple[str, ...],
         history: list[dict[str, object]],
+        best_label: int | None = None,
     ) -> None:
         self._progress = progress
         self._fold = fold
         self._epochs = epochs
         self._label_names = label_names
-        self._best: tuple[float, int] | None = None
-        for row in history:
-            score = _finite(row.get("validation_dice"))
-            epoch = row.get("epoch")
-            if (
-                score is not None
-                and isinstance(epoch, int)
-                and not isinstance(epoch, bool)
-                and (self._best is None or score > self._best[0])
-            ):
-                self._best = (score, epoch)
+        self._best_label = best_label
+        self._best, self._has_marked_best = _select_best(history, best_label=best_label)
 
     def __call__(self, summary: Mapping[str, object]) -> None:
         epoch = parse_integer(summary.get("epoch"), name="epoch")
@@ -380,19 +450,21 @@ class _EpochReporter:
         val_dice = _finite(summary.get("validation_dice"))
         if val_dice is not None:
             fields["metrics"] = {"validation_dice": val_dice}
-            if self._best is None or val_dice > self._best[0]:
-                self._best = (val_dice, epoch)
-        per_output = summary.get("validation_per_output")
-        if isinstance(per_output, list):
-            label_metrics: dict[str, dict[str, float]] = {}
-            for name, raw_score in zip(
-                self._label_names, cast(list[object], per_output), strict=False
+        score = _selection_score(summary, best_label=self._best_label)
+        if score is not None:
+            flag = summary.get("best")
+            if flag is True:
+                self._best = (score, epoch)
+                self._has_marked_best = True
+            elif (
+                flag is not False
+                and not self._has_marked_best
+                and (self._best is None or score > self._best[0])
             ):
-                score = _finite(raw_score)
-                if score is not None:
-                    label_metrics[name] = {"dice": score}
-            if label_metrics:
-                fields["label_metrics"] = label_metrics
+                self._best = (score, epoch)
+        label_metrics = _label_metrics(summary.get("validation_per_output"), self._label_names)
+        if label_metrics:
+            fields["label_metrics"] = label_metrics
         if self._best is not None:
             fields["best"] = {
                 "name": "validation_dice",
@@ -438,11 +510,20 @@ def _export_fold_to_model_dir(
         with TemporaryDirectory(dir=dest_fold, prefix=f".{name}-") as temporary:
             staged = Path(temporary) / name
             shutil.copytree(resolved, staged)
-            if destination.is_symlink() or destination.is_file():
-                destination.unlink()
-            elif destination.is_dir():
-                shutil.rmtree(destination)
-            staged.replace(destination)
+            backup: Path | None = None
+            if destination.exists() or destination.is_symlink():
+                backup = Path(temporary) / f"{name}.backup"
+                destination.replace(backup)
+            try:
+                staged.replace(destination)
+            except BaseException:
+                if (
+                    backup is not None
+                    and (backup.exists() or backup.is_symlink())
+                    and not (destination.exists() or destination.is_symlink())
+                ):
+                    backup.replace(destination)
+                raise
 
 
 def _fold_summary(
@@ -450,40 +531,29 @@ def _fold_summary(
     history: list[dict[str, object]],
     label_names: tuple[str, ...],
     stopped: bool,
+    best_label: int | None = None,
 ) -> dict[str, object]:
     summary: dict[str, object] = {
         "epochs_completed": len(history),
         "stopped": stopped,
     }
-    best: tuple[float, int] | None = None
+    best, _ = _select_best(history, best_label=best_label)
     last_val: float | None = None
-    last_per_output: list[object] | None = None
+    last_per_output: object = None
     for row in history:
         score = _finite(row.get("validation_dice"))
-        epoch = row.get("epoch")
         if score is not None:
             last_val = score
-            if isinstance(row.get("validation_per_output"), list):
-                last_per_output = cast(list[object], row["validation_per_output"])
-            if (
-                isinstance(epoch, int)
-                and not isinstance(epoch, bool)
-                and (best is None or score > best[0])
-            ):
-                best = (score, epoch)
+        if isinstance(row.get("validation_per_output"), list | tuple):
+            last_per_output = row["validation_per_output"]
     if last_val is not None:
         summary["final_validation_dice"] = round(last_val, 6)
     if best is not None:
         summary["best_validation_dice"] = round(best[0], 6)
         summary["best_epoch"] = best[1]
-    if last_per_output is not None:
-        per_label: dict[str, dict[str, float]] = {}
-        for name, raw_score in zip(label_names, last_per_output, strict=False):
-            score = _finite(raw_score)
-            if score is not None:
-                per_label[name] = {"dice": round(score, 6)}
-        if per_label:
-            summary["label_metrics"] = per_label
+    per_label = _label_metrics(last_per_output, label_names, decimals=6)
+    if per_label:
+        summary["label_metrics"] = per_label
     return summary
 
 

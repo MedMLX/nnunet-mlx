@@ -1,7 +1,9 @@
 # nnU-Net models
 
-Every model `nnunet-mlx` runs by name: its download size and peak MLX memory, the settings
-of the models MedMLX hosts, and the module, inputs and weights of each runner. The
+The 82 hosted models with their download sizes and peak MLX memory, the settings of
+released models, and the module, inputs, and weights of all 83 named runners (adding
+`mrsegmentator` with local weights). Including the generic `nnunet` folder runner and
+trainer, `nnunet-mlx` declares 84 `medmlx.models` entry points. The
 [README](https://github.com/MedMLX/nnunet-mlx#named-models) shows how to call them.
 
 ## Weights and memory
@@ -93,16 +95,21 @@ of the models MedMLX hosts, and the module, inputs and weights of each runner. T
 
 ## Model settings
 
-- **Liver** runs its one fold. Liver and AutoPET take `use_mirroring` and
-  `step_fraction`: the released setting runs eight mirrored passes per tile at step
-  0.5, and `use_mirroring=False` or a larger step does less work but changes the
-  prediction.
-- **Pancreas** runs one `fold_all` model. Labels: background 0, pancreas 1, cancer 2.
-- **AutoPET** averages its five released folds, as upstream does.
-- **BraTS** averages five folds; `fold=` selects one. It keeps the original BAMF labels:
-  background 0, edema 1, non-enhancing 2, empty 3, enhancing 4.
-- **MRSegmentator** averages five folds; `fast=True` uses fold 0 and `fold=` selects
-  one. It runs without mirroring, with `source-fp32` precision.
+- **Liver** runs its `fold_all` checkpoint and takes `use_mirroring`, `step_fraction`,
+  `patch_size` (cubic voxel edge, multiple of 32 and at least 64), and `precision`
+  (`"fast-fp32"` or `"fast-fp16"`). The released setting runs eight mirrored passes per tile
+  at step 0.5; changing `use_mirroring=False`, `step_fraction`, or `patch_size` alters work
+  and can change the prediction.
+- **Pancreas** runs its staged `fold_all` checkpoint (`fold=0` default) with
+  `use_mirroring`. Labels: background 0, pancreas 1, cancer 2.
+- **AutoPET** averages its five released folds and takes `use_mirroring` and
+  `step_fraction`, as upstream does.
+- **BraTS** averages five folds; `fold=` selects 0–4 and `use_mirroring` defaults to `True`.
+  It keeps the original BAMF labels: background 0, edema 1, non-enhancing 2, empty 3,
+  enhancing 4.
+- **MRSegmentator** averages five folds; `fast=True` uses fold 0 and `fold=` selects 0–4.
+  It runs without mirroring, with `source-fp32` precision, and requires a local
+  `weights_path` (`setup_supported=False`).
 
 **SIAM** v0.3 is the contrast-agnostic head tissue model by Valabregue et al.
 ([repository](https://github.com/romainVala/SIAM), [paper](https://arxiv.org/abs/2605.02737)),
@@ -113,8 +120,8 @@ trained on synthetic images.
   `Anomalies` (17) for pathology.
 - **Prediction:** like `siam-pred`, the runner predicts on the volume reoriented to RAS
   without interpolation, averages the five folds without mirroring, and returns labels
-  on the input grid. `voxel_size=` reproduces `-voxelsize` for small heads and `fold=`
-  selects one fold.
+  on the input grid. `voxel_size=` reproduces `-voxelsize` for small heads, `fold=`
+  selects one fold, and `precision=` selects `"fast-fp32"` (default) or `"fast-fp16"`.
 - **Memory:** a typical head MRI needs about 16 GB, more for larger fields of view.
 
 **SIAM v4** (`siam-v4`) ports upstream `siam-pred -m 4`
@@ -132,17 +139,18 @@ separately from `siam` v0.3, leaving v0.3 weights and defaults unchanged.
   their tissue fallback ID.
 - **Checkpoints:** `lowres=True` selects the 1 mm `P4` checkpoints for `CSF`, `Head`,
   and `deep_nuclei`. `Lesion` uses its 0.5 mm `P2` checkpoint in both modes.
-- **Regrouping:** `regroup_regions=True` merges only the requested sub-regions into
+- **Regrouping:** `regroup_regions=True` merges only the requested tissue sub-regions into
   `All_lab_Allen_*` or `All_lab_AssN_*` plus `Lobes_*` using the pinned upstream CSV
-  tables. `Lesion` remains separate, and merging both `GM_allen` and `GM_AssN` is
-  rejected.
-- **Options and cohorts:** supports `nb_fold`, `zoom` (`0`, `>0`, or `-1`
+  tables. `Lesion` remains separate; passing `regions="none"`, `regions="Lesion"` alone,
+  or both `GM_allen` and `GM_AssN` together is rejected.
+- **Options and cohorts:** supports `overwrite`, `nb_fold`, `zoom` (`0`, `>0`, or `-1`
   auto-zoom), `zoom_highres_only`, `save_probabilities` (tissue and selected
   sub-regions), `save_highres` (tissue and matching-resolution sub-regions),
   `slicer_scene=True` (3D Slicer `.mrml` scenes, `.ctbl` colormaps,
-  `segment_groups.json`, and `open_scene.py`), `continue_existing`, and opt-in
-  `precision="fast-fp16"`. `load_model()` prepares the plan and weights once for
-  cohorts and MedMLX warm sessions (keeping single-stage models resident).
+  `segment_groups.json`, and `open_scene.py`), `continue_existing`, and
+  `precision="fast-fp16"` (`"fast-fp32"` default; `"source-fp32"` is rejected).
+  `load_model()` prepares the plan and weights once for cohorts and MedMLX warm sessions
+  (keeping single-stage models resident).
 - **Weights:** downloads only the safetensors folds and metadata needed for the
   requested mode and regions from
   [RomainValabregue/siam-model-v04](https://huggingface.co/RomainValabregue/siam-model-v04)

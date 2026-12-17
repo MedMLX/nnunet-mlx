@@ -88,7 +88,7 @@ def run(
         folds: Folds to ensemble; omitted selects every numeric fold with the
             checkpoint, or ``["all"]`` when only ``fold_all`` is present.
         checkpoint_name: Checkpoint directory or SafeTensors stem inside each fold.
-        precision: ``fast-fp32`` (default) or ``source-fp32``.
+        precision: ``fast-fp32`` (default), ``fast-fp16``, or ``source-fp32``.
         step_fraction: Sliding-window step as a fraction of the patch, in (0, 1].
         use_mirroring: Average the checkpoint's test-time flips.
         save_probabilities: Also write class probabilities and their properties.

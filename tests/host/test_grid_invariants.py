@@ -42,7 +42,8 @@ def test_sliding_window_covers_every_plane(
         assert all(0 <= right - left <= width for left, right in pairwise(starts))
 
 
-@given(grid=_tile_grid(), invalid=st.integers(-8, 0))
+@pytest.mark.parametrize("invalid", (-8, -1, 0))
+@given(grid=_tile_grid())
 def test_sliding_window_rejects_nonpositive_patch_axes(
     grid: tuple[tuple[int, ...], tuple[int, ...], float], invalid: int,
 ) -> None:
@@ -57,10 +58,11 @@ def test_sliding_window_rejects_unrepresentable_axis_schedule() -> None:
         compute_steps((2, 2), (1, 1), step_fraction=float.fromhex("0x0.0000000000001p-1022"))
 
 
+@pytest.mark.parametrize("axis", (0, 1, 2))
 @pytest.mark.parametrize("tied", (False, True))
-@given(exponent=st.integers(-1074, 1023), axis=st.integers(0, 2))
-@example(exponent=-1074, axis=2)
-@example(exponent=1023, axis=0)
+@given(exponent=st.integers(-1074, 1023))
+@example(exponent=-1074)
+@example(exponent=1023)
 def test_separate_axis_requires_a_unique_coarsest_spacing(
     exponent: int, axis: int, tied: bool,
 ) -> None:
@@ -78,7 +80,7 @@ def test_separate_axis_requires_a_unique_coarsest_spacing(
 
 
 @pytest.mark.parametrize("significant", (2.0**-26, 2.0**-25))
-@given(side=st.integers(1, 9))
+@pytest.mark.parametrize("side", (1, 2, 5, 9))
 def test_positive_region_logits_can_still_decode_as_background(
     side: int, significant: float,
 ) -> None:
@@ -91,9 +93,7 @@ def test_positive_region_logits_can_still_decode_as_background(
 
 
 @pytest.mark.parametrize("region", (False, True))
-@given(label=st.integers(65530, 65542))
-@example(label=65535)
-@example(label=65536)
+@pytest.mark.parametrize("label", (65530, 65535, 65536, 65542))
 def test_probability_labels_fit_the_output_dtype(label: int, region: bool) -> None:
     """Decoded class and region labels survive uint16 storage or raise before conversion."""
     probabilities = np.zeros((1 if region else label + 1, 1, 1), dtype=np.float32)

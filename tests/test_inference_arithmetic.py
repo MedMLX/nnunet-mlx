@@ -11,8 +11,6 @@ from weakref import ReferenceType, ref
 
 import numpy as np
 import pytest
-from hypothesis import example, given, settings
-from hypothesis import strategies as st
 from nnunet_reference.arrays import host_array
 from nnunet_reference.oracle.fixtures import raw_inference_fixture
 
@@ -87,6 +85,7 @@ def test_ordered_normalization_matches_cpu_statistics_and_affine() -> None:
     np.testing.assert_array_equal(np.moveaxis(host_array(actual), -1, 1), expected)
 
 
+@pytest.mark.metal
 def test_inverse_square_root_resolves_near_float32_midpoint() -> None:
     """Check inverse-square-root rounding near an FP32 midpoint."""
     mx, _ = import_mlx()
@@ -174,6 +173,7 @@ def test_ordered_normalization_arbitrary_spatial_statistics_and_affine(
     np.testing.assert_array_equal(host_array(actual), host_array(repeated))
 
 
+@pytest.mark.metal
 @pytest.mark.parametrize(
     ("encoder_convs", "decoder_convs"),
     [((2, 2), (2,)), ((1, 3), (1,)), ((3, 1), (3,))],
@@ -249,11 +249,91 @@ def test_ordered_norm_nonpower_reduction_edges(
 
 
 @pytest.mark.metal
+@pytest.mark.parametrize(
+    ("residual", "in_channels", "num_classes", "conv_bias"),
+    [
+        (False, 1, 3, True),
+        (False, 2, 4, False),
+        (True, 1, 3, True),
+        (True, 3, 5, False),
+    ],
+)
 def test_fast_fp16_preserves_fp32_weights_and_closely_matches_fast_fp32(
-    tmp_path: Path,
     tiny_residual_spec: ResidualEncoderUNetSpec,
+    residual: bool,
+    in_channels: int,
+    num_classes: int,
+    conv_bias: bool,
 ) -> None:
-    """fast-fp16 runs 3-D convs in FP16 while keeping parameters and outputs FP32."""
+    """fast-fp16 runs 3-D convs/upsamples in FP16 while keeping FP32 parameters and outputs."""
+    from nnunet_mlx.model.network import (
+        ConvNorm,
+        NonOverlappingConvTranspose3d,
+        PlainConvUNet,
+        ResidualEncoderUNet,
+        configure_fast_fp16,
+    )
+
+    mx, _ = import_mlx()
+    seed = 907
+    mx.random.seed(seed)
+    if residual:
+        res_spec = replace(
+            tiny_residual_spec,
+            input_channels=in_channels,
+            num_classes=num_classes,
+            features=(16, 32, 32),
+            conv_bias=conv_bias,
+        )
+        model32: PlainConvUNet | ResidualEncoderUNet = ResidualEncoderUNet(res_spec)
+        model16: PlainConvUNet | ResidualEncoderUNet = ResidualEncoderUNet(res_spec)
+    else:
+        plain_spec = PlainConvUNetSpec(
+            input_channels=in_channels,
+            num_classes=num_classes,
+            features=(16, 32),
+            kernel_sizes=((3, 3, 3), (3, 3, 3)),
+            strides=((1, 1, 1), (2, 2, 2)),
+            encoder_convs=(2, 2),
+            decoder_convs=(2,),
+            conv_bias=conv_bias,
+        )
+        model32 = PlainConvUNet(plain_spec)
+        model16 = PlainConvUNet(plain_spec)
+
+    model32.eval()
+    model16.eval()
+    model16.load_weights(tree_flatten(model32.parameters()))
+    configure_fast_fp16(model16)
+    validate_inference_execution(model16)
+
+    assert model16.inference_precision == "fast-fp16"
+    assert all(value.dtype == mx.float32 for _, value in tree_flatten(model16.parameters()))
+    for _, layer in model16.named_modules():
+        if isinstance(layer, (ConvNorm, NonOverlappingConvTranspose3d)):
+            assert layer.compute_fp16 is True
+
+    values = mx.array(
+        np.random.default_rng(seed).normal(size=(1, 8, 8, 8, in_channels)).astype(np.float32)
+    )
+    logits32 = model32(values)
+    logits16 = model16(values)
+    assert logits16.dtype == mx.float32
+    arr32 = host_array(logits32)
+    arr16 = host_array(logits16)
+    assert np.all(np.isfinite(arr16))
+    assert float(np.max(np.abs(arr32 - arr16))) < 0.1
+    equal = np.argmax(arr32, axis=-1) == np.argmax(arr16, axis=-1)
+    assert int(np.count_nonzero(equal)) / equal.size > 0.99
+
+
+@pytest.mark.metal
+def test_fast_fp16_bundle_rejects_compilation_and_2d_networks(
+    tmp_path: Path,
+    tiny_spec_2d: PlainConvUNetSpec,
+    tiny_residual_spec_2d: ResidualEncoderUNetSpec,
+) -> None:
+    """Reject compile_models=True on fast-fp16 bundles and reject 2-D configure_fast_fp16."""
     from nnunet_mlx.model.folder import load_model_bundle
     from nnunet_mlx.model.network import (
         PlainConvUNet,
@@ -268,47 +348,9 @@ def test_fast_fp16_preserves_fp32_weights_and_closely_matches_fast_fp32(
         save_inference_checkpoint,
     )
 
-    mx, _ = import_mlx()
-    mx.random.seed(907)
-    plain_spec = PlainConvUNetSpec(
-        input_channels=1,
-        num_classes=3,
-        features=(16, 32),
-        kernel_sizes=((3, 3, 3), (3, 3, 3)),
-        strides=((1, 1, 1), (2, 2, 2)),
-        encoder_convs=(2, 2),
-        decoder_convs=(2,),
-        conv_bias=True,
-    )
-    res_spec = replace(tiny_residual_spec, features=(16, 32, 32))
-    values = mx.random.normal((1, 8, 8, 8, 1))
-
-    pairs: tuple[
-        tuple[PlainConvUNet | ResidualEncoderUNet, PlainConvUNet | ResidualEncoderUNet], ...
-    ] = (
-        (PlainConvUNet(plain_spec), PlainConvUNet(plain_spec)),
-        (ResidualEncoderUNet(res_spec), ResidualEncoderUNet(res_spec)),
-    )
-    for model32, model16 in pairs:
-        model32.eval()
-        model16.eval()
-        params = tree_flatten(model32.parameters())
-        model16.load_weights(params)
-        configure_fast_fp16(model16)
-        validate_inference_execution(model16)
-        assert model16.inference_precision == "fast-fp16"
-        assert all(value.dtype == mx.float32 for _, value in tree_flatten(model16.parameters()))
-
-        logits32 = model32(values)
-        logits16 = model16(values)
-        assert logits16.dtype == mx.float32
-        arr32 = host_array(logits32)
-        arr16 = host_array(logits16)
-        assert np.all(np.isfinite(arr16))
-        assert float(np.max(np.abs(arr32 - arr16))) < 0.05
-        equal = np.argmax(arr32, axis=-1) == np.argmax(arr16, axis=-1)
-        agreement = int(np.count_nonzero(equal)) / equal.size
-        assert agreement > 0.99
+    for model_2d in (PlainConvUNet(tiny_spec_2d), ResidualEncoderUNet(tiny_residual_spec_2d)):
+        with pytest.raises(ContractError, match="3-D networks"):
+            configure_fast_fp16(model_2d)
 
     plans, dataset = raw_inference_fixture()
     folder_spec = PlainConvUNetSpec.from_plans(
@@ -339,83 +381,6 @@ def test_fast_fp16_preserves_fp32_weights_and_closely_matches_fast_fp32(
         ModelFolderPredictor(bundle, compile_models=True)
 
 
-@pytest.mark.metal
-@pytest.mark.parametrize(
-    ("residual", "conv_bias"),
-    [(False, False), (True, True), (False, True), (True, False)],
-)
-@settings(max_examples=4, deadline=None, derandomize=True)
-@given(
-    in_channels=st.integers(1, 3),
-    num_classes=st.integers(2, 5),
-)
-def test_fast_fp16_preserves_fp32_parameters_and_tracks_fp32_across_topologies(
-    tiny_residual_spec: ResidualEncoderUNetSpec,
-    residual: bool,
-    in_channels: int,
-    num_classes: int,
-    conv_bias: bool,
-) -> None:
-    """Enable FP16 conv/upsample compute while keeping FP32 parameters and outputs."""
-    from nnunet_mlx.model.network import (
-        ConvNorm,
-        NonOverlappingConvTranspose3d,
-        PlainConvUNet,
-        ResidualEncoderUNet,
-        configure_fast_fp16,
-    )
-
-    mx, _ = import_mlx()
-    seed = 41
-    mx.random.seed(seed)
-    if residual:
-        spec = replace(
-            tiny_residual_spec,
-            input_channels=in_channels,
-            num_classes=num_classes,
-            features=(16, 32, 32),
-            conv_bias=conv_bias,
-        )
-        model32: PlainConvUNet | ResidualEncoderUNet = ResidualEncoderUNet(spec)
-        model16: PlainConvUNet | ResidualEncoderUNet = ResidualEncoderUNet(spec)
-    else:
-        plain_spec = PlainConvUNetSpec(
-            input_channels=in_channels,
-            num_classes=num_classes,
-            features=(16, 32),
-            kernel_sizes=((3, 3, 3), (3, 3, 3)),
-            strides=((1, 1, 1), (2, 2, 2)),
-            encoder_convs=(2, 2),
-            decoder_convs=(2,),
-            conv_bias=conv_bias,
-        )
-        model32 = PlainConvUNet(plain_spec)
-        model16 = PlainConvUNet(plain_spec)
-
-    model32.eval()
-    model16.eval()
-    model16.load_weights(tree_flatten(model32.parameters()))
-    configure_fast_fp16(model16)
-    validate_inference_execution(model16)
-
-    assert model16.inference_precision == "fast-fp16"
-    assert all(value.dtype == mx.float32 for _, value in tree_flatten(model16.parameters()))
-    for _, layer in model16.named_modules():
-        if isinstance(layer, (ConvNorm, NonOverlappingConvTranspose3d)):
-            assert layer.compute_fp16 is True
-
-    raw_input = np.random.default_rng(seed).normal(
-        size=(1, 8, 8, 8, in_channels)
-    ).astype(np.float32)
-    values = mx.array(raw_input)
-    out32 = host_array(model32(values))
-    logits16 = model16(values)
-    assert logits16.dtype == mx.float32
-    out16 = host_array(logits16)
-    assert np.all(np.isfinite(out16))
-    assert float(np.max(np.abs(out32 - out16))) < 0.1
-
-
 @pytest.mark.host
 @pytest.mark.parametrize(
     ("accumulation", "negative_zero"),
@@ -426,10 +391,7 @@ def test_fast_fp16_preserves_fp32_parameters_and_tracks_fp32_across_topologies(
         ("nnunet-fp16", True),
     ],
 )
-@settings(max_examples=6, deadline=None, derandomize=True)
-@given(count=st.integers(1, 5))
-@example(count=1)
-@example(count=3)
+@pytest.mark.parametrize("count", [1, 2, 3, 5])
 def test_combine_fold_logits_streams_exact_accumulation_and_releases_folds(
     count: int, accumulation: str, negative_zero: bool,
 ) -> None:

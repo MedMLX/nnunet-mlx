@@ -38,20 +38,20 @@ keywords = [
   "mri",
 ]
 dependencies = [
-  "blosc2>=3.3.2,<5",
   "httpx>=0.23,<1",
   "huggingface-hub>=0.34,<2",
-  "imagecodecs>=2025,<2027",
+  "imagecodecs>=2025",
   "medmlx-core>=0.3.8,<0.4",
   "mlx>=0.32.5,<0.33; platform_system == 'Darwin' and platform_machine == 'arm64'",
   "nibabel>=5.3,<6",
   "numpy>=2.0,<3",
+  "packaging>=24,<27",
   "pillow>=13.0.0,<14",
   "safetensors>=0.6,<1",
   "scikit-image>=0.26.0,<1",
   "SimpleITK>=2.5.6,<3",
   "scipy>=1.18.1,<2",
-  "tifffile>=2025,<2027",
+  "tifffile>=2025",
   "typer>=0.27.1,<1",
 ]
 
@@ -62,7 +62,6 @@ convert = [
 ]
 dev = [
   "hypothesis>=6,<7",
-  "matplotlib>=3.10,<4",
   "pyright==1.1.414",
   "pytest>=8.4,<10",
   "ruff>=0.13,<1",
@@ -182,9 +181,6 @@ constraint-dependencies = [
 ]
 environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
 required-environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
-
-[tool.hatch.metadata]
-allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/nnunet_mlx"]

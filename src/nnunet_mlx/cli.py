@@ -53,6 +53,8 @@ def root(
 
 def _emit_error(error: BaseException) -> None:
     """Write a JSON error and usage hint to standard error."""
+    if isinstance(error, click.exceptions.NoArgsIsHelpError):
+        return
     payload = {"error": {"message": str(error), "hint": "Run with --help for usage."}}
     typer.echo(json.dumps(payload, sort_keys=True), err=True)
 

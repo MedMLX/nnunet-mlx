@@ -191,10 +191,7 @@ def prepare_training_data(
     cases = {case.identifier: case for case in discover_input_cases(source / "imagesTr", ending)}
     split = _select_split(_case_ids(tuple(cases), name="dataset"), fold, splits_file)
     selected = (*split.train, *split.val)
-    label_files = {case: source / "labelsTr" / f"{case}{ending}" for case in selected}
-    for case_id, path in label_files.items():
-        if not path.is_file():
-            raise ContractError(f"missing training label for {case_id!r}")
+    label_files = _resolve_label_files(source / "labelsTr", selected, ending)
     if plans_file is None:
         reader = select_reader(ending, dataset.get("overwrite_image_reader_writer"))
         training_cases = [cases[case] for case in split.train]
@@ -277,6 +274,32 @@ def prepare_training_data(
 
     write_new_directory(destination, write)
     return PreparedDataset.load(destination)
+
+
+def _resolve_label_files(
+    labels_dir: Path, selected: Sequence[str], ending: str,
+) -> dict[str, Path]:
+    """Resolve label paths case-insensitively on ``ending``, rejecting case collisions."""
+    if not labels_dir.is_dir():
+        raise ContractError(f"training label folder does not exist: {labels_dir}")
+    ending_folded = ending.casefold()
+    matches: dict[str, list[Path]] = {}
+    for path in sorted(labels_dir.iterdir()):
+        if not path.is_file() or not path.name.casefold().endswith(ending_folded):
+            continue
+        stem = path.name[: -len(ending)]
+        matches.setdefault(stem, []).append(path)
+    label_files: dict[str, Path] = {}
+    for case_id in selected:
+        found = matches.get(case_id)
+        if not found:
+            raise ContractError(f"missing training label for {case_id!r}")
+        if len(found) > 1:
+            raise ContractError(
+                f"multiple training labels match {case_id!r} with extension {ending!r}"
+            )
+        label_files[case_id] = found[0]
+    return label_files
 
 
 def _read_training_case(

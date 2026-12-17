@@ -602,7 +602,10 @@ def _slab_normalizer(dtype: Dtype) -> Callable[[array, array], array]:
     mx, _ = import_mlx()
 
     def normalize(logits: array, weights: array) -> array:
-        return (logits.astype(mx.float32) / weights.astype(mx.float32)).astype(dtype)
+        denom = weights.astype(mx.float32)
+        valid = mx.isfinite(denom) & (denom > 0)
+        normalized = (logits.astype(mx.float32) / denom).astype(dtype)
+        return mx.where(valid, normalized, mx.array(float("nan"), dtype=dtype))
 
     return mx.compile(normalize, shapeless=True)
 

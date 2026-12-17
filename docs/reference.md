@@ -14,11 +14,11 @@ shows the common workflows.
 | `image_paths` | required | `.nii` or `.nii.gz` images, one per channel in `dataset.json` channel-index order |
 | `output_dir` | required | Output directory; created if missing |
 | `overwrite` | `False` | Replace existing outputs instead of refusing |
-| `configuration` | `3d_fullres` | Plans configuration |
-| `folds` | every numeric fold | Integers to ensemble, or `["all"]` for `fold_all` |
-| `checkpoint_name` | `checkpoint_final` | Checkpoint directory in each fold |
+| `configuration` | `None` | Plans configuration; auto-detected from the first selected fold's checkpoint when omitted (`model predict` CLI defaults to `3d_fullres`) |
+| `folds` | `None` | Every numeric fold, or `["all"]` when only `fold_all` is present; pass integers or `["all"]` |
+| `checkpoint_name` | `checkpoint_final` | Checkpoint directory or v1 SafeTensors stem in each fold |
 | `source_profile` | `nnunet-v2.8.1-default` | Compatibility profile, see below |
-| `precision` | `fast-fp32` | Or `source-fp32`, for the profiles that require it |
+| `precision` | `fast-fp32` | `fast-fp32`, `fast-fp16`, or `source-fp32` (for supported profiles and 3D `PlainConvUNet` models) |
 | `step_fraction` | `0.5` | Sliding-window step, in (0, 1] |
 | `use_mirroring` | `True` | Use the checkpoint's mirroring test-time augmentation |
 | `save_probabilities` | `False` | Also write probabilities and their nnU-Net properties sidecar |
@@ -38,7 +38,7 @@ is a label map on the input image's grid. With `save_probabilities`, `probabilit
 | Area | Supported |
 | --- | --- |
 | Platform | macOS arm64 with MLX on Metal, float32, one GPU per run |
-| Networks | 2D and 3D `PlainConvUNet`; residual `BasicBlockD` and `BottleneckD` encoders with up to 32 outputs in 3D and 26 in 2D |
+| Networks | 2D and 3D `PlainConvUNet`; residual `BasicBlockD` and `BottleneckD` encoders; up to `uint16` labels (`65,536` outputs). Scoped `fast-fp32` compilation covers `PlainConvUNet` (≤3 outputs) and 3D `BasicBlockD` residual (≤27 outputs); `source-fp32` covers 3D `PlainConvUNet` and the qualified 2D SMILE `BasicBlockD` topology |
 | Configurations | `2d`, `3d_lowres`, `3d_fullres` and cascades |
 | Inference | Gaussian sliding window, mirroring, fold and configuration ensembles, probability export |
 | Plans | nnU-Net v2.8.1 `plans.json` and `dataset.json`, class and region heads |
@@ -50,22 +50,24 @@ Anything else fails with an error.
 Models trained with `nnUNetTrainer` or a variant that builds the network from the plans
 use the default profile. Released models from other trainers need the profile for their
 exact dataset, trainer and configuration, selected with `--source-profile` or
-`source_profile=`. Profiles marked `source-fp32` also need
-`--precision source-fp32`, or `precision="source-fp32"` in Python. Loading
-checks each checkpoint's trainer, configuration and plans against the selected profile.
-Profiles cover inference only.
+`source_profile=`. `mrsegmentator-1.2-base` and `smile-abdomenatlasf-2d` require
+`--precision source-fp32` (`precision="source-fp32"` in Python); `totalsegmentator-v2-ct`
+and general 3D `PlainConvUNet` models with biased convolutions and affine instance norm
+also accept `source-fp32` alongside `fast-fp32` and `fast-fp16`. Loading checks each
+checkpoint's trainer, configuration and plans against the selected profile. Profiles cover
+inference only.
 
 | Profile | Architecture | Configuration | Notes |
 | --- | --- | --- | --- |
 | `nnunet-v2.8.1-default` ✓ | `PlainConvUNet`, residual `BasicBlockD` and `BottleneckD` | any | `nnUNetTrainer` and the trainer variants that build the network from the plans |
-| `siam-0.3` ✓ | Residual `BasicBlockD` | `3d_fullres` | SIAM v0.3 (`nnUNetTrainerNoDA`); 18 outputs; no mirroring |
-| `siam-0.4` ✓ | Residual `BasicBlockD` | `3d_lowres`, `3d_cascade_fullres`, `3d_fullres` | SIAM v0.4 (`nnUNetTrainerNoDA`); 15 tissue and sub-region models; up to 133 outputs; no mirroring |
+| `siam-0.3` ✓ | Residual `BasicBlockD` | `3d_fullres` | SIAM v0.3 (`nnUNetTrainerNoDA`); 18 outputs; `fast-fp32` or `fast-fp16`; no mirroring |
+| `siam-0.4` ✓ | Residual `BasicBlockD` | `3d_lowres`, `3d_cascade_fullres`, `3d_fullres` | SIAM v0.4 (`nnUNetTrainerNoDA`); 15 tissue and sub-region models; up to 133 outputs; `fast-fp32` or `fast-fp16`; no mirroring |
 | `prostate158-2d-100epochs` ✓ | Residual `BasicBlockD` | `2d` | Prostate158; up to 3 outputs |
 | `chronoroot2-arabidopsis-2000epochs` ✓ | Residual `BasicBlockD` | `2d` | ChronoRoot2 plant roots; 7 outputs |
 | `cads-oar258-open` ✓ | Residual `BasicBlockD` | `3d_fullres` | CADS OAR258; 30 outputs; fold `all`, no mirroring |
-| `smile-abdomenatlasf-2d` ✓ | Residual `BasicBlockD` | `2d` | SMILE AbdomenAtlas; 26 outputs; `source-fp32`, fold `all` |
-| `totalsegmentator-v2-ct` ✓ | `PlainConvUNet` | `3d_fullres` | TotalSegmentator v2 Dataset291–295, 297, 298 and the Dataset300 body model; `source-fp32` |
-| `mrsegmentator-1.2-base` | `PlainConvUNet` | `3d_fullres_bs8` | MRSegmentator 1.2; `source-fp32` |
+| `smile-abdomenatlasf-2d` ✓ | Residual `BasicBlockD` | `2d` | SMILE AbdomenAtlas; 26 outputs; requires `source-fp32`, fold `all` |
+| `totalsegmentator-v2-ct` ✓ | `PlainConvUNet` | `3d_fullres` | TotalSegmentator v2 Dataset291–295, 297, 298 and the Dataset300 body model; accepts `source-fp32`, `fast-fp32`, or `fast-fp16` |
+| `mrsegmentator-1.2-base` | `PlainConvUNet` | `3d_fullres_bs8` | MRSegmentator 1.2; requires `source-fp32` |
 | `lion-fdg-1.0.4` | As released | `3d_fullres` | LION FDG tumor model (`nnUNetTrainerDA5`) |
 | `lesiontracer-autopet3-2024` | Residual `BasicBlockD`, organ-head variant | `3d_fullres_bs3` | LesionTracer autoPET III; auxiliary organ heads are excluded at conversion |
 | `prostate-mrl-no-mirroring` | As released | `3d_fullres` | Prostate MR-Linac (`nnUNetTrainerNoMirroring`) |

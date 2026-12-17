@@ -115,6 +115,24 @@ def save_nifti_array(
         staged.unlink(missing_ok=True)
 
 
+def _validated_affine_4x4(
+    affine: npt.NDArray[np.float64], *, role: str = "affine"
+) -> npt.NDArray[np.float64]:
+    matrix = np.asarray(affine, dtype=np.float64)
+    if matrix.shape != (4, 4):
+        raise ContractError(f"expected 4x4 {role}, got {matrix.shape}")
+    if not np.isfinite(matrix).all():
+        raise ContractError(f"{role} matrix must contain finite values")
+    linear = matrix[:3, :3]
+    col_norms = np.linalg.norm(linear, axis=0)
+    if not np.all(col_norms > 0.0):
+        raise ContractError(f"{role} matrix has a zero-norm axis")
+    det = float(np.linalg.det(linear))
+    if not np.isfinite(det) or abs(det) <= 1e-12:
+        raise ContractError(f"{role} matrix is singular")
+    return matrix
+
+
 def canonicalize_xyz(
     volumes_xyz: Sequence[npt.NDArray[np.generic]],
     affine: npt.NDArray[np.float64],
@@ -129,22 +147,25 @@ def canonicalize_xyz(
         raise ContractError("canonicalize_xyz requires at least one 3-D volume")
     nib = _nib()
     orient = _orientations()
-    orig_affine = np.asarray(affine, dtype=np.float64)
-    if orig_affine.shape != (4, 4):
-        raise ContractError(f"expected 4x4 affine, got {orig_affine.shape}")
+    orig_affine = _validated_affine_4x4(affine)
     first_shape = volumes_xyz[0].shape
     if len(first_shape) != 3:
         raise ContractError(f"SIAM v4 expects 3-D volumes, got shape {first_shape}")
     orig_shape = (int(first_shape[0]), int(first_shape[1]), int(first_shape[2]))
-    raw_axcodes = nib.aff2axcodes(orig_affine)
-    axcodes = (str(raw_axcodes[0]), str(raw_axcodes[1]), str(raw_axcodes[2]))
-    ornt = orient.io_orientation(orig_affine)
-    ras = orient.axcodes2ornt(("R", "A", "S"))
-    is_ras = axcodes == ("R", "A", "S")
-    xfm = None if is_ras else orient.ornt_transform(ornt, ras)
-    canon_affine = (
-        orig_affine.copy() if xfm is None else orig_affine @ orient.inv_ornt_aff(xfm, orig_shape)
-    )
+    try:
+        raw_axcodes = nib.aff2axcodes(orig_affine)
+        axcodes = (str(raw_axcodes[0]), str(raw_axcodes[1]), str(raw_axcodes[2]))
+        ornt = orient.io_orientation(orig_affine)
+        ras = orient.axcodes2ornt(("R", "A", "S"))
+        is_ras = axcodes == ("R", "A", "S")
+        xfm = None if is_ras else orient.ornt_transform(ornt, ras)
+        canon_affine = (
+            orig_affine.copy()
+            if xfm is None
+            else orig_affine @ orient.inv_ornt_aff(xfm, orig_shape)
+        )
+    except np.linalg.LinAlgError as error:
+        raise ContractError(f"affine matrix is singular: {error}") from error
     channels: list[npt.NDArray[np.float32]] = []
     canon_shape: tuple[int, int, int] | None = None
     for vol in volumes_xyz:
@@ -450,14 +471,17 @@ def place_label_on_target_grid(
     nearest-neighbor resampling matching TorchIO ``Resample(target=ft)``.
     """
     src = np.asarray(src_xyz, dtype=np.int16)
-    sa = np.asarray(src_affine, dtype=np.float64)
-    da = np.asarray(dst_affine, dtype=np.float64)
+    sa = _validated_affine_4x4(src_affine, role="source affine")
+    da = _validated_affine_4x4(dst_affine, role="target affine")
     if src.shape == dst_shape and np.allclose(sa, da, atol=1e-4):
         return src.copy()
 
     # Check if src and dst share the exact voxel grid up to an integer shift.
     if np.allclose(sa[:3, :3], da[:3, :3], atol=1e-4):
-        inv_da = np.linalg.inv(da)
+        try:
+            inv_da = np.linalg.inv(da)
+        except np.linalg.LinAlgError as error:
+            raise ContractError(f"target affine matrix is singular: {error}") from error
         shift_f = (inv_da @ sa)[:, 3][:3]
         shift_i = np.rint(shift_f).astype(np.int64)
         if np.allclose(shift_f, shift_i, atol=1e-3):
@@ -479,7 +503,10 @@ def place_label_on_target_grid(
 
     # General nearest-neighbor affine resampling via SciPy affine_transform.
     ndimage = import_module("scipy.ndimage")
-    mapping = np.linalg.inv(sa) @ da
+    try:
+        mapping = np.linalg.inv(sa) @ da
+    except np.linalg.LinAlgError as error:
+        raise ContractError(f"source affine matrix is singular: {error}") from error
     resampled = ndimage.affine_transform(
         src,
         matrix=mapping[:3, :3],

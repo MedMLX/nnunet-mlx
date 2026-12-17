@@ -9,7 +9,9 @@ names defined here. The forward returns the finest decoder logits.
 from __future__ import annotations
 
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 from math import prod
 from typing import TYPE_CHECKING, cast
@@ -19,6 +21,7 @@ from medmlx_core.nax_conv import (
     nax_conv3d,
     nax_conv3d_beneficial,
     nax_eligible,
+    nax_single_slab,
     pack_weight,
 )
 from medmlx_core.nax_dual_conv import (
@@ -460,6 +463,17 @@ class ConvNorm(MlxModule):
 
 _SPLIT_WEIGHT_CACHE: dict[tuple[int, int, int, object], tuple[weakref.ref[array], array]] = {}
 _ZERO_BIAS_CACHE: dict[tuple[int, object], array] = {}
+_COMPILED_TRACE: ContextVar[int] = ContextVar("_COMPILED_TRACE", default=0)
+
+
+@contextmanager
+def _compiled_trace() -> Generator[None]:
+    """Track whether MLX is tracing a compiled forward where internal eval is disallowed."""
+    token = _COMPILED_TRACE.set(_COMPILED_TRACE.get() + 1)
+    try:
+        yield
+    finally:
+        _COMPILED_TRACE.reset(token)
 
 
 def _zero_bias(channels: int, dtype: Dtype) -> array:
@@ -524,6 +538,16 @@ def _nax_applies(
         return False
     spatial = (int(values.shape[1]), int(values.shape[2]), int(values.shape[3]))
     channels = int(values.shape[-1]) if in_channels is None else in_channels
+    if _COMPILED_TRACE.get() > 0 and not nax_single_slab(
+        int(values.shape[0]),
+        *spatial,
+        channels,
+        exact=values.dtype == mx.float32,
+        stride=conv.stride,
+        channels_last=True,
+        out_channels=int(weight.shape[0]),
+    ):
+        return False
     dtype_bits = 32 if values.dtype == mx.float32 else 16
     return nax_conv3d_beneficial(
         spatial,
@@ -555,6 +579,16 @@ def _nax_applies_fp16(
         return False
     spatial = (int(values.shape[1]), int(values.shape[2]), int(values.shape[3]))
     channels = int(values.shape[-1]) if in_channels is None else in_channels
+    if _COMPILED_TRACE.get() > 0 and not nax_single_slab(
+        int(values.shape[0]),
+        *spatial,
+        channels,
+        exact=False,
+        stride=conv.stride,
+        channels_last=True,
+        out_channels=int(weight.shape[0]),
+    ):
+        return False
     return nax_conv3d_beneficial(
         spatial,
         channels,
@@ -566,6 +600,8 @@ def _nax_applies_fp16(
 
 def configure_fast_fp16(model: Network) -> None:
     """Enable FP16 3-D convolution and transposed-conv compute while keeping weights in FP32."""
+    if model.spec.spatial_dims != 3:
+        raise ContractError("fast-fp16 inference is supported only for 3-D networks")
     model.inference_precision = "fast-fp16"
     for _, layer in model.named_modules():
         if isinstance(layer, (ConvNorm, NonOverlappingConvTranspose3d)):
@@ -1250,7 +1286,8 @@ class PlainConvUNet(MlxModule):
 
     def lazy_logits(self, values: array) -> array:
         """Build the complete graph without evaluating stages during MLX compilation."""
-        return self._forward(values, head=self.segmentation_head(), materialize=False)
+        with _compiled_trace():
+            return self._forward(values, head=self.segmentation_head(), materialize=False)
 
     def segmentation_head(self) -> MlxModule:
         """Return the projection applied to the finest decoder features."""
@@ -1523,10 +1560,10 @@ class ResidualStack(MlxModule):
         no reference to it. Smaller blocks stay lazy and keep queued execution.
         """
         values = inputs.pop()
-        large_grid = _large_nax_grid(values)
         for index in range(self._count):
             block = getattr(self, f"block{index}")
             if type(block) is ResidualBlock:
+                large_grid = _large_nax_grid(values)
                 limit = (
                     _facade.residual_block_bytes_threshold()
                     if large_grid and _native_block(block.conv1)
@@ -1645,8 +1682,13 @@ class _CompiledResidualInference:
         self.model = model
         self.spec = model.spec
         final_upsample = model.final_upsample()
+
+        def traced_final_upsample(values: array) -> array:
+            with _compiled_trace():
+                return cast(ArrayTransform, final_upsample)(values)
+
         self._final_upsample = _mx().compile(
-            cast(ArrayTransform, final_upsample),
+            traced_final_upsample,
             inputs=final_upsample.state,
         )
 
@@ -1865,14 +1907,11 @@ def _apply_segmentation_head(owner: MlxModule, head: MlxModule, values: array) -
 def configure_training_forward(
     model: Network, *, recompute: bool, recompute_stages: int = 0,
 ) -> None:
-    """Configure training normalization, activation recomputation, and active heads."""
+    """Configure activation recomputation and active heads for training."""
     stages = len(model.spec.features)
     if not 0 <= recompute_stages <= stages:
         raise ContractError(f"recompute_stages must be between 0 and {stages}")
     model.activation_checkpointing = stages if recompute else recompute_stages
-    for _, layer in model.named_modules():
-        if type(layer) is SpatialInstanceNorm:
-            layer.use_differentiable_ops = True
     # Keep every head in the checkpoint and exclude unused heads from optimization.
     for index in range(stages - 2):
         head = cast(MlxModule, getattr(model, f"seg{index}"))

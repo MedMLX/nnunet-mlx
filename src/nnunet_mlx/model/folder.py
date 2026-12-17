@@ -167,13 +167,12 @@ def load_model_bundle(
         profile.name == TOTALSEGMENTATOR_CT_SOURCE_PROFILE
         and "architecture" not in plans.configuration.raw
     ):
-        state = read_json_object(
-            folder / f"fold_{selected_folds[0]}" / checkpoint_name / "state.json"
-        )
-        identity = parse_mapping(state.get("identity"), name="checkpoint identity")
         plans = normalize_inference_plans(
-            plans, source_profile=profile.name,
-            trainer_name=_string(identity.get("trainer_name"), name="trainer name"),
+            plans,
+            source_profile=profile.name,
+            trainer_name=_checkpoint_trainer_name(
+                folder / f"fold_{selected_folds[0]}", checkpoint_name
+            ),
             precision=precision,
         )
     topology_plans = plans.topology_payload()
@@ -195,6 +194,16 @@ def load_model_bundle(
             fold_plan = PlansContract.from_payload(
                 read_json_object(fold_plans_path), configuration=resolved_configuration
             )
+            if (
+                profile.name == TOTALSEGMENTATOR_CT_SOURCE_PROFILE
+                and "architecture" not in fold_plan.configuration.raw
+            ):
+                fold_plan = normalize_inference_plans(
+                    fold_plan,
+                    source_profile=profile.name,
+                    trainer_name=_checkpoint_trainer_name(folder / f"fold_{fold}", checkpoint_name),
+                    precision=precision,
+                )
             if (
                 fold_plan.configuration.raw != plans.configuration.raw
                 or fold_plan.transpose_forward != plans.transpose_forward
@@ -324,12 +333,30 @@ def _optional_weights_stamp(weights_file: Path) -> CheckpointFileStamp | None:
         return None
 
 
+def _validate_checkpoint_name(checkpoint_name: str) -> None:
+    """Require a single non-empty checkpoint entry name without path separators."""
+    if (
+        not checkpoint_name
+        or Path(checkpoint_name).name != checkpoint_name
+        or checkpoint_name in {".", ".."}
+    ):
+        raise ContractError(f"checkpoint_name must name one entry, got {checkpoint_name!r}")
+
+
+def _checkpoint_trainer_name(fold_dir: Path, checkpoint_name: str) -> str:
+    """Read the trainer name recorded in one fold's MLX or RadNN checkpoint."""
+    target, kind = resolve_fold_checkpoint(fold_dir, checkpoint_name)
+    if kind == "mlx":
+        return read_inference_checkpoint_state(target).identity.trainer_name
+    root = read_radnn_checkpoint_metadata(target)
+    return _string(root.get("trainer_name"), name="trainer_name")
+
+
 def resolve_fold_checkpoint(
     fold_dir: Path, checkpoint_name: str
 ) -> tuple[Path, CheckpointFormat]:
     """Resolve one fold's MLX checkpoint directory or v1 SafeTensors checkpoint file."""
-    if Path(checkpoint_name).name != checkpoint_name or checkpoint_name in {".", ".."}:
-        raise ContractError(f"checkpoint_name must name one entry, got {checkpoint_name!r}")
+    _validate_checkpoint_name(checkpoint_name)
     mlx_dir = fold_dir / checkpoint_name
     if mlx_dir.suffix.lower() == ".pth":
         raise ContractError("checkpoint must be a native nnunet-mlx directory or v1 SafeTensors")
@@ -370,6 +397,7 @@ def detect_configuration(
 
 def auto_detect_folds(model_folder: str | Path, *, checkpoint_name: str) -> tuple[int | str, ...]:
     """Return sorted numeric folds with ``checkpoint_name``, or ``("all",)`` if only fold_all."""
+    _validate_checkpoint_name(checkpoint_name)
     folder = Path(model_folder)
     numeric: list[int] = []
     has_all = False
@@ -377,7 +405,7 @@ def auto_detect_folds(model_folder: str | Path, *, checkpoint_name: str) -> tupl
         if not candidate.is_dir():
             continue
         suffix = candidate.name.removeprefix("fold_")
-        is_numeric = suffix.isdigit() and str(int(suffix)) == suffix
+        is_numeric = suffix.isascii() and suffix.isdecimal() and str(int(suffix)) == suffix
         if not is_numeric and suffix != "all":
             continue
         mlx_dir = candidate / checkpoint_name

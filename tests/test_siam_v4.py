@@ -28,7 +28,12 @@ from nnunet_mlx.siam_v4.catalog import (
     TISSUE_LOWRES,
     resolve_model_plan,
 )
-from nnunet_mlx.siam_v4.engine import load_stage, run_pipeline, write_highres_from_logits
+from nnunet_mlx.siam_v4.engine import (
+    load_stage,
+    run_model_stage,
+    run_pipeline,
+    write_highres_from_logits,
+)
 from nnunet_mlx.siam_v4.geometry import (
     canonical_proba_czyx_to_original_xyz1c,
     canonical_seg_zyx_to_original_xyz,
@@ -48,8 +53,11 @@ from nnunet_mlx.siam_v4.regroup import (
     load_label_table,
     regroup_case,
 )
-from nnunet_mlx.siam_v4.slicer_scene import write_slicer_scenes
-from nnunet_mlx.siam_v4.weights import ensure_plan_weights
+from nnunet_mlx.siam_v4.slicer_scene import (
+    validate_slicer_scene_destinations,
+    write_slicer_scenes,
+)
+from nnunet_mlx.siam_v4.weights import default_cache_root, ensure_plan_weights
 
 
 @pytest.mark.host
@@ -901,3 +909,531 @@ def test_load_model_validates_options_before_weights_and_exposes_cohort_signatur
         "slicer_scene",
         "continue_existing",
     }
+
+
+@pytest.mark.host
+def test_siam_v4_accepts_uppercase_nifti_suffixes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Uppercase .NII and .NII.GZ pass option checks and reach weight resolution cleanly."""
+
+    def stop_at_weights(*_args: object, **_kwargs: object) -> tuple[Path, str | None]:
+        raise AssetNotReadyError("sentinel-weights")
+
+    monkeypatch.setattr("nnunet_mlx.siam_v4.weights.ensure_plan_weights", stop_at_weights)
+
+    for suffix in (".NII", ".NII.GZ"):
+        scan = tmp_path / f"BRAIN{suffix}"
+        scan.write_bytes(b"placeholder")
+        with pytest.raises(AssetNotReadyError, match="sentinel-weights"):
+            siam_v4.run(
+                image_path=scan,
+                output_dir=tmp_path / f"out_{suffix.strip('.')}",
+                lowres=True,
+                regions="none",
+                nb_fold=1,
+            )
+
+    bad = tmp_path / "scan.txt"
+    bad.write_bytes(b"x")
+    with pytest.raises(InvalidInputError, match=r"\.nii or \.nii\.gz"):
+        siam_v4.run(
+            image_path=bad,
+            output_dir=tmp_path / "out_bad",
+            lowres=True,
+            regions="none",
+            nb_fold=1,
+        )
+
+
+@pytest.mark.host
+def test_siam_v4_rejects_lesion_only_regroup_and_source_fp32_upfront(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject Lesion-only regrouping and source-fp32 before weights or pipeline execution."""
+    with pytest.raises(ContractError, match="requires at least one sub-region"):
+        resolve_model_plan(lowres=True, regions="Lesion", nb_fold=1, regroup_regions=True)
+
+    def fail_weights(*_args: object, **_kwargs: object) -> tuple[Path, str | None]:
+        raise AssertionError("resolved weights before rejecting options")
+
+    monkeypatch.setattr("nnunet_mlx.siam_v4.weights.ensure_plan_weights", fail_weights)
+    scan = tmp_path / "scan.nii.gz"
+    scan.write_bytes(b"placeholder")
+
+    for bad_call, run_call in (
+        (
+            lambda: siam_v4.load_model(regions="Lesion", regroup_regions=True),
+            lambda: siam_v4.run(
+                image_path=scan, output_dir=tmp_path / "bad_lesion",
+                regions="Lesion", regroup_regions=True,
+            ),
+        ),
+        (
+            lambda: siam_v4.load_model(precision="source-fp32"),
+            lambda: siam_v4.run(
+                image_path=scan, output_dir=tmp_path / "bad_fp32", precision="source-fp32"
+            ),
+        ),
+    ):
+        with pytest.raises(InvalidInputError):
+            bad_call()
+        with pytest.raises(InvalidInputError):
+            run_call()
+
+    lesion_plan = resolve_model_plan(
+        lowres=True, regions="Lesion", nb_fold=1, regroup_regions=False
+    )
+    model = siam_v4.SiamV4Model(
+        plan=lesion_plan,
+        weights_root=tmp_path,
+        weights_revision=None,
+        precision="fast-fp32",
+        regroup_regions=False,
+        backend="metal",
+        resident_stages={},
+    )
+    with pytest.raises(InvalidInputError, match="requires at least one sub-region"):
+        model.run(image_path=scan, output_dir=tmp_path / "lesion_override", regroup_regions=True)
+
+
+@pytest.mark.host
+def test_siam_v4_rejects_nonfinite_zero_and_singular_affines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject malformed/singular affines in geometry helpers and map to InvalidInputError in run."""
+    vol = np.zeros((4, 4, 4), dtype=np.float32)
+    nan_affine = np.eye(4, dtype=np.float64)
+    nan_affine[0, 3] = float("nan")
+    with pytest.raises(ContractError, match="finite"):
+        canonicalize_xyz([vol], nan_affine)
+
+    zero_axis = np.diag([0.0, 1.0, 1.0, 1.0])
+    with pytest.raises(ContractError, match="zero-norm"):
+        canonicalize_xyz([vol], zero_axis)
+
+    singular = np.array(
+        [[1.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+        dtype=np.float64,
+    )
+    with pytest.raises(ContractError, match="singular"):
+        canonicalize_xyz([vol], singular)
+
+    labels = np.zeros((4, 4, 4), dtype=np.int16)
+    with pytest.raises(ContractError, match="affine"):
+        place_label_on_target_grid(labels, np.eye(4, dtype=np.float64), (4, 4, 4), singular)
+
+    def stub_plan_weights(*_args: object, **_kwargs: object) -> tuple[Path, str | None]:
+        return (tmp_path, None)
+
+    bad_nii = tmp_path / "singular.nii.gz"
+    save_nifti_array(vol, singular, bad_nii)
+    monkeypatch.setattr("nnunet_mlx.siam_v4.weights.ensure_plan_weights", stub_plan_weights)
+    with pytest.raises(InvalidInputError, match="affine"):
+        siam_v4.run(
+            image_path=bad_nii,
+            output_dir=tmp_path / "out_singular",
+            lowres=True,
+            regions="none",
+            nb_fold=1,
+        )
+
+
+@pytest.mark.host
+def test_regroup_and_slicer_scene_symlink_csv_and_reuse_regressions(tmp_path: Path) -> None:
+    """Cover dangling symlink checks, CSV KeyError wrapping, and byte-identical image reuse."""
+    gm_spec = resolve_model_plan(lowres=True, regions="GM_allen", nb_fold=1).region_models[0]
+    tissue_seg = tmp_path / "tissue.nii.gz"
+    reg_seg = tmp_path / "gm.nii.gz"
+    arr = np.zeros((4, 4, 4), dtype=np.int16)
+    arr[1, 1, 1] = 1
+    save_nifti_array(arr, np.eye(4, dtype=np.float64), tissue_seg)
+    save_nifti_array(arr, np.eye(4, dtype=np.float64), reg_seg)
+    tissue_json = tmp_path / "tissue.json"
+    tissue_json.write_text(json.dumps({"labels": {"background": 0, "GM": 1}}), encoding="utf-8")
+    gm_label_name = load_label_table(ALL_LAB_TABLE_ALLEN).label_to_name[39]
+    gm_json = tmp_path / "gm.json"
+    gm_json.write_text(
+        json.dumps({"labels": {"background": 0, gm_label_name: 1}}), encoding="utf-8"
+    )
+
+    out_merged = tmp_path / "out_merged"
+    out_merged.mkdir()
+    (out_merged / "All_lab_Allen_case.nii.gz").symlink_to(tmp_path / "missing_merged")
+    with pytest.raises(ContractError, match="already exists"):
+        regroup_case(
+            tissue_seg_path=tissue_seg,
+            tissue_dataset_json=tissue_json,
+            region_outputs={gm_spec.key: (gm_spec, reg_seg, gm_json)},
+            requested_regions=(gm_spec,),
+            output_dir=out_merged,
+            output_basename="pred_case.nii.gz",
+            overwrite=False,
+        )
+
+    out_lobe = tmp_path / "out_lobe"
+    out_lobe.mkdir()
+    (out_lobe / "Lobes_GMAllen_case.nii.gz").symlink_to(tmp_path / "missing_lobe")
+    with pytest.raises(ContractError, match="lobe output already exists"):
+        regroup_case(
+            tissue_seg_path=tissue_seg,
+            tissue_dataset_json=tissue_json,
+            region_outputs={gm_spec.key: (gm_spec, reg_seg, gm_json)},
+            requested_regions=(gm_spec,),
+            output_dir=out_lobe,
+            output_basename="pred_case.nii.gz",
+            overwrite=False,
+        )
+
+    bad_gm_json = tmp_path / "bad_gm.json"
+    bad_gm_json.write_text(
+        json.dumps({"labels": {"background": 0, "NotInRemapTable": 1}}), encoding="utf-8"
+    )
+    out_csv = tmp_path / "out_csv"
+    out_csv.mkdir()
+    with pytest.raises(ContractError, match="missing from"):
+        regroup_case(
+            tissue_seg_path=tissue_seg,
+            tissue_dataset_json=tissue_json,
+            region_outputs={gm_spec.key: (gm_spec, reg_seg, bad_gm_json)},
+            requested_regions=(gm_spec,),
+            output_dir=out_csv,
+            output_basename="pred_case.nii.gz",
+            overwrite=False,
+        )
+
+    upper_gz = validate_slicer_scene_destinations(
+        image_path=tmp_path / "CASE.NII.GZ",
+        tissue_seg_path=tmp_path / "CASE.NII.GZ",
+        output_dir=tmp_path / "upper_gz",
+        expect_regrouped=False,
+    )
+    assert upper_gz[1].name == "CASE_all_region.mrml"
+    upper_nii = validate_slicer_scene_destinations(
+        image_path=tmp_path / "CASE.NII",
+        tissue_seg_path=tmp_path / "CASE.NII",
+        output_dir=tmp_path / "upper_nii",
+        expect_regrouped=False,
+    )
+    assert upper_nii[1].name == "CASE_all_region.mrml"
+
+    real_img = tmp_path / "scan.nii.gz"
+    real_img.write_bytes(b"scan-bytes")
+    sym_out = tmp_path / "sym_out"
+    sym_scene = sym_out / "slicer_scene"
+    sym_scene.mkdir(parents=True)
+    input_link = sym_scene / "scan.nii.gz"
+    input_link.symlink_to(real_img)
+    with pytest.raises(ContractError, match="clobber input symlink"):
+        validate_slicer_scene_destinations(
+            image_path=input_link,
+            tissue_seg_path=tmp_path / "siamV04_res1mm_scan.nii.gz",
+            output_dir=sym_out,
+            expect_regrouped=False,
+            overwrite=True,
+        )
+
+    reuse_out = tmp_path / "reuse_out"
+    reuse_scene = reuse_out / "slicer_scene"
+    reuse_scene.mkdir(parents=True)
+    cached_img = reuse_scene / "scan.nii.gz"
+    cached_img.write_bytes(b"scan-bytes")
+    *_, reuse_flag = validate_slicer_scene_destinations(
+        image_path=real_img,
+        tissue_seg_path=tmp_path / "siamV04_res1mm_scan.nii.gz",
+        output_dir=reuse_out,
+        expect_regrouped=False,
+        overwrite=False,
+    )
+    assert reuse_flag is True
+
+    cached_img.write_bytes(b"different-bytes")
+    with pytest.raises(ContractError, match="already exist"):
+        validate_slicer_scene_destinations(
+            image_path=real_img,
+            tissue_seg_path=tmp_path / "siamV04_res1mm_scan.nii.gz",
+            output_dir=reuse_out,
+            expect_regrouped=False,
+            overwrite=False,
+        )
+
+
+@pytest.mark.host
+def test_weights_cache_root_privacy_offline_truthy_revision_and_hub_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify repo cache paths, private tree checks, truthy offline, revision, and Hub errors."""
+    from importlib import import_module
+
+    hub_errors = import_module("huggingface_hub.errors")
+    priv_cache = tmp_path / "priv_cache"
+    priv_cache.mkdir(mode=0o700)
+    monkeypatch.setenv("MEDMLX_ASSET_CACHE", str(priv_cache))
+    assert default_cache_root("org/custom-repo") == priv_cache / "siam-v4" / "org--custom-repo"
+
+    plan = resolve_model_plan(lowres=True, regions="none", nb_fold=1)
+    for truthy in ("1", "true", "YES", "On"):
+        monkeypatch.setenv("HF_HUB_OFFLINE", truthy)
+        with pytest.raises(AssetNotReadyError, match="HF_HUB_OFFLINE"):
+            ensure_plan_weights(plan)
+
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    unsafe_cache = tmp_path / "unsafe_cache"
+    unsafe_cache.mkdir()
+    unsafe_cache.chmod(0o777)
+    try:
+        monkeypatch.setenv("MEDMLX_ASSET_CACHE", str(unsafe_cache))
+        with pytest.raises(AssetNotReadyError, match="not private"):
+            ensure_plan_weights(plan)
+    finally:
+        unsafe_cache.chmod(0o700)
+
+    monkeypatch.setenv("MEDMLX_ASSET_CACHE", str(priv_cache))
+    downloaded: list[str] = []
+
+    class _FakeHub(ModuleType):
+        def hf_hub_download(
+            self, repo_id: str, filename: str, *, revision: str, local_dir: str | Path
+        ) -> str:
+            del repo_id, revision
+            downloaded.append(filename)
+            dest = Path(local_dir) / filename
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"stub")
+            return str(dest)
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", _FakeHub("huggingface_hub"))
+    # Non-truthy HF_HUB_OFFLINE values allow Hub downloads rather than treating offline as active.
+    monkeypatch.setenv("HF_HUB_OFFLINE", "no")
+    root, _ = ensure_plan_weights(plan)
+    assert (root / ".medmlx-revision").read_text(encoding="utf-8").strip() == HF_REVISION
+    assert len(downloaded) == 4
+
+    # Removing or corrupting .medmlx-revision fails offline and forces full refetch online.
+    (root / ".medmlx-revision").unlink()
+    monkeypatch.setenv("HF_HUB_OFFLINE", "true")
+    with pytest.raises(AssetNotReadyError, match="lack verified revision"):
+        ensure_plan_weights(plan)
+
+    monkeypatch.setenv("HF_HUB_OFFLINE", "off")
+    downloaded.clear()
+    ensure_plan_weights(plan)
+    assert len(downloaded) == 4
+    assert (root / ".medmlx-revision").read_text(encoding="utf-8").strip() == HF_REVISION
+
+    error_cls = cast(
+        type[Exception],
+        getattr(hub_errors, "XetDownloadError", hub_errors.HFValidationError),
+    )
+
+    class _FailingHub(ModuleType):
+        def hf_hub_download(
+            self, repo_id: str, filename: str, *, revision: str, local_dir: str | Path
+        ) -> str:
+            del repo_id, filename, revision, local_dir
+            raise error_cls("hub transport error")
+
+    (root / ".medmlx-revision").unlink()
+    monkeypatch.setitem(sys.modules, "huggingface_hub", _FailingHub("huggingface_hub"))
+    with pytest.raises(AssetNotReadyError, match="Failed to download"):
+        ensure_plan_weights(plan)
+
+
+@pytest.mark.host
+def test_engine_device_restore_fallback_staged_highres_preflight_and_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Guard device fallback, staged highres, stale optional pruning, preflight, and clear_cache."""
+    affine = np.eye(4, dtype=np.float64)
+    vol = np.zeros((4, 4, 4), dtype=np.float32)
+    img_path = tmp_path / "case.nii.gz"
+    save_nifti_array(vol, affine, img_path)
+    _, geom = canonicalize_xyz([vol], affine)
+    csf_spec = resolve_model_plan(lowres=True, regions="CSF", nb_fold=1).region_models[0]
+
+    for rel_dir in (TISSUE_LOWRES.rel_dir, csf_spec.rel_dir):
+        model_dir = tmp_path / "weights" / rel_dir
+        fold0 = model_dir / "fold_0"
+        fold0.mkdir(parents=True, exist_ok=True)
+        (model_dir / "plans.json").write_text('{"plans_name": "nnUNetPlans"}', encoding="utf-8")
+        (model_dir / "dataset.json").write_text(
+            '{"labels": {"background": 0, "CSF": 1}}', encoding="utf-8"
+        )
+        (fold0 / "checkpoint_final.safetensors").write_bytes(b"ckpt")
+
+    clear_calls = 0
+
+    def record_clear() -> None:
+        nonlocal clear_calls
+        clear_calls += 1
+
+    stub_mx = SimpleNamespace(
+        float16="f16",
+        reset_peak_memory=lambda: None,
+        get_peak_memory=lambda: 512,
+        clear_cache=record_clear,
+    )
+
+    def fake_logits(_arr: object) -> np.ndarray:
+        return np.ones((2, 4, 4, 4), dtype=np.float32)
+
+    def fake_load_stage(
+        weights_root: Path, spec_arg: object, *_args: object, **_kwargs: object
+    ) -> tuple[ModelBundle, SimpleNamespace]:
+        del weights_root, spec_arg
+        return (
+            _stub_binary_bundle(tmp_path / "weights" / TISSUE_LOWRES.rel_dir),
+            SimpleNamespace(
+                models=[object(), object()],
+                patch_size=(4, 4, 4),
+                predict_logits_from_preprocessed_data=fake_logits,
+            ),
+        )
+
+    def fake_preprocess(
+        data: object, props: object, *_args: object, **_kwargs: object
+    ) -> SimpleNamespace:
+        raw_props = dict(cast(dict[str, object], props)) if isinstance(props, dict) else {}
+        return SimpleNamespace(
+            data=np.asarray(data, dtype=np.float32),
+            properties={
+                **raw_props,
+                "shape_after_cropping_and_before_resampling": (4, 4, 4),
+                "shape_before_cropping": (4, 4, 4),
+                "bbox_used_for_cropping": ((0, 4), (0, 4), (0, 4)),
+            },
+            previous_stage=None,
+        )
+
+    def fake_import_mlx() -> tuple[SimpleNamespace, None]:
+        return stub_mx, None
+
+    monkeypatch.setattr("nnunet_mlx.siam_v4.engine.import_mlx", fake_import_mlx)
+    monkeypatch.setattr("nnunet_mlx.siam_v4.engine.load_stage", fake_load_stage)
+    monkeypatch.setattr("nnunet_mlx.siam_v4.engine.preprocess_raw_case", fake_preprocess)
+
+    # 1. device_class_restore_supported is checked BEFORE predict_mapped_ensemble / streaming.
+    def fail_device(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("entered device path when device_class_restore_supported=False")
+
+    def unsupported_device_restore(*_args: object, **_kwargs: object) -> bool:
+        return False
+
+    def argmax_restore(
+        host_logits: object, *_args: object, **_kwargs: object
+    ) -> RestoredPrediction:
+        logits_arr = np.asarray(host_logits, dtype=np.float32)
+        return RestoredPrediction(
+            segmentation=np.argmax(logits_arr, axis=0).astype(np.uint16), probabilities=None
+        )
+
+    monkeypatch.setattr(
+        "nnunet_mlx.siam_v4.engine.device_class_restore_supported", unsupported_device_restore
+    )
+    monkeypatch.setattr(
+        "nnunet_mlx.siam_v4.engine.predict_streaming_restored_segmentation", fail_device
+    )
+    monkeypatch.setattr("nnunet_mlx.siam_v4.engine.predict_mapped_ensemble", fail_device)
+    monkeypatch.setattr("nnunet_mlx.siam_v4.engine.restore_prediction", argmax_restore)
+
+    csf_seg = tmp_path / "csf_out" / "r1_siamV04_res1mm_case.nii.gz"
+    res = run_model_stage(
+        weights_root=tmp_path / "weights",
+        spec=csf_spec,
+        folds=(0, 1),
+        data_czyx=vol[np.newaxis, ...],
+        geom=geom,
+        input_spacing_zyx=(1.0, 1.0, 1.0),
+        output_seg_path=csf_seg,
+        input_files=(img_path,),
+        receipt_identity={"k": 0},
+    )
+    assert res.seg_path.is_file()
+    assert clear_calls == 1
+
+    # 2. Failed bg_in_mask check avoids publishing staged save_highres_path and clears cache.
+    def fake_write_highres(
+        _logits: object,
+        _props: object,
+        _bundle: object,
+        _geom: object,
+        out_path: Path,
+        _mask: object = None,
+    ) -> bool:
+        out_path.write_bytes(b"staged-hr")
+        return True
+
+    def zero_restore(*_args: object, **_kwargs: object) -> RestoredPrediction:
+        return RestoredPrediction(
+            segmentation=np.zeros((4, 4, 4), dtype=np.uint16), probabilities=None
+        )
+
+    def ones_restore(*_args: object, **_kwargs: object) -> RestoredPrediction:
+        return RestoredPrediction(
+            segmentation=np.ones((4, 4, 4), dtype=np.uint16), probabilities=None
+        )
+
+    monkeypatch.setattr("nnunet_mlx.siam_v4.engine.write_highres_from_logits", fake_write_highres)
+    monkeypatch.setattr("nnunet_mlx.siam_v4.engine.restore_prediction", zero_restore)
+
+    stage_dir = tmp_path / "stage_out"
+    stage_seg = stage_dir / "r1_siamV04_res1mm_case.nii.gz"
+    stage_hr = stage_dir / "hr_r1_siamV04_res1mm_case.nii.gz"
+    stale_proba = stage_dir / "proba_r1_siamV04_res1mm_case.nii.gz"
+    stage_dir.mkdir()
+    stale_proba.write_bytes(b"old-proba")
+    tissue_mask = np.ones((4, 4, 4), dtype=bool)
+    with pytest.raises(ContractError, match="background voxels predicted inside tissue mask"):
+        run_model_stage(
+            weights_root=tmp_path / "weights",
+            spec=TISSUE_LOWRES,
+            folds=(0,),
+            data_czyx=vol[np.newaxis, ...],
+            geom=geom,
+            input_spacing_zyx=(1.0, 1.0, 1.0),
+            output_seg_path=stage_seg,
+            input_files=(img_path,),
+            receipt_identity={"k": 1},
+            tissue_mask_zyx=tissue_mask,
+            save_highres_path=stage_hr,
+            stale_optional_paths=(stale_proba,),
+            continue_existing=True,
+        )
+    assert clear_calls == 2
+    assert not stage_hr.exists()
+    assert stale_proba.is_file()
+
+    # 3. Completing a fresh run with continue_existing=True removes stale optional files.
+    monkeypatch.setattr("nnunet_mlx.siam_v4.engine.restore_prediction", ones_restore)
+    run_model_stage(
+        weights_root=tmp_path / "weights",
+        spec=TISSUE_LOWRES,
+        folds=(0,),
+        data_czyx=vol[np.newaxis, ...],
+        geom=geom,
+        input_spacing_zyx=(1.0, 1.0, 1.0),
+        output_seg_path=stage_seg,
+        input_files=(img_path,),
+        receipt_identity={"k": 2},
+        tissue_mask_zyx=tissue_mask,
+        save_highres_path=stage_hr,
+        stale_optional_paths=(stale_proba,),
+        continue_existing=True,
+    )
+    assert stage_hr.is_file()
+    assert not stale_proba.exists()
+
+    # 4. run_pipeline preflights cascade destinations before reading inputs or weights.
+    preflight_dir = tmp_path / "preflight"
+    first_stage = preflight_dir / "first_stage_pred"
+    first_stage.mkdir(parents=True)
+    cascade_plan = resolve_model_plan(lowres=False, regions="none", nb_fold=1)
+    (first_stage / f"Pre_{cascade_plan.output_prefix}missing_scan.nii.gz").write_bytes(b"existing")
+    with pytest.raises(ContractError, match="already exist"):
+        run_pipeline(
+            image_path=tmp_path / "missing_scan.nii.gz",
+            output_dir=preflight_dir,
+            weights_root=tmp_path / "weights",
+            weights_revision=None,
+            plan=cascade_plan,
+        )

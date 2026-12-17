@@ -22,7 +22,7 @@ def write_new_directory(target: str | Path, writer: Callable[[Path], None]) -> N
         ContractError: If ``target`` already exists.
     """
     destination = Path(target)
-    if destination.exists():
+    if destination.exists() or destination.is_symlink():
         raise ContractError(f"target already exists: {destination}")
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = Path(
@@ -30,7 +30,12 @@ def write_new_directory(target: str | Path, writer: Callable[[Path], None]) -> N
     )
     try:
         writer(temporary)
-        temporary.replace(destination)
+        try:
+            temporary.replace(destination)
+        except OSError as error:
+            raise ContractError(
+                f"cannot publish target directory {destination}: {error}"
+            ) from error
     finally:
         if temporary.exists():
             shutil.rmtree(temporary)

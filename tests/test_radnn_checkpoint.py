@@ -260,6 +260,7 @@ def _no_legacy_reader(_source: Path) -> object:
     raise AssertionError("SafeTensors attempted to use the legacy checkpoint loader")
 
 
+@pytest.mark.host
 def test_radnn_resolves_aliases_without_loading_training_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -275,6 +276,7 @@ def test_radnn_resolves_aliases_without_loading_training_state(
     assert state.network_weights["weights"] is state.network_weights["alias"]
 
 
+@pytest.mark.host
 @pytest.mark.parametrize(
     ("version", "aliases", "message"),
     [
@@ -297,6 +299,7 @@ def test_radnn_incompatible_archive_does_not_retry_pth(
         upstream.load_upstream_checkpoint(path)
 
 
+@pytest.mark.host
 @pytest.mark.parametrize(
     ("metadata", "state", "message"),
     [
@@ -319,6 +322,7 @@ def test_radnn_rejects_missing_format_or_malformed_state(
         upstream.load_upstream_checkpoint(path)
 
 
+@pytest.mark.host
 def test_radnn_rejects_conflicting_encoder_alias(tmp_path: Path) -> None:
     path = tmp_path / _CHECKPOINT
     key = "encoder.stages.0.0.convs.0.conv.weight"
@@ -331,6 +335,7 @@ def test_radnn_rejects_conflicting_encoder_alias(tmp_path: Path) -> None:
         upstream.load_upstream_checkpoint(path)
 
 
+@pytest.mark.host
 def test_radnn_keeps_unambiguous_legacy_layer_alias(tmp_path: Path) -> None:
     path = tmp_path / _CHECKPOINT
     layer = "encoder.stages.0.0.convs.0"
@@ -340,6 +345,7 @@ def test_radnn_keeps_unambiguous_legacy_layer_alias(tmp_path: Path) -> None:
     assert checkpoint.network_weights[alias] is checkpoint.network_weights[key]
 
 
+@pytest.mark.oracle
 def test_explicit_pth_keeps_restricted_torch_loader(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -613,3 +619,31 @@ def test_radnn_checkpoint_resolves_aliases_and_rejects_conflicts_property(
             weights = cast(dict[str, Weight], loaded["network_weights"])
             assert weights[alias] is weights[key]
             np.testing.assert_array_equal(weights[key], main_w)
+
+
+@pytest.mark.host
+def test_radnn_checkpoint_converts_recursion_error_and_rejects_bad_weights_keys(
+    tmp_path: Path,
+) -> None:
+    """Wrap RecursionError as ContractError and reject invalid weight keys/arrays."""
+    from nnunet_mlx.storage.radnn_checkpoint import read_radnn_checkpoint_metadata
+    from nnunet_mlx.storage.weights import convert_state_dict, map_key_and_layout
+
+    save_file = cast(_SaveSafeFile, import_module("safetensors.numpy").save_file)
+    path = tmp_path / _CHECKPOINT
+    nested = b'{"a":' * 12_000 + b"0" + b"}" * 12_000
+    save_file(
+        {_STATE: np.frombuffer(nested, dtype=np.uint8)},
+        path,
+        metadata={"format": json.dumps("nnunetv2-checkpoint"), "format_version": "1"},
+    )
+    with pytest.raises(ContractError, match="cannot read RadNN"):
+        read_radnn_checkpoint_metadata(path)
+
+    weight = np.zeros((1, 1, 3, 3, 3), dtype=np.float32)
+    assert map_key_and_layout("decoder.stages.0.bogus.0.conv.weight", weight) is None
+    assert map_key_and_layout("encoder.stages.².0.convs.0.conv.weight", weight) is None
+    with pytest.raises(ContractError, match="unsupported nnU-Net checkpoint key"):
+        convert_state_dict({"all_modules_extra": np.ones(1, dtype=np.float32)})
+    with pytest.raises(ContractError, match="real values"):
+        convert_state_dict({"decoder.seg_layers.0.bias": np.array([1 + 2j], dtype=np.complex64)})

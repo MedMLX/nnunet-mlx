@@ -96,6 +96,8 @@ class DownloadModel(StrEnum):
     VERSE2019 = "nnunet-verse2019"
     VERSE2020 = "nnunet-verse2020"
     WORD = "nnunet-word"
+    SIAM = "siam"
+    SIAM_V4 = "siam-v4"
 
 
 def download_command(

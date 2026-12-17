@@ -21,7 +21,7 @@ import numpy.typing as npt
 
 from nnunet_mlx.errors import ContractError
 from nnunet_mlx.plans import read_json_object
-from nnunet_mlx.siam_v4.catalog import ModelSpec, check_one_gm
+from nnunet_mlx.siam_v4.catalog import ModelSpec, check_one_gm, regroupable_regions
 from nnunet_mlx.siam_v4.geometry import (
     load_label_nifti_xyz,
     place_label_on_target_grid,
@@ -196,18 +196,19 @@ def regroup_case(
     """
     check_one_gm(requested_regions)
     # Upstream regroup_regions excludes reg_Lesion (binary lesion stays separate).
-    regroupable = [
-        spec
-        for spec in requested_regions
-        if spec.tissue_label is not None and spec.output_subdir != "reg_Lesion"
-    ]
+    regroupable = list(regroupable_regions(requested_regions))
+    if not regroupable:
+        raise ContractError(
+            "regroup_regions=True requires at least one sub-region with a tissue label "
+            "(Lesion stays separate)"
+        )
     table_name = all_lab_table_name(regroupable)
     prefix = all_lab_prefix(regroupable)
     table = load_label_table(table_name)
 
     fn_out = output_basename.removeprefix("pred_")
     merged_path = output_dir / f"{prefix}{fn_out}"
-    if merged_path.exists() and not overwrite:
+    if (merged_path.exists() or merged_path.is_symlink()) and not overwrite:
         raise ContractError(f"regrouped output already exists: {merged_path}")
 
     tissue_xyz, tissue_affine = load_label_nifti_xyz(tissue_seg_path)
@@ -227,7 +228,14 @@ def regroup_case(
         reg_labels = _read_dataset_labels(reg_dataset_json)
         reg_xyz, reg_affine = load_label_nifti_xyz(reg_seg_path)
         on_grid = place_label_on_target_grid(reg_xyz, reg_affine, tissue_shape, tissue_affine)
-        remap_dict = {local_id: table.name_to_label[name] for name, local_id in reg_labels.items()}
+        try:
+            remap_dict = {
+                local_id: table.name_to_label[name] for name, local_id in reg_labels.items()
+            }
+        except KeyError as error:
+            raise ContractError(
+                f"label {error.args[0]!r} in {reg_dataset_json} is missing from {table.table_name}"
+            ) from error
         remapped = _remap_array(on_grid, remap_dict)
         nonzero = remapped != 0
         merged[nonzero] = remapped[nonzero]
@@ -238,12 +246,18 @@ def regroup_case(
         if spec.tissue_label == "GM":
             lobe_prefix = "Lobes_GMAllen_" if spec.region_name == "GM_allen" else "Lobes_GMAssN_"
             candidate_lobe = output_dir / f"{lobe_prefix}{fn_out}"
-            if candidate_lobe.exists() and not overwrite:
+            if (candidate_lobe.exists() or candidate_lobe.is_symlink()) and not overwrite:
                 raise ContractError(f"lobe output already exists: {candidate_lobe}")
-            lobe_remap = {
-                local_id: table.lobe_name_to_value[table.name_to_lobe_name[name]]
-                for name, local_id in reg_labels.items()
-            }
+            try:
+                lobe_remap = {
+                    local_id: table.lobe_name_to_value[table.name_to_lobe_name[name]]
+                    for name, local_id in reg_labels.items()
+                }
+            except KeyError as error:
+                raise ContractError(
+                    f"lobe mapping for label {error.args[0]!r} in {reg_dataset_json} "
+                    f"is missing from {table.table_name}"
+                ) from error
             lobe_arr = _remap_array(on_grid, lobe_remap)
             save_nifti_array(lobe_arr, tissue_affine, candidate_lobe)
             lobe_path = candidate_lobe

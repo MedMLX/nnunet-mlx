@@ -4,10 +4,6 @@ These stubs describe the dependency APIs used by nnunet-mlx.
   and pooling layers, nn/utils.py, and utils.py from the installed pinned
   release. Parameter trees retain their real dictionary/list/tuple containers
   and array leaves. A module's state is the module itself.
-- Blosc2 4.11.0 and lock-pinned 4.14.1: src/blosc2/ndarray.py and src/blosc2/schunk.py from the
-  installed runtime. Integer and slice array reads return NumPy arrays;
-  chunk reads return bytes or strings. The declarations cover this slice
-  interface, rather than Blosc2's expression/query indexing APIs.
 
 MLX already ships its native core stubs. The custom Metal kernel callback
 contract is owned in nnunet_mlx.kernels.types, because the upstream core

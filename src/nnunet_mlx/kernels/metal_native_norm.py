@@ -32,28 +32,28 @@ _ROWS = 256
 
 _SUMS_SOURCE = r"""
     uint index = thread_position_in_grid.x;
-    if (index >= B * P * C) return;
+    if (ulong(index) >= ulong(B) * P * C) return;
     uint c = index % C;
     uint p = (index / C) % P;
     uint b = index / (P * C);
     uint end = min((p + 1) * ROWS, uint(S));
     float offset = INPUT_BIAS ? input_bias[c] : 0.0f;
     if (CENTERED) {
-        float shift = mean[b * C + c];
+        float shift = mean[ulong(b) * C + c];
         float sum = 0.0f;
         float squares = 0.0f;
         for (uint i = p * ROWS; i < end; ++i) {
-            float value = values[(b * S + i) * C + c];
+            float value = values[(ulong(b) * S + i) * C + c];
             float centered = (INPUT_BIAS ? value + offset : value) - shift;
             sum += centered;
             squares = metal::fma(centered, centered, squares);
         }
-        sums[index * 2] = sum;
-        sums[index * 2 + 1] = squares;
+        sums[ulong(index) * 2] = sum;
+        sums[ulong(index) * 2 + 1] = squares;
     } else {
         float sum = 0.0f;
         for (uint i = p * ROWS; i < end; ++i) {
-            float value = values[(b * S + i) * C + c];
+            float value = values[(ulong(b) * S + i) * C + c];
             sum += INPUT_BIAS ? value + offset : value;
         }
         sums[index] = sum;
@@ -62,9 +62,9 @@ _SUMS_SOURCE = r"""
 
 _AFFINE_SOURCE = r"""
     uint i = thread_position_in_grid.x;
-    if (i >= B * S * C) return;
+    if (ulong(i) >= ulong(B) * S * C) return;
     uint c = i % C;
-    uint j = (B == 1) ? c : ((i / (S * C)) * C + c);
+    ulong j = (B == 1) ? ulong(c) : ((ulong(i) / (ulong(S) * C)) * C + c);
     float value = INPUT_BIAS ? values[i] + input_bias[c] : values[i];
     float normalized = metal::fma(value - mean[j], scale[j], bias[c]);
     if (HAS_RESIDUAL) normalized += residual[i];
@@ -74,10 +74,10 @@ _AFFINE_SOURCE = r"""
 _AFFINE4_SOURCE = r"""
     uint i = thread_position_in_grid.x;
     uint c4 = C / 4;
-    if (i >= B * S * c4) return;
+    if (ulong(i) >= ulong(B) * S * c4) return;
     uint cg = i % c4;
     uint c = cg * 4;
-    uint j = (B == 1) ? c : ((i / (S * c4)) * C + c);
+    ulong j = (B == 1) ? ulong(c) : ((ulong(i) / (ulong(S) * c4)) * C + c);
     ulong base = ulong(i) * 4;
     float4 value = float4(values[base], values[base + 1], values[base + 2], values[base + 3]);
     if (INPUT_BIAS) {
@@ -105,7 +105,7 @@ _HEAD_SOURCE = r"""
     uint row = ((lane / 4) & 4) + ((lane / 2) % 4);
     uint col = ((lane / 4) & 2) * 2 + (lane % 2) * 2;
     const uint sample = threadgroup_position_in_grid.z;
-    uint voxel = sample * S + (thread_position_in_grid.x / 32) * 8 + row;
+    ulong voxel = ulong(sample) * S + (thread_position_in_grid.x / 32) * 8 + row;
     constexpr uint blocks = (N + 7) / 8;
     metal::simdgroup_float8x8 acc[blocks];
     for (uint j = 0; j < blocks; ++j) acc[j] = metal::simdgroup_float8x8(0.0f);
@@ -198,6 +198,8 @@ def instance_norm_parameters(
 ) -> tuple[array, array, array]:
     """Compute the corrected mean, affine scale and shift without writing a feature volume."""
     mx, _ = import_mlx()
+    if (values.ndim < 3 or min(values.shape) < 1):
+        raise ContractError("native instance normalization requires non-empty spatial input")
     if values.dtype != mx.float32:
         raise ContractError("native instance normalization requires float32 input")
     sums_kernel = _kernels()[0]
@@ -306,6 +308,8 @@ def instance_norm(
             output_shapes=[(*values.shape[:-1], outputs)], output_dtypes=[mx.float32],
         )[0]
     vectorized = channels % 4 == 0
+    if (values.size // 4 if vectorized else values.size) >= 2**32:
+        raise ContractError("native instance normalization exceeds uint32 grid indexing")
     kernel = affine4_kernel if vectorized else affine_kernel
     out_grid = (values.size // 4 if vectorized else values.size, 1, 1)
     return kernel(

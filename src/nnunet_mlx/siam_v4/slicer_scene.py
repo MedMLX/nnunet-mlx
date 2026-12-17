@@ -184,10 +184,104 @@ def _ref(**roles: str | None) -> str:
 
 def _strip_nii_ext(path: Path) -> str:
     name = path.name
+    lower = name.lower()
     for ext in (".nii.gz", ".nii", ".ctbl", ".mrml"):
-        if name.endswith(ext):
+        if lower.endswith(ext):
             return name[: -len(ext)]
     return name
+
+
+def _files_byte_identical(first: Path, second: Path) -> bool:
+    """Return whether two existing regular files have identical sizes and byte contents."""
+    try:
+        if first.stat().st_size != second.stat().st_size:
+            return False
+        with first.open("rb") as handle_a, second.open("rb") as handle_b:
+            while True:
+                chunk_a = handle_a.read(1 << 20)
+                chunk_b = handle_b.read(1 << 20)
+                if chunk_a != chunk_b:
+                    return False
+                if not chunk_a:
+                    return True
+    except OSError:
+        return False
+
+
+def validate_slicer_scene_destinations(
+    *,
+    image_path: Path,
+    tissue_seg_path: Path,
+    output_dir: Path,
+    expect_regrouped: bool,
+    scene_dir: Path | None = None,
+    overwrite: bool = False,
+) -> tuple[Path, Path, Path | None, Path, Path, bool]:
+    """Validate Slicer scene destinations and determine whether ``scene_image_path`` is reused.
+
+    Returns ``(target_dir, all_region_scene_path, regrouped_scene_path,
+    stale_regroup_scene_path, scene_image_path, reuse_scene_image)``.
+    """
+    target_dir = output_dir / SCENE_DIR_NAME if scene_dir is None else scene_dir
+    name = _strip_nii_ext(tissue_seg_path)
+    all_region_scene_path = target_dir / f"{name}_all_region.mrml"
+    stale_regroup_scene_path = target_dir / f"{name}.mrml"
+    regrouped_scene_path: Path | None = stale_regroup_scene_path if expect_regrouped else None
+    scene_image_path = target_dir / image_path.name
+
+    same_dir_entry = (
+        os.path.realpath(scene_image_path.parent) == os.path.realpath(image_path.parent)
+        and scene_image_path.name == image_path.name
+    )
+    if same_dir_entry and image_path.is_symlink():
+        raise ContractError(
+            f"Slicer scene image destination cannot clobber input symlink: {scene_image_path}"
+        )
+    already_in_scene_dir = same_dir_entry and not image_path.is_symlink()
+    if not already_in_scene_dir and (
+        scene_image_path.resolve() == image_path.resolve()
+        or (
+            scene_image_path.exists()
+            and image_path.exists()
+            and os.path.samefile(scene_image_path, image_path)
+        )
+    ):
+        raise ContractError(
+            f"Slicer scene image destination must differ from input image: {scene_image_path}"
+        )
+
+    reuse_scene_image = already_in_scene_dir
+    if not overwrite:
+        mrml_existing = [
+            path
+            for path in (all_region_scene_path, regrouped_scene_path)
+            if path is not None and (path.exists() or path.is_symlink())
+        ]
+        if mrml_existing:
+            raise ContractError(
+                f"Slicer scene outputs already exist: {mrml_existing[0]}; pass overwrite=True"
+            )
+        if not already_in_scene_dir and (
+            scene_image_path.exists() or scene_image_path.is_symlink()
+        ):
+            if (
+                not scene_image_path.is_symlink()
+                and scene_image_path.is_file()
+                and _files_byte_identical(scene_image_path, image_path)
+            ):
+                reuse_scene_image = True
+            else:
+                raise ContractError(
+                    f"Slicer scene outputs already exist: {scene_image_path}; pass overwrite=True"
+                )
+    return (
+        target_dir,
+        all_region_scene_path,
+        regrouped_scene_path,
+        stale_regroup_scene_path,
+        scene_image_path,
+        reuse_scene_image,
+    )
 
 
 def write_mrml(
@@ -429,7 +523,21 @@ def write_slicer_scenes(
     overwrite: bool = False,
 ) -> SlicerSceneResult:
     """Write 3D Slicer scenes, color tables, lobe groups, and ``open_scene.py``."""
-    target_dir = output_dir / SCENE_DIR_NAME if scene_dir is None else scene_dir
+    (
+        target_dir,
+        all_region_scene_path,
+        regrouped_scene_path,
+        stale_regroup_scene_path,
+        scene_image_path,
+        reuse_scene_image,
+    ) = validate_slicer_scene_destinations(
+        image_path=image_path,
+        tissue_seg_path=tissue_seg_path,
+        output_dir=output_dir,
+        expect_regrouped=regroup_merged_path is not None,
+        scene_dir=scene_dir,
+        overwrite=overwrite,
+    )
     name = _strip_nii_ext(tissue_seg_path)
 
     sorted_region_files = sorted(
@@ -445,32 +553,6 @@ def write_slicer_scenes(
     )
     region_dirs = [f.parent for f in sorted_region_files]
 
-    all_region_scene_path = target_dir / f"{name}_all_region.mrml"
-    stale_regroup_scene_path = target_dir / f"{name}.mrml"
-    regrouped_scene_path: Path | None = (
-        stale_regroup_scene_path if regroup_merged_path is not None else None
-    )
-    scene_image_path = target_dir / image_path.name
-    already_in_scene_dir = (
-        os.path.realpath(scene_image_path.parent) == os.path.realpath(image_path.parent)
-        and scene_image_path.name == image_path.name
-        and not image_path.is_symlink()
-    )
-
-    if not overwrite:
-        guarded = [all_region_scene_path, regrouped_scene_path]
-        if not already_in_scene_dir:
-            guarded.append(scene_image_path)
-        existing = [
-            path
-            for path in guarded
-            if path is not None and (path.exists() or path.is_symlink())
-        ]
-        if existing:
-            raise ContractError(
-                f"Slicer scene outputs already exist: {existing[0]}; pass overwrite=True"
-            )
-
     target_dir.mkdir(parents=True, exist_ok=True)
     if (
         overwrite
@@ -482,7 +564,7 @@ def write_slicer_scenes(
 
     # Copy the background volume into slicer_scene/ so scenes survive temporary DICOM
     # inputs and symlinked cache blobs with extensionless targets.
-    if not already_in_scene_dir:
+    if not reuse_scene_image:
         write_atomic(
             scene_image_path,
             lambda staged, src=image_path: shutil.copyfile(src, staged),

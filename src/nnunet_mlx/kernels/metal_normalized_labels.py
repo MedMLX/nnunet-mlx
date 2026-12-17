@@ -16,6 +16,7 @@ INVALID_LABEL = 65535
 _ROW_VOXELS = 32768
 
 _SOURCE = r"""
+uint N = dims[0];
 uint voxel = thread_position_in_grid.x / 32 + thread_position_in_grid.y * ROW_VOXELS;
 uint lane = thread_index_in_simdgroup;
 if (voxel >= N) return;
@@ -46,7 +47,7 @@ def _kernel() -> MetalKernel:
 
     return cast("MetalKernel", mx.fast.metal_kernel(
         name="nnunet_mlx_normalized_labels",
-        input_names=["logits", "normalizer"],
+        input_names=["logits", "normalizer", "dims"],
         output_names=["labels"],
         source=_SOURCE,
         compile_options={"math_mode": "safe"},
@@ -84,8 +85,8 @@ def normalized_labels(
     row_threads = ((row_voxels + 3) // 4) * 128
     rows = (voxels + _ROW_VOXELS - 1) // _ROW_VOXELS
     return _kernel()(
-        inputs=[logits, normalizer],
-        template=[("N", voxels), ("C", classes), ("ROUND_HALF", round_to_float16),
+        inputs=[logits, normalizer, mx.array([voxels], dtype=mx.uint32)],
+        template=[("C", classes), ("ROUND_HALF", round_to_float16),
                   ("ROW_VOXELS", _ROW_VOXELS)],
         grid=(row_threads, rows, 1),
         threadgroup=(128, 1, 1),

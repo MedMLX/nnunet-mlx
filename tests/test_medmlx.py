@@ -20,7 +20,7 @@ from weakref import ReferenceType, ref
 import numpy as np
 import numpy.typing as npt
 import pytest
-from medmlx_core.errors import InvalidInputError
+from medmlx_core.errors import AssetNotReadyError, InvalidInputError, ModelExecutionError
 from medmlx_core.outputs import validate_outputs
 from medmlx_core.testing import MaskFixture, assert_provider_outputs
 from nnunet_reference.fixture_types import RunnerFixture, UpstreamRecording
@@ -234,6 +234,7 @@ def test_named_cohort_matches_individual_segmentation(
     assert result["details"]["step_fraction"] == reference["details"]["step_fraction"]
 
 
+@pytest.mark.host
 def test_liver_memory_estimate_depends_on_tile_precision_and_image_extent() -> None:
     arguments: dict[str, object] = {"patch_size": 64, "precision": "fast-fp32",
                                     "weights_path": None, "use_mirroring": False}
@@ -259,6 +260,7 @@ def test_liver_memory_estimate_depends_on_tile_precision_and_image_extent() -> N
     assert predict() is None
 
 
+@pytest.mark.metal
 def test_liver_runner_writes_label_map_on_the_input_grid(
     tmp_path: Path,
     case: tuple[Path, Path],
@@ -355,6 +357,7 @@ def test_serial_folder_releases_outputs_before_next_case(
         check(case_count, probabilities)
 
 
+@pytest.mark.metal
 def test_runner_mask_only_overwrite_removes_previous_probabilities(
     case: tuple[Path, Path], tmp_path: Path,
 ) -> None:
@@ -370,6 +373,7 @@ def test_runner_mask_only_overwrite_removes_previous_probabilities(
     assert not (output / "probabilities.pkl").exists()
 
 
+@pytest.mark.metal
 def test_runner_does_not_clobber_destination_created_during_prediction(
     case: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -394,6 +398,33 @@ def test_runner_does_not_clobber_destination_created_during_prediction(
     assert target.read_bytes() == b"concurrent writer"
 
 
+@pytest.mark.metal
+def test_logits_preserve_concurrent_writer(
+    case: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A logits file can appear after admission and before the write."""
+    import os
+
+    from nnunet_mlx.errors import ContractError
+
+    folder, source = case
+    bundle = load_model_bundle(folder, configuration="3d_fullres", folds=(0,))
+    predictor = ModelFolderPredictor(bundle, compile_models=False)
+    logits = tmp_path / "logits.raw"
+    link = os.link
+
+    def raced(staged: Path, destination: Path) -> None:
+        if destination == logits:
+            logits.write_bytes(b"other writer")
+        link(staged, destination)
+
+    monkeypatch.setattr(os, "link", raced)
+    with pytest.raises(ContractError, match="logits destination already exists"):
+        predictor.predict_case([source], tmp_path / "mask", logits_file=logits, overwrite=False)
+    assert logits.read_bytes() == b"other writer"
+
+
+@pytest.mark.metal
 def test_direct_predictor_rejects_segmentation_input_alias(case: tuple[Path, Path]) -> None:
     """An explicit overwrite cannot replace the image with its own segmentation."""
     from nnunet_mlx.errors import ContractError
@@ -407,6 +438,7 @@ def test_direct_predictor_rejects_segmentation_input_alias(case: tuple[Path, Pat
     assert source.read_bytes() == before
 
 
+@pytest.mark.metal
 def test_host_restoration_policy_avoids_full_device_logits(
     case: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -434,6 +466,7 @@ def test_host_restoration_policy_avoids_full_device_logits(
     assert nib.load(result.files.segmentation).shape == nib.load(source).shape
 
 
+@pytest.mark.metal
 @pytest.mark.parametrize("save_probabilities", [False, True])
 @pytest.mark.parametrize("preprocessing_processes", [0, 2])
 def test_folder_workers_allow_cases_that_fit_the_total_budget(
@@ -772,6 +805,7 @@ def siam_model(
                              source_profile=SIAM_SOURCE_PROFILE)
 
 
+@pytest.mark.metal
 def test_siam_runner_predicts_in_canonical_order_and_restores_the_input_grid(
     tmp_path: Path,
     siam_model: Path,
@@ -825,6 +859,7 @@ def test_siam_runner_predicts_in_canonical_order_and_restores_the_input_grid(
             np.testing.assert_array_equal(np.asarray(actual.dataobj), np.asarray(reference.dataobj))
 
 
+@pytest.mark.metal
 def test_siam_runner_forwards_precision_and_rejects_unknown_value(
     tmp_path: Path,
     siam_model: Path,
@@ -881,6 +916,7 @@ def test_siam_runner_forwards_precision_and_rejects_unknown_value(
     assert np.array_equal(restored.dataobj, nib.load(pil_expected["outputs"]["mask"]).dataobj)
 
 
+@pytest.mark.metal
 @pytest.mark.parametrize("overwrite", [False, True])
 @pytest.mark.parametrize("existing", ["file", "symlink", "hardlink", "dangling-symlink"])
 def test_siam_replaces_only_the_output_directory_entry(
@@ -931,6 +967,7 @@ def test_siam_replaces_only_the_output_directory_entry(
     assert sorted(path.name for path in output.iterdir()) == expected_names
 
 
+@pytest.mark.metal
 def test_cli_predict_computes_what_the_runner_computes(
     tmp_path: Path,
     case: tuple[Path, Path],
@@ -951,6 +988,7 @@ def test_cli_predict_computes_what_the_runner_computes(
     assert np.array_equal(labels, nib.load(result["outputs"]["mask"]).dataobj)
 
 @pytest.mark.oracle
+@pytest.mark.metal
 @pytest.mark.parametrize("name", ["default", "no_mirroring", "fold_1"])
 def test_run_matches_recorded_upstream_segmentation(
     tmp_path: Path,
@@ -991,6 +1029,7 @@ def test_run_matches_recorded_upstream_segmentation(
 
 
 @pytest.mark.oracle
+@pytest.mark.metal
 @pytest.mark.parametrize("fold", [0, 1])
 def test_network_matches_recorded_upstream_logits(
     upstream_runner_recording: UpstreamRecording,
@@ -1022,6 +1061,7 @@ def test_network_matches_recorded_upstream_logits(
     )
 
 
+@pytest.mark.metal
 def test_folder_runner_and_cohort_handle_single_and_multichannel_inputs(
     tmp_path: Path,
     case: tuple[Path, Path],
@@ -1059,6 +1099,7 @@ def test_folder_runner_and_cohort_handle_single_and_multichannel_inputs(
         )
 
 
+@pytest.mark.metal
 @pytest.mark.parametrize(
     ("installed", "accepted"),
     [
@@ -1118,6 +1159,7 @@ def test_mlx_version_range_enforced_in_readiness_and_runtime(
     assert completed.returncode == 0, completed.stderr
 
 
+@pytest.mark.host
 def test_readiness_reports_missing_mlx(monkeypatch: pytest.MonkeyPatch) -> None:
     """readiness() reports a missing mlx package without importing MLX."""
 
@@ -1130,3 +1172,154 @@ def test_readiness_reports_missing_mlx(monkeypatch: pytest.MonkeyPatch) -> None:
     assert isinstance(status["reason"], str)
     assert "none" in status["reason"]
     assert ">=0.32.5,<0.33" in status["reason"]
+
+
+@pytest.mark.host
+def test_runner_accepts_uppercase_nifti_suffixes(tmp_path: Path) -> None:
+    """Uppercase .NII and .NII.GZ pass NIfTI input validation before loading weights."""
+    missing_weights = tmp_path / "missing_weights"
+    for suffix in (".NII", ".NII.GZ"):
+        scan = tmp_path / f"CASE{suffix}"
+        scan.write_bytes(b"placeholder")
+        with pytest.raises(AssetNotReadyError, match="does not exist"):
+            medmlx.run(
+                weights_path=missing_weights,
+                image_paths=[scan],
+                output_dir=tmp_path / f"out_{suffix.strip('.')}",
+            )
+    bad = tmp_path / "CASE.TXT"
+    bad.write_bytes(b"placeholder")
+    with pytest.raises(InvalidInputError, match=r"must be a NIfTI image"):
+        medmlx.run(
+            weights_path=missing_weights,
+            image_paths=[bad],
+            output_dir=tmp_path / "out_bad",
+        )
+
+
+@pytest.mark.host
+def test_siam_rejects_source_fp32_and_bad_nifti_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject source-fp32 upfront and report corrupt/singular NIfTI inputs as InvalidInputError."""
+
+    def unexpected_weights(*_args: object, **_kwargs: object) -> Path:
+        raise AssertionError("resolved weights before validating request/input")
+
+    monkeypatch.setattr(siam, "model_folder", unexpected_weights)
+    with pytest.raises(InvalidInputError, match="unsupported precision"):
+        siam.load_model(precision="source-fp32")
+
+    valid = tmp_path / "valid.nii.gz"
+    nib.save(nib.Nifti1Image(np.zeros((4, 4, 4), dtype=np.float32), INPUT_AFFINE), valid)
+    with pytest.raises(InvalidInputError, match="unsupported precision"):
+        siam.run(image_path=valid, output_dir=tmp_path / "out_fp32", precision="source-fp32")
+
+    corrupt = tmp_path / "corrupt.nii.gz"
+    corrupt.write_bytes(b"not-a-nifti")
+    with pytest.raises(InvalidInputError, match="Cannot read NIfTI"):
+        siam.run(image_path=corrupt, output_dir=tmp_path / "out_corrupt")
+
+    singular_affine = np.array(
+        [[1.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
+    )
+    singular = tmp_path / "singular.nii.gz"
+    nib.save(nib.Nifti1Image(np.zeros((4, 4, 4), dtype=np.float32), singular_affine), singular)
+    with pytest.raises(InvalidInputError, match="singular"):
+        siam.run(image_path=singular, output_dir=tmp_path / "out_singular")
+
+
+@pytest.mark.host
+def test_medmlx_validates_checkpoint_name_file_ending_and_predictor_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Validate checkpoint_name, validate NIfTI file_ending early, and map predictor errors."""
+    from types import SimpleNamespace
+
+    from nnunet_mlx.errors import ContractError
+
+    nii = tmp_path / "case.nii.gz"
+    nii.write_bytes(b"placeholder")
+
+    def fail_weights() -> Path:
+        raise AssertionError("resolved weights_path before validating checkpoint_name")
+
+    for index, bad_ckpt in enumerate(("", "sub/ckpt", "sub\\ckpt", ".", "..")):
+        with pytest.raises(InvalidInputError, match="checkpoint_name"):
+            medmlx.segment_case(
+                weights_path=fail_weights,
+                image_paths=[nii],
+                output_dir=tmp_path / f"seg_{index}",
+                checkpoint_name=bad_ckpt,
+            )
+        with pytest.raises(InvalidInputError, match="checkpoint_name"):
+            medmlx.load_model(weights_path=fail_weights, checkpoint_name=bad_ckpt)
+
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    (model_dir / "plans.json").write_text("{}", encoding="utf-8")
+    (model_dir / "dataset.json").write_text(
+        json.dumps({"labels": {"background": 0, "lesion": 1}, "file_ending": ".mha"}),
+        encoding="utf-8",
+    )
+
+    def fail_bundle(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("loaded bundle before validating dataset file_ending")
+
+    monkeypatch.setattr("nnunet_mlx.model.folder.load_model_bundle", fail_bundle)
+    with pytest.raises(AssetNotReadyError, match="NIfTI"):
+        medmlx.load_model(weights_path=model_dir)
+
+    (model_dir / "dataset.json").write_text(
+        json.dumps({"labels": {"background": 0, "lesion": 1}, "file_ending": ".NII.GZ"}),
+        encoding="utf-8",
+    )
+    def fake_folds(*_args: object, **_kwargs: object) -> tuple[int, ...]:
+        return (0,)
+
+    def fake_config(*_args: object, **_kwargs: object) -> str:
+        return "3d_fullres"
+
+    def fake_bundle(*_args: object, **_kwargs: object) -> object:
+        return object()
+
+    def fake_runtime_info() -> dict[str, object]:
+        return {}
+
+    def fake_import_mlx() -> tuple[SimpleNamespace, None]:
+        return SimpleNamespace(reset_peak_memory=lambda: None), None
+
+    monkeypatch.setattr("nnunet_mlx.model.folder.auto_detect_folds", fake_folds)
+    monkeypatch.setattr("nnunet_mlx.model.folder.detect_configuration", fake_config)
+    monkeypatch.setattr("nnunet_mlx.model.folder.load_model_bundle", fake_bundle)
+    monkeypatch.setattr("nnunet_mlx.runtime.runtime_info", fake_runtime_info)
+    monkeypatch.setattr("nnunet_mlx.runtime.import_mlx", fake_import_mlx)
+
+    def broken_predictor(*_args: object, **_kwargs: object) -> object:
+        raise ContractError("predictor exploded")
+
+    monkeypatch.setattr("nnunet_mlx.prediction.pipeline.ModelFolderPredictor", broken_predictor)
+    with pytest.raises(ModelExecutionError, match="predictor exploded"):
+        medmlx.load_model(weights_path=model_dir)
+
+
+@pytest.mark.metal
+def test_loaded_model_scopes_source_signature_to_selected_folds(
+    case: tuple[Path, Path], tmp_path: Path,
+) -> None:
+    """Edits to unselected folds do not invalidate a loaded single-fold NnUNetModel."""
+    folder, source = case
+    prepared = medmlx.load_model(weights_path=str(folder), folds=[0])
+    try:
+        unselected = folder / "fold_1" / "checkpoint_final" / "weights.safetensors"
+        assert unselected.is_file()
+        unselected.write_bytes(b"unselected-fold-edit")
+        ok = prepared.run(image_paths=[str(source)], output_dir=str(tmp_path / "selected_ok"))
+        assert Path(ok["outputs"]["mask"]).is_file()
+
+        selected = folder / "fold_0" / "checkpoint_final" / "weights.safetensors"
+        selected.touch()
+        with pytest.raises(AssetNotReadyError, match="changed"):
+            prepared.run(image_paths=[str(source)], output_dir=str(tmp_path / "selected_stale"))
+    finally:
+        prepared.close()

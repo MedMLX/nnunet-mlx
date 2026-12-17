@@ -190,8 +190,6 @@ def validate_segmentation_geometry(
     reader = resolve_image_reader(reader_name)
     if reader in ("SimpleITKIO", "SimpleITKIOWithReorient"):
         spacing, _, _ = _sitk_spatial_geometry(properties)
-        if any(value <= 0 for value in spacing):
-            raise ContractError("SimpleITK spacing must contain positive numbers")
         if reader == "SimpleITKIOWithReorient":
             _sitk_original_orientation(properties)
         if len(spacing) == 2 and shape[0] != 1:
@@ -217,14 +215,6 @@ def validate_segmentation_geometry(
         affine_spacing = tuple(float(value) for value in norms[::-1])
         if not _same_geometry(affine_spacing, expected_spacing):
             raise ContractError("segmentation has different spacing")
-
-
-def validate_segmentation_export(
-    reader_name: str, segmentation: HostArray, properties: Mapping[str, object],
-) -> None:
-    """Validate segmentation labels and geometry metadata in memory before write."""
-    validate_segmentation_geometry(reader_name, segmentation.shape, properties)
-    _output_labels(segmentation)
 
 
 def _read_voxels(
@@ -283,10 +273,10 @@ def write_segmentation(
     target = Path(output_file)
     sidecar = image_reader_output_sidecar(reader, target)
     outputs = (target,) if sidecar is None else (target, sidecar)
-    existing = [path for path in outputs if path.exists()]
+    existing = [path for path in outputs if path.exists() or path.is_symlink()]
     if existing and not overwrite:
         raise ContractError(f"segmentation output already exists: {existing}")
-    if any(path.exists() and not path.is_file() for path in outputs):
+    if any((path.exists() or path.is_symlink()) and not path.is_file() for path in outputs):
         raise ContractError("segmentation output path is not a file")
     if reader in ("SimpleITKIO", "SimpleITKIOWithReorient"):
         _write_sitk_segmentation(
@@ -338,7 +328,17 @@ def _read_sitk_images(
             if sitk is None:
                 sitk = import_module("SimpleITK")
             image = sitk.ReadImage(str(path))
+            if image.GetNumberOfComponentsPerPixel() != 1:
+                raise ContractError(
+                    f"SimpleITK input {path.name} must be scalar, "
+                    f"got {image.GetNumberOfComponentsPerPixel()} components per pixel"
+                )
             if reorient:
+                if image.GetDimension() != 3:
+                    raise ContractError(
+                        f"SimpleITKIOWithReorient requires 3-D inputs, "
+                        f"got {image.GetDimension()}-D"
+                    )
                 original_orientations.append(
                     str(
                         sitk.DICOMOrientImageFilter_GetOrientationFromDirectionCosines(
@@ -538,7 +538,11 @@ def _read_tiff_array(path: Path) -> HostArray:
 def _tiff_image_spacing_path(path: Path) -> Path:
     """Derive the shared spacing JSON path from a four-digit modality filename."""
     stem = path.stem
-    if len(stem) < 5 or stem[-5] != "_" or not stem[-4:].isdigit():
+    if (
+        len(stem) < 6
+        or stem[-5] != "_"
+        or not (stem[-4:].isascii() and stem[-4:].isdecimal())
+    ):
         raise ContractError(
             f"TIFF modality {path.name} must end in a four-digit channel suffix"
         )
@@ -772,18 +776,18 @@ def _try_read_sitk_nifti_fast(
     qform_code = int(header["qform_code"])
     sform_code = int(header["sform_code"])
     affine: npt.NDArray[np.float64] | None
-    if qform_code > 0:
-        qform = np.asarray(header.get_qform(coded=False), dtype=np.float64)
-        if sform_code > 0 and not np.allclose(
-            qform[:3, :] * scale,
-            np.asarray(header.get_sform(coded=False), dtype=np.float64)[:3, :] * scale,
-            rtol=1e-4,
-            atol=1e-4,
+    if sform_code > 0:
+        sform = np.asarray(header.get_sform(coded=False), dtype=np.float64)
+        if qform_code > 0 and not np.allclose(
+            sform[:3, :] * scale,
+            np.asarray(header.get_qform(coded=False), dtype=np.float64)[:3, :] * scale,
+            rtol=0.0,
+            atol=1e-6,
         ):
             return None
-        affine = qform
-    elif sform_code > 0:
-        affine = np.asarray(header.get_sform(coded=False), dtype=np.float64)
+        affine = sform
+    elif qform_code > 0:
+        affine = np.asarray(header.get_qform(coded=False), dtype=np.float64)
     else:
         affine = None
     if affine is not None:
@@ -791,7 +795,7 @@ def _try_read_sitk_nifti_fast(
             return None
         lps = np.diag((-1.0, -1.0, 1.0)) @ affine[:3, :3] * scale
         zooms = np.linalg.norm(lps, axis=0)
-        if np.any(zooms <= 0) or not np.allclose(zooms, pixdim, rtol=1e-4, atol=1e-5):
+        if np.any(zooms <= 0) or not np.allclose(zooms, pixdim, rtol=0.0, atol=1e-6):
             return None
         rot = lps / zooms[None, :]
         if not np.allclose(rot.T @ rot, np.eye(3), rtol=0.0, atol=1e-4):
@@ -1037,7 +1041,7 @@ def _sitk_spatial_geometry(
     and must not couple modalities to spatial axes.
     """
     geometry = _mapping(properties.get("sitk_stuff"), name="sitk_stuff")
-    spacing = _float_tuple(geometry.get("spacing"), name="SimpleITK spacing")
+    spacing = _positive_float_tuple(geometry.get("spacing"), name="SimpleITK spacing")
     origin = _float_tuple(geometry.get("origin"), name="SimpleITK origin")
     direction = _float_tuple(geometry.get("direction"), name="SimpleITK direction")
     dimensions = len(spacing)

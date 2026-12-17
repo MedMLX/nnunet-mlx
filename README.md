@@ -7,7 +7,7 @@ Train and run nnU-Net models for 3D medical image segmentation.
 [![PyPI](https://img.shields.io/pypi/v/nnunet-mlx)](https://pypi.org/project/nnunet-mlx/)
 [![Python](https://img.shields.io/pypi/pyversions/nnunet-mlx)](https://pypi.org/project/nnunet-mlx/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/nnunet-mlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/nnunet-mlx/blob/v0.12.0/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0_%26_MIT-blue)](https://github.com/MedMLX/nnunet-mlx/blob/v0.12.0/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/nnunet-liver-mlx)
 [![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
@@ -42,7 +42,7 @@ Train and run nnU-Net models for 3D medical image segmentation.
 | `siam` | 2.83 GB | 8.7 GB | full-head T1 MRI, five folds (40 tiles) |
 | `siam-v4` | 0.4–20.4 GB (selective) | 9.9 GB | 192×192×160 T1 MRI, one fold, 0.5 mm `Head_P2` stage |
 
-[All 82 models with their memory](https://github.com/MedMLX/nnunet-mlx/blob/main/docs/models.md)
+[All 82 hosted models with their memory](https://github.com/MedMLX/nnunet-mlx/blob/main/docs/models.md) (83 named runners including `mrsegmentator`, plus the `nnunet` folder runner for 84 entry points total).
 
 ## Install
 
@@ -178,9 +178,9 @@ nnunet-mlx predict -i imagesTs -o predictions -d 3 -c 3d_fullres
   checkpoint changes.
 - **Model selection:** `-m` takes a trained model folder instead of `-d`/`-c`/`-tr`/`-p`.
 - **Other options:** `-f`, `-chk`, `-step_size`, `--disable_tta`, `--save_probabilities`,
-  `--continue_prediction`, `-npp`, `-nps`, `-prev_stage_predictions`, `-num_parts` and
-  `-part_id`.
-- **Device options** don't apply: everything runs on Metal.
+  `--continue_prediction`, `-npp`, `-nps`, `-prev_stage_predictions`, `-num_parts`,
+  `-part_id`, `--max-inflight-bytes`, and `--json`.
+- **Device execution:** inference runs on Metal.
 
 To keep a converted folder, for sharing or for the Python API:
 
@@ -188,10 +188,11 @@ To keep a converted folder, for sharing or for the Python API:
 nnunet-mlx convert nnUNet_results/Dataset003_Liver/nnUNetTrainer__nnUNetPlans__3d_fullres mlx-model
 ```
 
-Conversion supports `nnUNetTrainer` and the 56 nnU-Net 2.8.1 trainer variants that build
-the network from the plans (epoch counts, losses, optimizers, augmentation,
-`NoMirroring`), and plans from before nnU-Net 2.4. Trainers that build their own
-network, such as `nnUNetTrainerBN`, Primus or custom ones, are rejected.
+Conversion supports `nnUNetTrainer` and the 67 nnU-Net 2.8.1 trainer variants
+(68 trainers total) that build the network from the plans (epoch counts, losses,
+optimizers, augmentation, `NoMirroring`), and plans from before nnU-Net 2.4. Trainers
+that build their own network, such as `nnUNetTrainerBN`, Primus or custom ones, are
+rejected.
 
 ### Other model folders
 
@@ -237,7 +238,9 @@ Pass one `--input` per modality in channel order. Without
 | `ensemble` | Averages saved probabilities from several prediction folders |
 | `apply-postprocessing` | Applies a released `postprocessing.pkl`, as `nnUNetv2_apply_postprocessing` does |
 
-Every command takes `--help`, and `--json` prints machine-readable results.
+Every command takes `--help`. `download`, `convert`, `predict`, `runtime info`, and the
+`model` commands take `--json` for machine-readable results (`prepare-training` and `train`
+do not).
 
 ### Python API
 
@@ -257,10 +260,11 @@ and in-memory prediction.
 
 ### Security
 
-Weights load from safetensors, never PyTorch `.pth` checkpoints, and nnU-Net `.pkl`
-sidecars go through a restricted loader. Those checks cover structure, not provenance:
-use model folders and probability files only from producers you trust. Report
-vulnerabilities through the
+Inference loads weights from safetensors, never PyTorch `.pth` checkpoints. Conversion
+(`nnunet-mlx convert` and `nnunet-mlx predict` with `[convert]`) reads `.pth` checkpoints
+through restricted `torch.load(weights_only=True)`. nnU-Net `.pkl` sidecars go through a
+restricted loader. Those checks cover structure, not provenance: use model folders and
+probability files only from producers you trust. Report vulnerabilities through the
 [MedMLX private reporting form](https://github.com/MedMLX/medmlx/security/advisories/new),
 not a public issue.
 
@@ -283,4 +287,4 @@ medmlx describe nnunet-liver
 
 ## License
 
-[Apache-2.0](https://github.com/MedMLX/nnunet-mlx/blob/v0.12.0/LICENSE). See [third-party notices](https://github.com/MedMLX/nnunet-mlx/blob/v0.12.0/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms.
+[Apache-2.0](https://github.com/MedMLX/nnunet-mlx/blob/v0.12.0/LICENSE) and [MIT](https://github.com/MedMLX/nnunet-mlx/blob/v0.12.0/THIRD_PARTY_NOTICES.md#full-license-mlx-license) (derived Metal kernels). See [third-party notices](https://github.com/MedMLX/nnunet-mlx/blob/v0.12.0/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms.

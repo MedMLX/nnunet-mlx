@@ -23,7 +23,7 @@ _FoldOption = Annotated[
     typer.Option(
         "--fold",
         help="Fold number or 'all' for fold_all; repeat for an ensemble. "
-        "Omit to detect numeric folds.",
+        "Omit to detect numeric folds, or 'all' when only fold_all exists.",
     ),
 ]
 _CheckpointOption = Annotated[

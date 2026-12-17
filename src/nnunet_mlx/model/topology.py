@@ -26,6 +26,29 @@ from nnunet_mlx.errors import ContractError
 
 SpatialShape = tuple[int, ...]
 
+_COMMON_ARCH_KWARGS = frozenset({
+    "n_stages",
+    "features_per_stage",
+    "conv_op",
+    "kernel_sizes",
+    "strides",
+    "n_conv_per_stage_decoder",
+    "conv_bias",
+    "norm_op",
+    "norm_op_kwargs",
+    "dropout_op",
+    "dropout_op_kwargs",
+    "nonlin",
+    "nonlin_kwargs",
+})
+_PLAIN_ARCH_KWARGS = _COMMON_ARCH_KWARGS | {"n_conv_per_stage", "nonlin_first"}
+_RESIDUAL_ARCH_KWARGS = _COMMON_ARCH_KWARGS | {
+    "n_blocks_per_stage",
+    "block",
+    "bottleneck_channels",
+    "stem_channels",
+}
+
 
 def _positive_int(value: object, *, name: str) -> int:
     """Require a positive integer, excluding booleans."""
@@ -130,7 +153,11 @@ def _validate_architecture_semantics(kwargs: Mapping[str, object]) -> None:
 
 
 def _architecture_kwargs(
-    plans: Mapping[str, object], configuration: str, class_suffix: str,
+    plans: Mapping[str, object],
+    configuration: str,
+    class_suffix: str,
+    *,
+    allowed_kwargs: frozenset[str],
 ) -> tuple[dict[str, object], tuple[SpatialShape, ...]]:
     """Read the resolved configuration and validate its shared layer operations."""
     configurations = _mapping(plans.get("configurations"), name="configurations")
@@ -143,6 +170,11 @@ def _architecture_kwargs(
     if not isinstance(class_name, str) or not class_name.endswith(class_suffix):
         raise ContractError(f"unsupported nnU-Net architecture {class_name!r}")
     kwargs = _mapping(architecture.get("arch_kwargs"), name="arch_kwargs")
+    unknown = kwargs.keys() - allowed_kwargs
+    if unknown:
+        raise ContractError(
+            f"unsupported {class_suffix.lstrip('.')} arch_kwargs: {', '.join(sorted(unknown))}"
+        )
     _validate_architecture_semantics(kwargs)
     kernels = _spatial_rows(kwargs.get("kernel_sizes"), name="kernel_sizes")
     _validate_architecture_ops(kwargs, spatial_dims=len(kernels[0]))
@@ -200,7 +232,9 @@ class PlainConvUNetSpec:
         Raises:
             ContractError: If the architecture class, ops or options are unsupported.
         """
-        kwargs, kernel_sizes = _architecture_kwargs(plans, configuration, ".PlainConvUNet")
+        kwargs, kernel_sizes = _architecture_kwargs(
+            plans, configuration, ".PlainConvUNet", allowed_kwargs=_PLAIN_ARCH_KWARGS,
+        )
         norm = _mapping(kwargs.get("norm_op_kwargs", {}), name="norm_op_kwargs")
         nonlin = _mapping(kwargs.get("nonlin_kwargs", {}), name="nonlin_kwargs")
         return cls(
@@ -252,15 +286,15 @@ class ResidualEncoderUNetSpec:
     def __post_init__(self) -> None:
         """Validate residual stage lengths, spatial dimensions and parameters."""
         _validate_topology(self, self.encoder_blocks, "ResidualEncoderUNet", "residual encoder")
-        if self.stem_channels is not None and self.stem_channels < 1:
-            raise ContractError("stem channels must be positive")
+        if self.stem_channels is not None:
+            _positive_int(self.stem_channels, name="stem channels")
         if self.bottleneck_channels is not None:
             if len(self.bottleneck_channels) != len(self.features):
                 raise ContractError(
                     "bottleneck channels must have one entry per encoder stage"
                 )
-            if any(channels < 1 for channels in self.bottleneck_channels):
-                raise ContractError("bottleneck channels must be positive")
+            for channels in self.bottleneck_channels:
+                _positive_int(channels, name="bottleneck channels")
 
     @property
     def spatial_dims(self) -> int:
@@ -289,7 +323,9 @@ class ResidualEncoderUNetSpec:
             ContractError: If the architecture class, block type, ops or options are
                 unsupported.
         """
-        kwargs, kernel_sizes = _architecture_kwargs(plans, configuration, ".ResidualEncoderUNet")
+        kwargs, kernel_sizes = _architecture_kwargs(
+            plans, configuration, ".ResidualEncoderUNet", allowed_kwargs=_RESIDUAL_ARCH_KWARGS,
+        )
         features = _positive_ints(kwargs.get("features_per_stage"), name="features")
         block = kwargs.get("block")
         raw_bottlenecks = kwargs.get("bottleneck_channels")
@@ -350,7 +386,12 @@ def _validate_topology(
 ) -> None:
     """Validate the shared spatial, stage-count and arithmetic contracts."""
     stages = len(spec.features)
-    if spec.input_channels < 1 or spec.num_classes < 1:
+    if (
+        isinstance(spec.input_channels, bool)
+        or spec.input_channels < 1
+        or isinstance(spec.num_classes, bool)
+        or spec.num_classes < 1
+    ):
         raise ContractError(f"{class_name} needs input channels and at least one output")
     if stages < 2:
         raise ContractError(f"{class_name} needs at least two stages")
@@ -361,9 +402,23 @@ def _validate_topology(
     dimensions = {len(row) for row in (*spec.kernel_sizes, *spec.strides)}
     if len(dimensions) != 1 or next(iter(dimensions)) not in (2, 3):
         raise ContractError(f"{class_name} requires consistent 2-D or 3-D spatial rows")
+    for field_name, values in (
+        ("features", spec.features),
+        (encoder_name, encoder_counts),
+        ("decoder_convs", spec.decoder_convs),
+    ):
+        for value in values:
+            _positive_int(value, name=field_name)
+    for row in spec.strides:
+        for value in row:
+            _positive_int(value, name="strides")
     _number(spec.norm_eps, name="norm eps")
     _number(spec.leaky_slope, name="leaky slope")
-    if any(value < 1 or value % 2 == 0 for row in spec.kernel_sizes for value in row):
+    if any(
+        isinstance(value, bool) or value < 1 or value % 2 == 0
+        for row in spec.kernel_sizes
+        for value in row
+    ):
         raise ContractError("only positive odd convolution kernels are supported")
     if spec.norm_eps <= 0:
         raise ContractError("normalization epsilon must be positive")

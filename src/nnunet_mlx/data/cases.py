@@ -31,12 +31,19 @@ def discover_input_cases(input_folder: str | Path, file_ending: str) -> tuple[Ra
     folder = Path(input_folder)
     if not folder.is_dir():
         raise ContractError(f"prediction input folder does not exist: {folder}")
+    if not file_ending:
+        raise ContractError("prediction input file_ending must not be empty")
+    suffix = file_ending.casefold()
     grouped: dict[str, dict[int, Path]] = {}
     for path in sorted(folder.iterdir()):
-        if not path.is_file() or not path.name.endswith(file_ending):
+        if not path.is_file() or not path.name.casefold().endswith(suffix):
             continue
         stem = path.name[: -len(file_ending)]
-        if len(stem) < 6 or stem[-5] != "_" or not stem[-4:].isdigit():
+        if (
+            len(stem) < 6
+            or stem[-5] != "_"
+            or not (stem[-4:].isascii() and stem[-4:].isdecimal())
+        ):
             raise ContractError(f"prediction input {path.name!r} lacks a four-digit channel suffix")
         identifier = stem[:-5]
         channel = int(stem[-4:])

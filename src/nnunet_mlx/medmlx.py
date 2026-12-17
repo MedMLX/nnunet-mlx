@@ -119,6 +119,30 @@ def readiness() -> dict[str, object]:
     return {"ready": True, "reason": None, "setup_hint": None}
 
 
+def _validate_checkpoint_name(checkpoint_name: object) -> str:
+    """Reject empty strings, path separators, NUL bytes, and relative directory components."""
+    if (
+        not isinstance(checkpoint_name, str)
+        or not checkpoint_name
+        or checkpoint_name in {".", ".."}
+        or "/" in checkpoint_name
+        or "\\" in checkpoint_name
+        or "\x00" in checkpoint_name
+    ):
+        raise ContractError("checkpoint_name must name a checkpoint directory or file")
+    return checkpoint_name
+
+
+def _validate_nifti_file_ending(dataset_json: Mapping[str, object]) -> str:
+    """Require a NIfTI dataset ``file_ending`` (case-insensitive) and return it verbatim."""
+    file_ending = dataset_json.get("file_ending")
+    if not isinstance(file_ending, str) or file_ending.casefold() not in NIFTI_ENDINGS:
+        raise ContractError(
+            f"MedMLX nnU-Net runs write NIfTI; dataset.json file_ending is {file_ending!r}"
+        )
+    return file_ending
+
+
 def _check_preparation(
     folds: Sequence[int | str] | None, source_profile: str | None, precision: str,
     step_fraction: object, use_mirroring: object,
@@ -178,7 +202,7 @@ def check_request(
         for image in images:
             if not image.is_file():
                 raise ContractError(f"Missing input image: {image}")
-            if not image.name.endswith(NIFTI_ENDINGS):
+            if not image.name.lower().endswith(NIFTI_ENDINGS):
                 raise ContractError(
                     f"nnU-Net input must be a NIfTI image (.nii or .nii.gz): {image}"
                 )
@@ -308,6 +332,8 @@ def segment_case(
         use_mirroring=use_mirroring,
         save_probabilities=save_probabilities,
     )
+    with _reported_as("input"):
+        _validate_checkpoint_name(checkpoint_name)
     if not isinstance(weights_path, str | os.PathLike):
         weights_path = weights_path()
     folder = Path(cast(PathLike, weights_path)).expanduser()
@@ -323,11 +349,7 @@ def segment_case(
         else:
             dataset_json = prepared.bundle.dataset_json
         labels = dataset_labels(dataset_json)
-        file_ending = dataset_json.get("file_ending")
-        if file_ending not in NIFTI_ENDINGS:
-            raise ContractError(
-                f"MedMLX nnU-Net runs write NIfTI; dataset.json file_ending is {file_ending!r}"
-            )
+        file_ending = _validate_nifti_file_ending(dataset_json)
     if configuration is None:
         from nnunet_mlx.model.folder import detect_configuration
 
@@ -450,13 +472,17 @@ def segment_case(
 
 
 def _source_signature(
-    folder: Path, checkpoint_name: str,
+    folder: Path, checkpoint_name: str, folds: Sequence[int | str],
 ) -> tuple[tuple[str, int, int, int, int, int], ...]:
-    """Detect ordinary model/configuration edits without reading or hashing weights."""
+    """Detect ordinary model/configuration edits for selected folds without hashing weights."""
     paths = [folder / "plans.json", folder / "dataset.json"]
-    for fold_dir in sorted(folder.glob("fold_*")):
+    for fold in folds:
+        fold_dir = folder / f"fold_{fold}"
         if not fold_dir.is_dir():
             continue
+        fold_plans = fold_dir / "plans.json"
+        if fold_plans.is_file():
+            paths.append(fold_plans)
         mlx_dir = fold_dir / checkpoint_name
         radnn_file = fold_dir / f"{checkpoint_name}.safetensors"
         if mlx_dir.is_dir():
@@ -510,7 +536,12 @@ class NnUNetModel:
         patch_size: tuple[int, ...] | None = None,
     ) -> None:
         """Load and bind the selected model once; cases are supplied to :meth:`run`."""
-        from nnunet_mlx.model.folder import detect_configuration, load_model_bundle
+        from nnunet_mlx.model.folder import (
+            auto_detect_folds,
+            detect_configuration,
+            load_model_bundle,
+        )
+        from nnunet_mlx.plans import read_json_object
         from nnunet_mlx.prediction.pipeline import ModelFolderPredictor
         from nnunet_mlx.prediction.source import DEFAULT_INFERENCE_SOURCE_PROFILE
         from nnunet_mlx.runtime import import_mlx, runtime_info
@@ -519,8 +550,7 @@ class NnUNetModel:
             DEFAULT_INFERENCE_SOURCE_PROFILE if source_profile is None else source_profile
         )
         with _reported_as("input"):
-            if Path(checkpoint_name).name != checkpoint_name or checkpoint_name in {".", ".."}:
-                raise ContractError("checkpoint_name must name a checkpoint directory or file")
+            _validate_checkpoint_name(checkpoint_name)
             selected_folds = _check_preparation(
                 folds, source_profile, precision, step_fraction, use_mirroring,
             )
@@ -528,9 +558,23 @@ class NnUNetModel:
             weights_path = weights_path()
         folder = Path(cast(PathLike, weights_path)).expanduser().absolute()
         with _reported_as("asset"):
+            if not folder.is_dir():
+                raise ContractError(
+                    f"nnU-Net model folder does not exist: {folder}; {_WEIGHTS_HINT}"
+                )
+            if not (folder / "dataset.json").is_file():
+                raise ContractError(f"model folder lacks dataset.json: {folder}; {_WEIGHTS_HINT}")
+            dataset_json = read_json_object(folder / "dataset.json")
+            dataset_labels(dataset_json)
+            _validate_nifti_file_ending(dataset_json)
+            monitored_folds = (
+                auto_detect_folds(folder, checkpoint_name=checkpoint_name)
+                if selected_folds is None
+                else selected_folds
+            )
             resolved_configuration = (
                 detect_configuration(
-                    folder, folds=selected_folds, checkpoint_name=checkpoint_name
+                    folder, folds=monitored_folds, checkpoint_name=checkpoint_name
                 )
                 if configuration is None
                 else configuration
@@ -539,25 +583,33 @@ class NnUNetModel:
             folder, resolved_configuration, selected_folds, checkpoint_name,
             resolved_profile, precision, step_fraction, use_mirroring,
         )
+        self._monitored_folds = monitored_folds
         options = self._options
         with _reported_as("dependency"):
             runtime_info()
             mx, _ = import_mlx()
         mx.reset_peak_memory()
         with _reported_as("asset"):
-            self._signature = _source_signature(options.folder, checkpoint_name)
+            self._signature = _source_signature(
+                options.folder, checkpoint_name, self._monitored_folds
+            )
             bundle = load_model_bundle(
                 options.folder, configuration=options.configuration, folds=options.folds,
                 checkpoint_name=checkpoint_name, source_profile=options.source_profile,
                 precision=precision,
             )
-            if _source_signature(options.folder, checkpoint_name) != self._signature:
+            if (
+                _source_signature(options.folder, checkpoint_name, self._monitored_folds)
+                != self._signature
+            ):
                 raise ContractError("Model files changed while loading; load the model again")
         if not use_mirroring:
             bundle = replace(bundle, mirroring_axes=())
-        self._state: ModelFolderPredictor | None = ModelFolderPredictor(
-            bundle, step_fraction=step_fraction, accumulation=ACCUMULATION, patch_size=patch_size
-        )
+        with _reported_as("execution"):
+            self._state: ModelFolderPredictor | None = ModelFolderPredictor(
+                bundle, step_fraction=step_fraction, accumulation=ACCUMULATION,
+                patch_size=patch_size,
+            )
 
     def run(
         self, *, image_paths: Sequence[PathLike], output_dir: PathLike,
@@ -583,7 +635,10 @@ class NnUNetModel:
         if state is None:
             raise RuntimeError("nnU-Net model is closed")
         with _reported_as("asset"):
-            if _source_signature(options.folder, options.checkpoint_name) != self._signature:
+            if (
+                _source_signature(options.folder, options.checkpoint_name, self._monitored_folds)
+                != self._signature
+            ):
                 raise ContractError("Model files changed after loading; load the model again")
         return segment_case(
             prepared=state, grid_of=grid_of, weights_path=options.folder,

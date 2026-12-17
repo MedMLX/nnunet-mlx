@@ -27,6 +27,7 @@ from nnunet_mlx.siam_v4.catalog import (
     UPSTREAM_SIAM_COMMIT,
     ModelPlan,
     check_one_gm,
+    regroupable_regions,
     resolve_model_plan,
 )
 
@@ -70,12 +71,10 @@ def _validate_model_options(
     regroup_regions: bool,
     precision: str,
 ) -> ModelPlan:
-    from nnunet_mlx.medmlx import SOURCE_FLOAT32
-
     try:
         parse_boolean(lowres, name="lowres")
         parse_boolean(regroup_regions, name="regroup_regions")
-        if precision not in {"fast-fp32", "fast-fp16", SOURCE_FLOAT32}:
+        if precision not in {"fast-fp32", "fast-fp16"}:
             raise ContractError(f"unsupported precision {precision!r}")
         return resolve_model_plan(
             lowres=lowres,
@@ -123,11 +122,16 @@ def _validate_case_options(
                 raise ContractError(
                     "regroup_regions=True requires at least one sub-region in regions (not 'none')"
                 )
+            if not regroupable_regions(plan.region_models):
+                raise ContractError(
+                    "regroup_regions=True requires at least one sub-region with a tissue label "
+                    "(Lesion is kept separate and cannot be regrouped alone)"
+                )
             check_one_gm(plan.region_models)
         source = Path(image_path).expanduser()
         if not source.is_file():
             raise ContractError(f"Missing input image: {source}")
-        if not source.name.endswith(NIFTI_ENDINGS):
+        if not source.name.lower().endswith(NIFTI_ENDINGS):
             raise ContractError(
                 f"SIAM v4 input must be a NIfTI image (.nii or .nii.gz): {source}"
             )
@@ -378,6 +382,7 @@ def _execute_case(
             or "zoom" in msg
             or "3-D" in msg
             or "regroup" in msg
+            or "affine" in msg.lower()
         ):
             raise InvalidInputError(msg) from error
         raise ModelExecutionError(msg) from error
@@ -452,7 +457,7 @@ def run(
         slicer_scene: Write 3D Slicer scenes (``.mrml``), color tables (``.ctbl``),
             GM lobe groups (``segment_groups.json``), and ``open_scene.py`` in
             ``<output_dir>/slicer_scene``.
-        precision: ``"fast-fp32"`` (default), or opt-in ``"fast-fp16"`` / ``"source-fp32"``.
+        precision: ``"fast-fp32"`` (default) or opt-in ``"fast-fp16"``.
         continue_existing: Reuse already-completed stage outputs in ``output_dir``
             whose completion receipts match every input and option.
     """

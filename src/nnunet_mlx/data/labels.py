@@ -89,6 +89,11 @@ def parse_dataset_label_semantics(
             _label_index(value, name="regions_class_order")
             for value in cast(Sequence[object], raw_order)
         )
+        valid_labels = set(all_labels)
+        if any(value not in valid_labels or not 1 <= value <= 65535 for value in order):
+            raise ContractError(
+                "regions_class_order entries must belong to dataset labels in 1..65535"
+            )
         region_labels = [name for name, values in label_values.items() if values != (0,)]
         if len(order) != len(region_labels):
             raise ContractError("regions_class_order must have one entry per foreground region")
@@ -107,6 +112,8 @@ def parse_dataset_label_semantics(
                 ),
             ),
         )
+    if len(label_values) != len(all_labels):
+        raise ContractError("dataset class labels must have unique label IDs")
     return LabelSemantics(
         has_regions=False,
         ignore_label=ignore_label,

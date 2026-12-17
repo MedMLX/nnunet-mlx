@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import numpy.typing as npt
 
+from nnunet_mlx.errors import ContractError
 from nnunet_mlx.runtime import import_mlx
 
 if TYPE_CHECKING:
@@ -18,11 +19,15 @@ if TYPE_CHECKING:
 _ROW_VOXELS = 32_768
 
 _SOURCE = r"""
+uint first = dims[0];
+uint N = dims[1];
+uint X = dims[2];
+uint Y = dims[3];
 uint i = thread_position_in_grid.x + thread_position_in_grid.y * ROW;
 if (i >= N) return;
 uint x = i % X;
 uint y = (i / X) % Y;
-uint z = (i / (Y * X)) + first[0];
+uint z = (i / (Y * X)) + first;
 float sum = 0.0f;
 for (uint zi = zcover[2 * z]; zi < zcover[2 * z + 1]; ++zi) {
     uint oz = z - zsteps[zi];
@@ -46,7 +51,7 @@ def _kernel() -> MetalKernel:
     return mx.fast.metal_kernel(
         name="nnunet_mlx_gaussian_slab",
         input_names=["weights", "zsteps", "ysteps", "xsteps",
-                     "zcover", "ycover", "xcover", "first"],
+                     "zcover", "ycover", "xcover", "dims"],
         output_names=["totals"], source=_SOURCE,
         compile_options={"math_mode": "safe"},
     )
@@ -66,7 +71,9 @@ def gaussian_slab_weights(
     each voxel observes the same additions as the ordered tile updates.
     """
     mx, _ = import_mlx()
-    _, height, width = spatial
+    if len(spatial) != 3 or len(patch) != 3 or min(*spatial, *patch) < 1:
+        raise ContractError("Gaussian slab weights require positive 3-D spatial and patch shapes")
+    depth, height, width = spatial
     starts = [np.asarray(axis, dtype=np.int32) for axis in steps]
     limits: list[npt.NDArray[np.uint32]] = []
     for axis_steps, size, span in zip(starts, spatial, patch, strict=True):
@@ -78,13 +85,17 @@ def gaussian_slab_weights(
 
     def slab(first: int, stop: int) -> array:
         """Gather just the denominator planes consumed by this finalization."""
+        if first < 0 or stop <= first or stop > depth:
+            raise ContractError("Gaussian slab depth bounds exceed the padded volume")
         shape = (stop - first, height, width, 1)
         count = (stop - first) * height * width
+        if count >= 2**32:
+            raise ContractError("Gaussian slab exceeds uint32 voxel indexing")
         columns = (min(count, _ROW_VOXELS) + 127) // 128 * 128
+        dims = mx.array([first, count, width, height], dtype=mx.uint32)
         return _kernel()(
-            inputs=[weights, *geometry, mx.array([first], dtype=mx.uint32)],
-            template=[("N", count), ("ROW", _ROW_VOXELS), ("X", width), ("Y", height),
-                      ("PX", patch[2]), ("PY", patch[1])],
+            inputs=[weights, *geometry, dims],
+            template=[("ROW", _ROW_VOXELS), ("PX", patch[2]), ("PY", patch[1])],
             grid=(columns, (count + _ROW_VOXELS - 1) // _ROW_VOXELS, 1),
             threadgroup=(128, 1, 1),
             output_shapes=[shape], output_dtypes=[mx.float32], stream=mx.gpu,

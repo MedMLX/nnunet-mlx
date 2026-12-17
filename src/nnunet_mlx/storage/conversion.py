@@ -34,6 +34,20 @@ class ConversionManifest(TypedDict):
     folds: list[ConversionFold]
 
 
+def require_path_component(value: str, *, name: str) -> str:
+    """Require ``value`` to be one relative path component without separators or dot entries."""
+    if (
+        not value
+        or value in {".", ".."}
+        or "/" in value
+        or "\\" in value
+        or "\x00" in value
+        or Path(value).name != value
+    ):
+        raise ContractError(f"{name} must be one path component")
+    return value
+
+
 def read_conversion_manifest(model_folder: str | Path) -> ConversionManifest:
     """Verify a converted folder before loading its model or reading an image.
 
@@ -88,9 +102,10 @@ def read_conversion_manifest(model_folder: str | Path) -> ConversionManifest:
         if fold in admitted:
             raise ContractError("conversion manifest has duplicate folds")
         admitted.add(fold)
-        checkpoint = parse_string(entry.get("checkpoint"), name="conversion checkpoint")
-        if Path(checkpoint).name != checkpoint:
-            raise ContractError("conversion checkpoint must be one path component")
+        checkpoint = require_path_component(
+            parse_string(entry.get("checkpoint"), name="conversion checkpoint"),
+            name="conversion checkpoint",
+        )
         directory = folder / f"fold_{fold}" / checkpoint
         if first_directory is None:
             first_directory = directory

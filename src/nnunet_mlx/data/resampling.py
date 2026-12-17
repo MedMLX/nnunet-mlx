@@ -121,8 +121,8 @@ def resample_probabilities_or_data(
         raise ContractError("default nnU-Net resampling requires CXYZ arrays")
     if not np.issubdtype(values.dtype, np.floating) or not np.isfinite(values).all():
         raise ContractError("resampling requires finite floating-point values")
-    if any(size < 1 for size in target_shape):
-        raise ContractError("resampling target shape must be positive")
+    if any(size < 1 for size in (*values.shape, *target_shape)):
+        raise ContractError("resampling input and target dimensions must be positive")
     source_spacing = validate_spacing(current_spacing, name="current spacing")
     target_spacing = validate_spacing(new_spacing, name="new spacing")
     if values.shape[1:] == target_shape:
@@ -403,8 +403,8 @@ def resample_segmentation(
         raise ContractError("segmentation resampling requires integer labels")
     integer_values = cast(npt.NDArray[np.int8 | np.int16 | np.int32 | np.int64 |
                                      np.uint8 | np.uint16 | np.uint32 | np.uint64], values)
-    if any(size < 1 for size in target_shape):
-        raise ContractError("resampling target shape must be positive")
+    if any(size < 1 for size in (*values.shape, *target_shape)):
+        raise ContractError("resampling input and target dimensions must be positive")
     source_spacing = validate_spacing(current_spacing, name="current spacing")
     target_spacing = validate_spacing(new_spacing, name="new spacing")
     if contract.function_name == "resample_torch_fornnunet" and (
@@ -538,11 +538,11 @@ def _resize_segmentation_out_of_plane(
     The plans' ``seg_tiebreak`` selects the exact-tie rules. The per-label 0.5
     threshold applies when v2.8.1 plans omit the field.
     """
+    if array.shape == new_shape:
+        return array
     if order == 1:
         return _resize_linear_labels(array, new_shape, seg_tiebreak)
     if seg_tiebreak is not None:
-        if array.shape == new_shape:
-            return array
         return _resize_segmentation(array, new_shape, order=order, seg_tiebreak=seg_tiebreak)
     # Plans without the new field retain v2.8.1's separate-axis threshold rule.
     coordinates = coordinate_map(array.shape, new_shape)
@@ -557,7 +557,8 @@ def _resize_segmentation_out_of_plane(
 
 def nearest_axis_indices(old: int, new: int) -> npt.NDArray[np.intp]:
     """Return the pinned half-pixel nearest indices for one resized axis."""
-
+    if old < 1 or new < 1:
+        raise ContractError("resampling axis dimensions must be positive")
     indices = np.floor(_axis_coordinates(old, new) + 0.5).astype(np.intp)
     np.clip(indices, 0, old - 1, out=indices)
     return indices
@@ -578,6 +579,10 @@ def coordinate_map(
     Axis ``i`` uses ``old[i] / new[i] * (output_index + 0.5) - 0.5``; boundary
     handling is left to the sampling operation.
     """
+    if len(old_shape) != 3 or len(new_shape) != 3 or any(
+        size < 1 for size in (*old_shape, *new_shape)
+    ):
+        raise ContractError("resampling coordinate shapes must be positive 3-D dimensions")
     coordinates = np.empty((3, *new_shape), dtype=np.float64)
     for axis, (old, new) in enumerate(zip(old_shape, new_shape, strict=True)):
         axis_shape = [1, 1, 1]
@@ -646,8 +651,14 @@ def resize_plane(
     Interpolation overflow is rejected before the plane participates in argmax.
     """
 
-    dtype = np.float16 if np.asarray(plane).dtype == np.float16 else np.float32
-    resized = _resize_channel(plane, shape, order=order, dtype=dtype)
+    plane_array = np.asarray(plane)
+    target_shape = tuple(int(size) for size in shape)
+    if plane_array.ndim != 2 or len(target_shape) != 2 or any(
+        size < 1 for size in (*plane_array.shape, *target_shape)
+    ):
+        raise ContractError("resampling plane and target shape must be positive 2-D dimensions")
+    dtype = np.float16 if plane_array.dtype == np.float16 else np.float32
+    resized = _resize_channel(plane_array, target_shape, order=order, dtype=dtype)
     if not np.isfinite(resized).all():
         raise ContractError("resampling produced non-finite values")
     return np.asarray(resized, dtype=np.float32)

@@ -11,9 +11,12 @@ from nnunet_mlx.data.resampling import resample_probabilities_or_data
 from nnunet_mlx.errors import ContractError
 from nnunet_mlx.kernels import metal_restore
 from nnunet_mlx.kernels.metal_restore import (
+    FusedRestoreRangeError,
+    StreamingDeviceRestorer,
     device_class_restore_supported,
     resample_class_logits_argmax_optimized,
     resample_device_logits_argmax,
+    restore_mapped_logits,
 )
 from nnunet_mlx.plans import ResamplingContract
 
@@ -22,7 +25,8 @@ SPACING = (1.0, 1.0, 1.0)
 
 
 @pytest.mark.host
-@given(axis=st.integers(0, 2), slack=st.integers(0, 8))
+@pytest.mark.parametrize("axis", [0, 1, 2])
+@pytest.mark.parametrize("slack", [0, 1, 2, 3, 8])
 def test_resize_checks_coordinate_count_independently_of_volume(axis: int, slack: int) -> None:
     """Admit a representable identity grid and check table length for the same resize target."""
     limit = np.iinfo(np.int32).max
@@ -104,8 +108,7 @@ def test_fused_restore_matches_materialized_reference_across_shapes(
 @pytest.mark.metal
 @pytest.mark.parametrize("heads", (2, 3, 33, 118))
 @pytest.mark.parametrize("half", (False, True))
-@settings(max_examples=4, deadline=None, derandomize=True)
-@given(depth=st.integers(1, 5))
+@pytest.mark.parametrize("depth", (1, 2, 3, 5))
 def test_same_grid_preserves_subnormals_and_first_ties(
     heads: int, depth: int, half: bool,
 ) -> None:
@@ -255,3 +258,35 @@ def test_streaming_device_restorer_matches_materialized_device_and_bg_override(
         start = stop
     actual = restorer.finish()
     assert np.array_equal(actual, expected_full)
+
+
+@pytest.mark.metal
+def test_streaming_restorer_raises_range_error_for_finite_overflow_and_contract_for_nonfinite(
+) -> None:
+    """Distinguish finite float32 magnitude overflow from non-finite logits in push_slab."""
+    from nnunet_mlx.runtime import import_mlx
+
+    mx, _ = import_mlx()
+    restorer = StreamingDeviceRestorer(
+        (2, 2, 2), (3, 3, 3), 2, round_to_half=False,
+    )
+    overflow = mx.full((2, 2, 2, 2), float(np.finfo(np.float32).max) * 0.5, dtype=mx.float32)
+    with pytest.raises(FusedRestoreRangeError, match="magnitude range"):
+        restorer.push_slab(0, 2, overflow)
+    nonfinite = mx.array(np.full((2, 2, 2, 2), float("inf"), dtype=np.float32))
+    with pytest.raises(ContractError, match="non-finite logits"):
+        restorer.push_slab(0, 2, nonfinite)
+
+
+@pytest.mark.host
+def test_restore_mapped_logits_validates_half_and_float32_ranges() -> None:
+    """Reject non-finite float16 logits with float16 wording and return None on float32 overflow."""
+    bad_half = np.zeros((2, 2, 2, 2), dtype=np.float16)
+    bad_half[0, 0, 0, 0] = np.float16("inf")
+    with pytest.raises(ContractError, match="finite float16 logits"):
+        restore_mapped_logits(bad_half, (3, 3, 3), slab_bytes=1024)
+
+    overflow_f32 = np.full(
+        (2, 2, 2, 2), np.float32(np.finfo(np.float32).max) * 0.5, dtype=np.float32,
+    )
+    assert restore_mapped_logits(overflow_f32, (3, 3, 3), slab_bytes=1024) is None

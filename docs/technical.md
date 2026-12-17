@@ -165,15 +165,22 @@ Prediction results record `accumulation` and `decoding`; MedMLX returns these in
 `--precision source-fp32` (`precision="source-fp32"`) still runs entirely in
 MLX on Metal. It selects local kernels that sum float32 values in the pinned PyTorch CPU
 order, which some released models need to reproduce their reference labels exactly. It
-disables model compilation. Profiles that list it reject any other precision, and no other
-profile accepts it.
+disables model compilation. `mrsegmentator-1.2-base` and `smile-abdomenatlasf-2d` require
+`source-fp32` exclusively and reject other precisions; `totalsegmentator-v2-ct` and 3D
+`PlainConvUNet` models with biased convolutions and affine instance norm (such as
+`nnunet-v2.8.1-default`, excluding native `nnUNetTrainerMLX`) accept `source-fp32`
+alongside `fast-fp32` and `fast-fp16`. `ResidualEncoderUNet` accepts `source-fp32` only
+for the qualified 2D SMILE topology (26 outputs, 1×640×640×1), so 3D residual models such
+as `siam-0.3` and `siam-0.4` reject it.
 
 ## Compatibility profiles
 
 Loading checks each checkpoint's trainer, configuration and plans against the selected
 profile. Profiles cover inference only, not training or segmentation quality. Profiles
-without a ✓ in the README are accepted and run within the supported configurations,
-without a published full-model comparison.
+without a ✓ in the
+[compatibility profiles table](https://github.com/MedMLX/nnunet-mlx/blob/main/docs/reference.md#compatibility-profiles)
+are accepted and run within the supported configurations, without a published full-model
+comparison.
 
 Accepted convolution kernels are positive and odd, and LeakyReLU slopes are in [0, 1].
 These bounds keep padding and fused activation semantics aligned with the pinned architecture.
@@ -690,9 +697,10 @@ selected resolution, fold count, and sub-regions.
   `deep_nuclei` (5 folds each), while `Lesion` uses its 0.5 mm `P2` checkpoint in both modes.
   Regions with fewer than 1,000 tissue voxels skip sub-region inference and keep their tissue
   fallback ID in regrouped maps.
-- **Regrouping:** `regroup_regions=True` merges only the requested regions into
+- **Regrouping:** `regroup_regions=True` merges only the requested tissue sub-regions into
   `All_lab_Allen_*` or `All_lab_AssN_*` plus `Lobes_GMAllen_*` / `Lobes_GMAssN_*`, keeping
-  `Lesion` separate and rejecting requests that select both `GM_allen` and `GM_AssN` together.
+  `Lesion` separate and rejecting requests with `regions="none"`, `regions="Lesion"` alone,
+  or both `GM_allen` and `GM_AssN` together.
 - **Options:** supports `nb_fold`, `zoom` (`0`, `>0`, or `-1` automatic zoom), `zoom_highres_only`
   (rejected with `lowres=True`), `save_probabilities` (`proba_*.nii.gz` for the tissue stage and
   each selected sub-region, masked on the cropped grid for tissue sub-regions and unmasked for
@@ -800,14 +808,32 @@ Step-by-step memory profiling of the 75-tile 0.5 mm stage 2 showed two distinct 
 
 ### Reproducible commands
 
+`medmlx setup siam-v4` caches the 1 mm and 0.5 mm tissue weights (4.1 GB).
+The 1 mm tissue model can then run offline.
+
 ```bash
-# Pre-download 1 mm + 0.5 mm tissue weights (4.1 GB) for offline use
 medmlx setup siam-v4 --progress
-
-# 1 mm tissue-only (offline once cached)
 HF_HUB_OFFLINE=1 medmlx run siam-v4 image_path=head_t1.nii.gz output_dir=out_1mm lowres=true regions=none
+```
 
-# 0.5 mm tissue cascade with GM_allen and Allen atlas regrouping
+The Allen atlas needs additional weights. Run the atlas command once online
+without `HF_HUB_OFFLINE=1`, or cache the missing files without inference
+from a Python environment with `nnunet-mlx` installed:
+
+```bash
+python - <<'PY'
+from nnunet_mlx.siam_v4.catalog import resolve_model_plan
+from nnunet_mlx.siam_v4.weights import ensure_plan_weights
+
+plan = resolve_model_plan(regions="GM_allen", regroup_regions=True)
+ensure_plan_weights(plan, progress=print)
+PY
+```
+
+Run the 0.5 mm cascade with Allen regrouping offline using the same cache
+and a fresh output directory:
+
+```bash
 HF_HUB_OFFLINE=1 medmlx run siam-v4 image_path=head_t1.nii.gz output_dir=out_allen \
   regions=GM_allen regroup_regions=true
 ```

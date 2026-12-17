@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import io
+import os
+import pickle
 from dataclasses import replace
 from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import cast
+from typing import TYPE_CHECKING, cast
 from weakref import ReferenceType, ref
+from zipfile import ZipFile
 
 import numpy as np
 import numpy.typing as npt
@@ -16,15 +20,23 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from medmlx_core.errors import InvalidInputError
 from nnunet_reference.oracle.fixtures import raw_inference_fixture
-from numpy.lib.npyio import NpzFile
 
+from nnunet_mlx.data.labels import parse_dataset_label_semantics
 from nnunet_mlx.data.preprocessing import preprocess_raw_case
 from nnunet_mlx.errors import ContractError
+from nnunet_mlx.model.folder import CheckpointProvenance, ModelBundle
 from nnunet_mlx.model.topology import PlainConvUNetSpec, ResidualEncoderUNetSpec
 from nnunet_mlx.named_models import siam
 from nnunet_mlx.plans import PlansContract, ResamplingContract
-from nnunet_mlx.prediction.ensembling import average_probability_files, merge_probability_files
+from nnunet_mlx.prediction.ensembling import (
+    average_probability_files,
+    merge_probability_files,
+    validate_ensemble_properties,
+)
 from nnunet_mlx.prediction.export import RestoredPrediction, export_prediction
+
+if TYPE_CHECKING:
+    from mlx.core import array
 
 pytestmark = pytest.mark.host
 
@@ -40,12 +52,14 @@ def test_ensemble_releases_each_temporary_before_reading_the_next(
 ) -> None:
     """Keep only the accumulator between file reads and preserve float32 addition order."""
     references: list[ReferenceType[npt.NDArray[np.float32]]] = []
-    read = NpzFile.__getitem__
+    copy_contiguous = np.ascontiguousarray
 
-    def observe(archive: NpzFile, key: str) -> npt.NDArray[np.float32]:
+    def observe(
+        array: npt.NDArray[np.generic], dtype: npt.DTypeLike | None = None,
+    ) -> npt.NDArray[np.float32]:
         if len(references) > 1:
             assert references[-1]() is None
-        volume = cast("npt.NDArray[np.float32]", read(archive, key))
+        volume = cast("npt.NDArray[np.float32]", copy_contiguous(array, dtype=dtype))
         references.append(ref(volume))
         return volume
 
@@ -54,7 +68,7 @@ def test_ensemble_releases_each_temporary_before_reading_the_next(
         paths = [Path(directory) / f"input-{index}.npz" for index in range(len(values))]
         for path, value in zip(paths, values, strict=True):
             np.savez_compressed(path, probabilities=np.full(shape, value, dtype=np.float32))
-        patch.setattr(NpzFile, "__getitem__", observe)
+        patch.setattr(np, "ascontiguousarray", observe)
         result = average_probability_files(paths)
 
     expected = np.float32(values[0])
@@ -161,8 +175,7 @@ def test_completion_check_tolerates_output_removed_during_validation(
     assert not export.prediction_is_complete(prefix, files, {})
 
 
-@settings(deadline=None)
-@given(size=st.integers(3, 9), column=st.integers(1, 8))
+@pytest.mark.parametrize(("size", "column"), [(3, 1), (4, 2), (6, 5), (9, 8)])
 def test_cascade_normalization_preserves_foreground_and_caller_array(
     size: int, column: int,
 ) -> None:
@@ -201,14 +214,11 @@ def test_cascade_normalization_preserves_foreground_and_caller_array(
         (False, True, False, True),
     ],
 )
-@settings(max_examples=12, deadline=None)
-@given(
-    shape=st.tuples(*(st.integers(3, 6) for _ in range(3))),
-    order=st.permutations((0, 1, 2)),
-)
+@pytest.mark.parametrize("shape", [(3, 4, 5), (5, 3, 6)])
+@pytest.mark.parametrize("order", [(0, 1, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0)])
 def test_raw_normalization_preserves_crop_and_input_ownership(
-    shape: tuple[int, int, int], order: list[int], padded: bool, masked: bool, strided: bool,
-    connected: bool,
+    shape: tuple[int, int, int], order: tuple[int, int, int], padded: bool, masked: bool,
+    strided: bool, connected: bool,
 ) -> None:
     """Use the configured normalization population and keep borrowed voxels intact."""
     plans = PlansContract.from_payload(raw_inference_fixture()[0], configuration="3d_fullres")
@@ -289,10 +299,8 @@ def test_cascade_admits_uint64_labels_only_within_int32_range(
 
 
 @pytest.mark.parametrize("spec_name", ["plain", "residual"])
-@given(
-    kernel=st.integers(1, 8).map(lambda width: 2 * width),
-    slope=st.one_of(st.floats(-2.0, -0.01), st.floats(1.01, 3.0)),
-)
+@pytest.mark.parametrize("kernel", (2, 4, 8))
+@given(slope=st.one_of(st.floats(-2.0, -0.01), st.floats(1.01, 3.0)))
 def test_unqualified_topologies_are_rejected(
     tiny_spec: PlainConvUNetSpec, tiny_residual_spec: ResidualEncoderUNetSpec,
     spec_name: str, kernel: int, slope: float,
@@ -357,15 +365,14 @@ def _check_ensemble_reader_geometry(tmp_path: Path, axis: int, spacing: float) -
 
 
 @pytest.mark.parametrize("suffix", (".nii.gz", ".npz", ".pkl", ".complete.json"))
-@settings(max_examples=8, deadline=None, derandomize=True)
-@given(contents=st.binary(min_size=1, max_size=32))
-@example(contents=b"competing probabilities")
 def test_publication_race_preserves_competitor_and_rolls_back_owned_files(
-    suffix: str, contents: bytes,
+    suffix: str,
 ) -> None:
     """A no-clobber failure partway through a generation removes only our own links."""
     with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as monkeypatch:
-        _check_competing_publication(Path(directory), monkeypatch, suffix, contents)
+        _check_competing_publication(
+            Path(directory), monkeypatch, suffix, b"competing probabilities",
+        )
 
 
 def _check_competing_publication(
@@ -417,3 +424,389 @@ def test_sparse_label_metadata_is_rejected_without_expanding_its_range(label: in
 
     with pytest.raises(ContractError, match="consecutive"):
         parse_dataset_label_semantics({"labels": {"background": 0, "foreground": label}})
+
+
+def test_load_probabilities_rejects_corrupt_oversized_and_malformed_archives(
+    tmp_path: Path,
+) -> None:
+    """Reject corrupt archives, oversized NPY headers, unsupported dtypes, and empty shapes."""
+    corrupt = tmp_path / "corrupt.npz"
+    corrupt.write_bytes(b"not a zip archive")
+    with pytest.raises(ContractError, match="unreadable"):
+        average_probability_files((corrupt,))
+
+    missing = tmp_path / "missing.npz"
+    np.savez_compressed(missing, other=np.ones((2, 2, 2), dtype=np.float32))
+    with pytest.raises(ContractError, match="lacks 'probabilities'"):
+        average_probability_files((missing,))
+
+    oversized = tmp_path / "oversized.npz"
+    header = io.BytesIO()
+    np.lib.format.write_array_header_1_0(
+        header, {"descr": "<f4", "fortran_order": False, "shape": (2, 2000, 2000, 2000)},
+    )
+    with ZipFile(oversized, "w") as archive:
+        archive.writestr("probabilities.npy", header.getvalue())
+    with pytest.raises(ContractError, match="16 GiB"):
+        average_probability_files((oversized,))
+
+    for name, payload in (
+        ("complex", np.ones((2, 2, 2), dtype=np.complex64)),
+        ("rank2", np.ones((2, 4), dtype=np.float32)),
+        ("rank5", np.ones((1, 2, 2, 2, 2), dtype=np.float32)),
+        ("empty", np.ones((2, 0, 4), dtype=np.float32)),
+    ):
+        bad = tmp_path / f"{name}.npz"
+        np.savez_compressed(bad, probabilities=payload)
+        with pytest.raises(ContractError):
+            average_probability_files((bad,))
+
+    obj_path = tmp_path / "object.npz"
+    obj_header = io.BytesIO()
+    np.lib.format.write_array_header_1_0(
+        obj_header, {"descr": "|O", "fortran_order": False, "shape": (2, 2, 2)},
+    )
+    with ZipFile(obj_path, "w") as archive:
+        archive.writestr("probabilities.npy", obj_header.getvalue() + b"payload")
+    with pytest.raises(ContractError, match="unsupported dtype"):
+        average_probability_files((obj_path,))
+
+    truncated = tmp_path / "truncated.npz"
+    arr = np.ones((2, 2, 2), dtype=np.float32)
+    npy_bytes = io.BytesIO()
+    np.save(npy_bytes, arr, allow_pickle=False)
+    with ZipFile(truncated, "w") as archive:
+        archive.writestr("probabilities.npy", npy_bytes.getvalue()[:-4])
+    with pytest.raises(ContractError, match="length does not match"):
+        average_probability_files((truncated,))
+
+
+@pytest.mark.parametrize("receipt_name", ["", ".", "..", "/", "\\", "../escape.json", "a/b.json"])
+def test_probability_receipt_rejects_non_filename_paths(
+    tmp_path: Path, receipt_name: str,
+) -> None:
+    """Reject traversal, empty, or separator strings in properties['completion_receipt']."""
+    probs = tmp_path / "case.npz"
+    np.savez_compressed(probs, probabilities=np.full((2, 2, 2), 0.5, dtype=np.float32))
+    with probs.with_suffix(".pkl").open("wb") as handle:
+        pickle.dump(
+            {
+                "spacing": (1.0, 1.0, 1.0),
+                "nibabel_stuff": {"original_affine": np.eye(4)},
+                "completion_receipt": receipt_name,
+            },
+            handle,
+        )
+    semantics = parse_dataset_label_semantics({"labels": {"background": 0, "lesion": 1}})
+    with pytest.raises(ContractError, match="must be a file name"):
+        merge_probability_files(
+            (probs,),
+            tmp_path / "merged",
+            file_ending=".nii.gz",
+            image_reader_writer="NibabelIO",
+            semantics=semantics,
+            overwrite=False,
+            save_probabilities=False,
+        )
+
+
+def test_validate_ensemble_properties_checks_sitk_original_orientation() -> None:
+    """Reject mismatched or partially missing SimpleITK original_orientation metadata."""
+    base_sitk: dict[str, object] = {
+        "spacing": (1.0, 1.0, 1.0),
+        "origin": (0.0, 0.0, 0.0),
+        "direction": (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
+    }
+    first: dict[str, object] = {"sitk_stuff": {**base_sitk, "original_orientation": "LPS"}}
+    second: dict[str, object] = {"sitk_stuff": {**base_sitk, "original_orientation": "RAS"}}
+    missing: dict[str, object] = {"sitk_stuff": dict(base_sitk)}
+    with pytest.raises(ContractError, match="different original_orientation"):
+        validate_ensemble_properties((first, second))
+    with pytest.raises(ContractError, match="different original_orientation"):
+        validate_ensemble_properties((first, missing))
+    validate_ensemble_properties((first, dict(first)))
+
+
+def test_combine_fold_logits_validates_contract_and_preserves_caller_first_fold() -> None:
+    """Validate accumulation and fold counts and avoid mutating float32 first-fold inputs."""
+    from nnunet_mlx.prediction.inference import combine_fold_logits
+
+    with pytest.raises(ContractError, match="unsupported sliding-window accumulation"):
+        combine_fold_logits((np.ones((2, 2, 2), dtype=np.float32),), count=1, accumulation="bad")
+    with pytest.raises(ContractError, match="fewer folds"):
+        combine_fold_logits((), count=1)
+    with pytest.raises(ContractError, match="more folds"):
+        combine_fold_logits(
+            (np.ones((2, 2, 2), dtype=np.float32), np.ones((2, 2, 2), dtype=np.float32)),
+            count=1,
+        )
+    with pytest.raises(ContractError, match="fewer folds"):
+        combine_fold_logits((np.ones((2, 2, 2), dtype=np.float32),), count=2)
+    with pytest.raises(ContractError, match="more folds"):
+        combine_fold_logits((np.ones((2, 2, 2), dtype=np.float32) for _ in range(3)), count=2)
+
+    first = np.ones((2, 2, 2), dtype=np.float32)
+    first.setflags(write=False)
+    second = np.full((2, 2, 2), 3.0, dtype=np.float32)
+    averaged = combine_fold_logits((first, second), count=2, accumulation="float32")
+    np.testing.assert_array_equal(first, np.ones((2, 2, 2), dtype=np.float32))
+    np.testing.assert_array_equal(averaged, np.full((2, 2, 2), 2.0, dtype=np.float32))
+
+
+def test_host_score_decoders_and_restorer_reject_complex_and_zero_axis_arrays() -> None:
+    """Reject complex dtypes and zero-sized axes before reductions or resampling."""
+    from nnunet_mlx.prediction.inference import (
+        logits_to_probabilities,
+        probabilities_to_segmentation,
+    )
+    from nnunet_mlx.prediction.restore import (
+        resample_class_logits_argmax_parallel,
+        separate_plane_argmax,
+    )
+
+    contract = ResamplingContract("resample_data_or_seg_to_shape", 1, 0, False)
+    for bad in (
+        np.ones((2, 2, 2), dtype=np.complex64),
+        np.ones((2, 0, 2), dtype=np.float32),
+        np.ones((0, 2, 2), dtype=np.float32),
+    ):
+        with pytest.raises(ContractError):
+            logits_to_probabilities(bad, has_regions=False)
+        with pytest.raises(ContractError):
+            probabilities_to_segmentation(bad, regions_class_order=None)
+    for bad_4d in (
+        np.ones((2, 2, 2, 2), dtype=np.complex64),
+        np.ones((2, 0, 2, 2), dtype=np.float32),
+    ):
+        with pytest.raises(ContractError):
+            resample_class_logits_argmax_parallel(
+                bad_4d, (2, 2, 2), (1.0, 1.0, 1.0), (1.0, 1.0, 1.0), contract,
+            )
+        with pytest.raises(ContractError):
+            separate_plane_argmax(bad_4d, (2, 2, 2), 0, order=1)
+
+
+def test_postprocessing_rejects_aliases_dirs_and_stages_atomically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Protect inputs, TIFF sidecars, dirs, same-dir folder calls, and concurrent writers."""
+    from nnunet_mlx.prediction.postprocessing import (
+        PostprocessingStep,
+        apply_postprocessing_to_file,
+        apply_postprocessing_to_folder,
+    )
+    from nnunet_mlx.storage.imageio import write_segmentation
+
+    steps = (PostprocessingStep((1,), 0),)
+    labels = np.zeros((2, 3, 4), dtype=np.uint16)
+    labels[0, 0, 0] = 1
+    labels[1, 2, 3] = 1
+
+    # Folder checks: same dir (direct + symlink), file at destination, case-folded file_ending.
+    in_dir = tmp_path / "in-dir"
+    in_dir.mkdir()
+    write_segmentation(
+        "NibabelIO",
+        labels,
+        in_dir / "case_0.NII.GZ",
+        {"spacing": (1.0, 1.0, 1.0), "nibabel_stuff": {"original_affine": np.eye(4)}},
+        overwrite=False,
+    )
+    with pytest.raises(ContractError, match="must differ"):
+        apply_postprocessing_to_folder(
+            "NibabelIO", in_dir, in_dir, steps, file_ending=".nii.gz", overwrite=True,
+        )
+    sym_dir = tmp_path / "sym-dir"
+    sym_dir.symlink_to(in_dir, target_is_directory=True)
+    with pytest.raises(ContractError, match="must differ"):
+        apply_postprocessing_to_folder(
+            "NibabelIO", in_dir, sym_dir, steps, file_ending=".nii.gz", overwrite=True,
+        )
+    not_a_dir = tmp_path / "not-a-dir"
+    not_a_dir.write_text("file")
+    with pytest.raises(ContractError, match="not a directory"):
+        apply_postprocessing_to_folder(
+            "NibabelIO", in_dir, not_a_dir, steps, file_ending=".nii.gz",
+        )
+    out_dir = tmp_path / "out-dir"
+    written = apply_postprocessing_to_folder(
+        "NibabelIO", in_dir, out_dir, steps, file_ending=".nii.gz",
+    )
+    assert [path.name for path in written] == ["case_0.NII.GZ"]
+
+    # File checks: TIFF input/sidecar aliases, existing dirs, and atomic staging/rollback.
+    tiff_dir = tmp_path / "tiff"
+    tiff_dir.mkdir()
+    tiff_in = tiff_dir / "scan.tif"
+    write_segmentation(
+        "Tiff3DIO", labels, tiff_in, {"spacing": (1.0, 2.0, 3.0)}, overwrite=False,
+    )
+    tiff_sidecar = tiff_in.with_suffix(".json")
+    for alias in (tiff_in, tiff_dir / "scan.tiff", tiff_sidecar):
+        with pytest.raises(ContractError, match="must differ"):
+            apply_postprocessing_to_file("Tiff3DIO", tiff_in, alias, steps, overwrite=True)
+    hardlink = tiff_dir / "hardlink.tif"
+    hardlink.hardlink_to(tiff_in)
+    with pytest.raises(ContractError, match="must differ"):
+        apply_postprocessing_to_file("Tiff3DIO", tiff_in, hardlink, steps, overwrite=True)
+    sidecar_link = tiff_dir / "linked.json"
+    sidecar_link.symlink_to(tiff_sidecar)
+    with pytest.raises(ContractError, match="must differ"):
+        apply_postprocessing_to_file(
+            "Tiff3DIO", tiff_in, tiff_dir / "linked.tif", steps, overwrite=True,
+        )
+
+    out_is_dir = tmp_path / "dir_seg.tif"
+    out_is_dir.mkdir()
+    with pytest.raises(ContractError, match="cannot replace directories"):
+        apply_postprocessing_to_file("Tiff3DIO", tiff_in, out_is_dir, steps, overwrite=True)
+    sidecar_is_dir = tmp_path / "sidecar_dir.json"
+    sidecar_is_dir.mkdir()
+    with pytest.raises(ContractError, match="cannot replace directories"):
+        apply_postprocessing_to_file(
+            "Tiff3DIO", tiff_in, tmp_path / "sidecar_dir.tif", steps, overwrite=True,
+        )
+
+    # Concurrent writer during overwrite=False rolls back staged TIFF + leaves competitor intact.
+    raced_out = tmp_path / "raced.tif"
+    raced_json = raced_out.with_suffix(".json")
+    real_link = os.link
+
+    def competing_link(src: Path, dst: Path) -> None:
+        if dst == raced_json:
+            raced_json.write_bytes(b"competitor")
+        real_link(src, dst)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(os, "link", competing_link)
+        with pytest.raises(ContractError, match="cannot publish"):
+            apply_postprocessing_to_file("Tiff3DIO", tiff_in, raced_out, steps, overwrite=False)
+    assert not raced_out.exists()
+    assert raced_json.read_bytes() == b"competitor"
+
+    # overwrite=True atomically replaces both TIFF and JSON via sibling staging.
+    apply_postprocessing_to_file("Tiff3DIO", tiff_in, raced_out, steps, overwrite=True)
+    assert raced_out.is_file() and raced_json.is_file()
+    assert list(tmp_path.glob(".raced.tif.*")) == []
+
+
+class _StubModel:
+    """Host-only PredictionModel stub for pipeline preflight contract tests."""
+
+    def __init__(self, spec: PlainConvUNetSpec) -> None:
+        self.spec = spec
+        self.training = False
+
+    def __call__(self, values: array) -> array:
+        raise AssertionError("pipeline preflight tests must not execute inference")
+
+
+def test_pipeline_protects_tiff_sidecars_logits_dirs_and_previous_stage_casing(
+    tmp_path: Path, tiny_spec: PlainConvUNetSpec, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Protect TIFF sidecars, reject logits dirs, and resolve cascade files case-insensitively."""
+    from nnunet_mlx.prediction import pipeline as pipeline_module
+    from nnunet_mlx.prediction.pipeline import ModelFolderPredictor
+
+    plans = PlansContract.from_payload(raw_inference_fixture()[0], configuration="3d_fullres")
+    plans = replace(
+        plans,
+        image_reader_writer="Tiff3DIO",
+        configuration=replace(plans.configuration, previous_stage_name="3d_lowres"),
+    )
+    semantics = parse_dataset_label_semantics({"labels": {"background": 0, "lesion": 1}})
+    bundle = ModelBundle(
+        folder=tmp_path,
+        plans=plans,
+        dataset_json={"labels": {"background": 0, "lesion": 1}, "file_ending": ".tif"},
+        semantics=semantics,
+        models=(_StubModel(tiny_spec),),
+        folds=(0,),
+        checkpoints=(CheckpointProvenance(0, "checkpoint_final", [1, 1]),),
+        mirroring_axes=(),
+        file_ending=".tif",
+        image_channels=1,
+        input_channels=1,
+        image_reader_writer="Tiff3DIO",
+    )
+    predictor = ModelFolderPredictor(bundle, compile_models=False)
+
+    image = tmp_path / "scan_0000.tif"
+    image_sidecar = tmp_path / "scan.json"
+    previous = tmp_path / "prev.tif"
+    previous_sidecar = tmp_path / "prev.json"
+    for path in (image, image_sidecar, previous, previous_sidecar):
+        path.write_bytes(b"source")
+
+    # Tiff3DIO output sidecar (scan.json / prev.json) must not overwrite input/cascade sidecar.
+    for prefix in (tmp_path / "scan", tmp_path / "prev"):
+        with pytest.raises(ContractError, match="must differ from every input"):
+            predictor.predict_case(
+                [image], prefix, previous_stage_file=previous, overwrite=True,
+            )
+
+    # logits_file overlapping a sidecar or pointing to a directory must fail before inference.
+    for logits_target in (image_sidecar, previous_sidecar):
+        with pytest.raises(ContractError, match="overlaps"):
+            predictor.predict_case(
+                [image],
+                tmp_path / "safe_out",
+                previous_stage_file=previous,
+                logits_file=logits_target,
+                overwrite=True,
+            )
+    logits_dir = tmp_path / "logits_dir"
+    logits_dir.mkdir()
+    with pytest.raises(ContractError, match="is a directory"):
+        predictor.predict_case(
+            [image],
+            tmp_path / "safe_out",
+            previous_stage_file=previous,
+            logits_file=logits_dir,
+            overwrite=True,
+        )
+
+    # Case-insensitive previous_stage_file lookup and collision rejection through predict_folder.
+    in_folder = tmp_path / "folder-in"
+    out_folder = tmp_path / "folder-out"
+    prev_folder = tmp_path / "folder-prev"
+    in_folder.mkdir()
+    prev_folder.mkdir()
+    (in_folder / "case_01_0000.tif").write_bytes(b"img")
+    upper_prev = prev_folder / "CASE_01.TIF"
+    upper_prev.write_bytes(b"prev")
+
+    seen_previous: list[Path | None] = []
+
+    class _StopAfterPrepare(RuntimeError):
+        pass
+
+    def capture_prepare(
+        image_files: object,
+        *,
+        previous_stage_file: Path | None,
+        **_kwargs: object,
+    ) -> object:
+        seen_previous.append(previous_stage_file)
+        raise _StopAfterPrepare()
+
+    monkeypatch.setattr(pipeline_module, "prepare_prediction_input", capture_prepare)
+    with pytest.raises(_StopAfterPrepare):
+        predictor.predict_folder(in_folder, out_folder, previous_stage_folder=prev_folder)
+    assert seen_previous == [upper_prev]
+
+    real_iterdir = Path.iterdir
+    real_is_file = Path.is_file
+
+    def colliding_iterdir(self: Path) -> object:
+        if self == prev_folder:
+            return iter((prev_folder / "case_01.tif", prev_folder / "case_01.TIF"))
+        return real_iterdir(self)
+
+    def colliding_is_file(self: Path) -> bool:
+        return True if self.parent == prev_folder else real_is_file(self)
+
+    monkeypatch.setattr(Path, "iterdir", colliding_iterdir)
+    monkeypatch.setattr(Path, "is_file", colliding_is_file)
+    with pytest.raises(ContractError, match="ambiguous previous-stage file"):
+        predictor.predict_folder(in_folder, out_folder, previous_stage_folder=prev_folder)

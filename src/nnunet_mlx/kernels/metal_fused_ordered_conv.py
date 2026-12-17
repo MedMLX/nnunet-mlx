@@ -94,7 +94,7 @@ constexpr uint CS = uint(DP) * HP * WP;
 constexpr int ROWS = B * OD * OH * OW;
 constexpr int CHUNKS = ((K + 31) / 32) * 4;
 constexpr int FULL_CHUNKS = K / 8;
-constexpr bool CACHE_OFFSETS = KT <= 64;
+constexpr bool CACHE_OFFSETS = KT <= 64 && (8 % CB == 0);
 uint lane = thread_index_in_simdgroup;
 uint sg = simdgroup_index_in_threadgroup;
 uint qid = lane / 4;
@@ -166,7 +166,7 @@ auto sample = [&](uint row, uint offset, uint k) -> float {
     return values[rowbase[row] + offset];
 };
 // Each eight-product fragment advances 8/CB taps without changing the channel
-// within its block. The small table covers all taps with at least 64 threads.
+// within its block when CB divides 8. The small table covers all taps with at least 64 threads.
 threadgroup uint delta_table[CACHE_OFFSETS ? KT : 1];
 threadgroup ushort next_table[CACHE_OFFSETS ? KT : 1];
 if constexpr (CACHE_OFFSETS) {

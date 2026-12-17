@@ -6,13 +6,10 @@ import json
 from collections.abc import Callable, Mapping
 from importlib import import_module
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import cast
 
 import medmlx_core.weights as core_weights
 import pytest
-from hypothesis import given, settings
-from hypothesis import strategies as st
 from medmlx_core.errors import InvalidInputError
 
 from nnunet_mlx import medmlx
@@ -133,38 +130,53 @@ def test_cohort_checks_options_before_resolving_weights(
         load(**options)
 
 
-@pytest.mark.parametrize("runner", RUNNERS)
-@pytest.mark.parametrize("ending", (".nii.gz", ".nii"))
-@settings(max_examples=20, deadline=None)
-@given(
-    modality_index=st.integers(0, 3),
-    case=st.integers(1, 2**32),
+RUNNER_CHANNELS: dict[str, tuple[str, ...]] = {
+    "liver": ("image",),
+    "autopet": autopet.CHANNELS,
+    "pancreas": ("image",),
+    "brats": brats.CHANNELS,
+    "mrsegmentator": ("image",),
+}
+MISSING_MODALITY_CASES = [
+    (runner, missing, ending)
+    for runner, channels in RUNNER_CHANNELS.items()
+    for missing in range(len(channels))
+    for ending in (".nii.gz", ".nii")
+]
+
+
+@pytest.mark.parametrize(
+    ("runner", "missing", "ending"),
+    MISSING_MODALITY_CASES,
+    ids=[f"{runner}-ch{missing}{ending}" for runner, missing, ending in MISSING_MODALITY_CASES],
 )
 def test_missing_modality_fails_before_weight_resolution(
-    runner: str, modality_index: int, ending: str, case: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    runner: str,
+    missing: int,
+    ending: str,
 ) -> None:
     """Reject a missing modality anywhere in channel order before resolving weights."""
     run = RUNNERS[runner]
-    channels = {"autopet": autopet.CHANNELS, "brats": brats.CHANNELS}.get(runner, ("image",))
-    missing = modality_index % len(channels)
+    channels = RUNNER_CHANNELS[runner]
 
     def resolve_weights(*_args: object, **_options: object) -> Path:
         """Any call would consult the weights cache before checking the case."""
         raise AssertionError("the runner reached weight resolution for an invalid case")
 
-    with TemporaryDirectory() as temp, pytest.MonkeyPatch.context() as patch:
-        patch.setattr(import_module(run.__module__), "model_folder", resolve_weights)
-        root = Path(temp)
-        images = {key: root / f"case-{case}_{number:04d}{ending}"
-                  for number, key in enumerate(channels)}
-        for number, path in enumerate(images.values()):
-            if number != missing:
-                path.touch()
-        arguments: dict[str, object] = {"output_dir": root / "output"}
-        if runner in {"autopet", "brats"}:
-            arguments["image_paths"] = images
-        else:
-            arguments["image_path"] = images["image"]
-        with pytest.raises(InvalidInputError):
-            run(**arguments)
-        assert not (root / "output").exists()
+    monkeypatch.setattr(import_module(run.__module__), "model_folder", resolve_weights)
+    images = {
+        key: tmp_path / f"case_{number:04d}{ending}" for number, key in enumerate(channels)
+    }
+    for number, path in enumerate(images.values()):
+        if number != missing:
+            path.touch()
+    arguments: dict[str, object] = {"output_dir": tmp_path / "output"}
+    if runner in {"autopet", "brats"}:
+        arguments["image_paths"] = images
+    else:
+        arguments["image_path"] = images["image"]
+    with pytest.raises(InvalidInputError):
+        run(**arguments)
+    assert not (tmp_path / "output").exists()

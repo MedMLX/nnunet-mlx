@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import gc
 import json
+import os
 import shutil
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from math import prod
@@ -42,7 +44,7 @@ from nnunet_mlx.prediction.inference import ArrayPredictor, LogitArray, device_l
 from nnunet_mlx.prediction.sliding_window import InputArray, compute_steps
 from nnunet_mlx.prediction.source import SIAM_V4_SOURCE_PROFILE
 from nnunet_mlx.runtime import import_mlx
-from nnunet_mlx.siam_v4.catalog import ModelPlan, ModelSpec
+from nnunet_mlx.siam_v4.catalog import ModelPlan, ModelSpec, regroupable_regions
 from nnunet_mlx.siam_v4.geometry import (
     CanonicalGeometry,
     canonical_proba_czyx_to_original_xyz1c,
@@ -57,8 +59,12 @@ from nnunet_mlx.siam_v4.geometry import (
     save_nifti_array,
     validate_zoom,
 )
-from nnunet_mlx.siam_v4.regroup import RegroupResult, regroup_case
-from nnunet_mlx.siam_v4.slicer_scene import SlicerSceneResult, write_slicer_scenes
+from nnunet_mlx.siam_v4.regroup import RegroupResult, all_lab_prefix, regroup_case
+from nnunet_mlx.siam_v4.slicer_scene import (
+    SlicerSceneResult,
+    validate_slicer_scene_destinations,
+    write_slicer_scenes,
+)
 
 ACCUMULATION = "nnunet-fp16"
 BG_LOGIT = -1e4
@@ -130,9 +136,10 @@ class PipelineResult:
 
 def _nifti_stem(path: Path) -> str:
     name = path.name
-    if name.endswith(".nii.gz"):
+    lower = name.lower()
+    if lower.endswith(".nii.gz"):
         return name[:-7]
-    if name.endswith(".nii"):
+    if lower.endswith(".nii"):
         return name[:-4]
     raise ContractError(f"SIAM v4 input must end with .nii or .nii.gz: {path}")
 
@@ -143,9 +150,10 @@ def _highres_prefix(spacing: Sequence[float]) -> str:
 
 def _stage_output_prefix(seg_path: Path) -> Path:
     name = seg_path.name
-    if name.endswith(".nii.gz"):
+    lower = name.lower()
+    if lower.endswith(".nii.gz"):
         return seg_path.with_name(name[:-7])
-    if name.endswith(".nii"):
+    if lower.endswith(".nii"):
         return seg_path.with_name(name[:-4])
     return seg_path
 
@@ -193,15 +201,35 @@ def _check_destination_files(
     *,
     input_files: Sequence[Path],
     overwrite: bool,
+    extra_paths: Sequence[Path] = (),
 ) -> None:
-    if not paths:
+    if not paths and not extra_paths:
         return
+    primary = paths[0] if paths else extra_paths[0]
+    rest = (*paths[1:], *extra_paths) if paths else extra_paths[1:]
     require_prediction_destination(
-        ExportedFiles(paths[0]),
+        ExportedFiles(primary),
         overwrite=overwrite,
         input_files=input_files,
-        extra_paths=paths[1:],
+        extra_paths=rest,
     )
+
+
+def _publish_staged_files(pairs: Sequence[tuple[Path, Path]], *, overwrite: bool) -> None:
+    if overwrite:
+        for source, target in pairs:
+            source.replace(target)
+        return
+    published: list[tuple[Path, Path]] = []
+    try:
+        for source, target in pairs:
+            os.link(source, target)
+            published.append((source, target))
+    except OSError as error:
+        for source, target in reversed(published):
+            if target.exists() and target.samefile(source):
+                target.unlink()
+        raise ContractError(f"cannot publish SIAM v4 output without overwrite: {error}") from error
 
 
 def write_highres_from_logits(
@@ -296,25 +324,6 @@ def _infer_stage_prediction(
     if force_no_background and not need_host_logits:
         if bundle.semantics.has_regions:
             raise ContractError("force_no_background is incompatible with region-based models")
-        streamed = predict_streaming_restored_segmentation(
-            predictor,
-            network_input,
-            properties,
-            bundle.plans,
-            bundle.semantics,
-            background_override=BG_LOGIT,
-        )
-        if streamed is not None:
-            return streamed, 0.0
-        if len(predictor.models) > 1 and should_map_fold_scores(predictor, network_input):
-            return predict_mapped_ensemble(
-                predictor,
-                network_input,
-                properties,
-                bundle.plans,
-                bundle.semantics,
-                background_override=BG_LOGIT,
-            )
         crop_shape = cast(
             tuple[int, int, int],
             tuple(
@@ -327,7 +336,7 @@ def _infer_stage_prediction(
         spacing_raw = cast(Sequence[float], properties["spacing"])
         original = tuple(float(spacing_raw[a]) for a in bundle.plans.transpose_forward)
         current = bundle.plans.configuration.resolve_spacing(original)
-        if device_class_restore_supported(
+        if len(predictor.patch_size) == 3 and device_class_restore_supported(
             network_input.shape[1:],
             crop_shape,
             current,
@@ -335,6 +344,25 @@ def _infer_stage_prediction(
             bundle.plans.configuration.probability_resampling,
             classes=bundle.semantics.output_channels,
         ):
+            streamed = predict_streaming_restored_segmentation(
+                predictor,
+                network_input,
+                properties,
+                bundle.plans,
+                bundle.semantics,
+                background_override=BG_LOGIT,
+            )
+            if streamed is not None:
+                return streamed, 0.0
+            if len(predictor.models) > 1 and should_map_fold_scores(predictor, network_input):
+                return predict_mapped_ensemble(
+                    predictor,
+                    network_input,
+                    properties,
+                    bundle.plans,
+                    bundle.semantics,
+                    background_override=BG_LOGIT,
+                )
             device_logits = predictor.predict_device_logits_from_preprocessed_data(network_input)
             restore_started = perf_counter()
             restored_dev = restore_device_segmentation(
@@ -360,10 +388,6 @@ def _infer_stage_prediction(
         if bundle.semantics.has_regions:
             raise ContractError("force_no_background is incompatible with region-based models")
         host_logits[0] = np.asarray(BG_LOGIT, dtype=host_logits.dtype)
-    if save_highres_path is not None:
-        write_highres_from_logits(
-            host_logits, properties, bundle, geom, save_highres_path, highres_mask_info
-        )
     restored = restore_prediction(
         host_logits,
         properties,
@@ -371,6 +395,10 @@ def _infer_stage_prediction(
         bundle.semantics,
         return_probabilities=save_probabilities,
     )
+    if save_highres_path is not None:
+        write_highres_from_logits(
+            host_logits, properties, bundle, geom, save_highres_path, highres_mask_info
+        )
     return restored, 0.0
 
 
@@ -514,124 +542,162 @@ def run_model_stage(
         )
 
     _check_destination_files(
-        expected_outputs, input_files=input_files, overwrite=overwrite or continue_existing
+        expected_outputs,
+        input_files=input_files,
+        overwrite=overwrite or continue_existing,
+        extra_paths=(completion_receipt_path(output_prefix),),
     )
 
     mx, _ = import_mlx()
     mx.reset_peak_memory()
     started = perf_counter()
 
-    if loaded_stage is not None:
-        bundle, predictor = loaded_stage
-        model_load_s = 0.0
-    else:
-        load_started = perf_counter()
-        bundle, predictor = load_stage(weights_root, spec, folds, precision=precision)
-        model_load_s = perf_counter() - load_started
+    bundle: ModelBundle | None = None
+    predictor: ArrayPredictor | None = None
+    network_input: InputArray | None = None
+    restored: RestoredPrediction | None = None
+    try:
+        if loaded_stage is not None:
+            bundle, predictor = loaded_stage
+            model_load_s = 0.0
+        else:
+            load_started = perf_counter()
+            bundle, predictor = load_stage(weights_root, spec, folds, precision=precision)
+            model_load_s = perf_counter() - load_started
 
-    prep_started = perf_counter()
-    properties: dict[str, object] = {"spacing": [float(s) for s in input_spacing_zyx]}
-    prev_4d = None if previous_stage_zyx is None else previous_stage_zyx[np.newaxis, ...]
-    preprocessed = preprocess_raw_case(
-        data_czyx,
-        properties,
-        bundle.plans,
-        segmentation_previous_stage=prev_4d,
-        prefer_mlx=previous_stage_zyx is None,
-    )
-    del prev_4d
-    network_input: InputArray = preprocessed.data
-    if preprocessed.previous_stage is not None:
-        fg_labels = [int(v) for v in bundle.semantics.all_labels if int(v) != 0]
-        base_data = np.asarray(preprocessed.data, dtype=np.float32)
-        prev_stage = preprocessed.previous_stage[0]
-        n_img = int(base_data.shape[0])
-        assembled = np.empty((n_img + len(fg_labels), *base_data.shape[1:]), dtype=np.float32)
-        assembled[:n_img] = base_data
-        for idx, lab in enumerate(fg_labels):
-            np.equal(prev_stage, lab, out=assembled[n_img + idx], casting="unsafe")
-        network_input = assembled
-        del base_data, prev_stage
-    prep_shape = tuple(int(v) for v in network_input.shape)
-    prep_props = preprocessed.properties
-    del preprocessed
-    gc.collect()
-    preprocessing_s = perf_counter() - prep_started
+        prep_started = perf_counter()
+        properties: dict[str, object] = {"spacing": [float(s) for s in input_spacing_zyx]}
+        prev_4d = None if previous_stage_zyx is None else previous_stage_zyx[np.newaxis, ...]
+        preprocessed = preprocess_raw_case(
+            data_czyx,
+            properties,
+            bundle.plans,
+            segmentation_previous_stage=prev_4d,
+            prefer_mlx=previous_stage_zyx is None,
+        )
+        del prev_4d
+        network_input = preprocessed.data
+        if preprocessed.previous_stage is not None:
+            fg_labels = [int(v) for v in bundle.semantics.all_labels if int(v) != 0]
+            base_data = np.asarray(preprocessed.data, dtype=np.float32)
+            prev_stage = preprocessed.previous_stage[0]
+            n_img = int(base_data.shape[0])
+            assembled = np.empty((n_img + len(fg_labels), *base_data.shape[1:]), dtype=np.float32)
+            assembled[:n_img] = base_data
+            for idx, lab in enumerate(fg_labels):
+                np.equal(prev_stage, lab, out=assembled[n_img + idx], casting="unsafe")
+            network_input = assembled
+            del base_data, prev_stage
+        prep_shape = tuple(int(v) for v in network_input.shape)
+        prep_props = preprocessed.properties
+        del preprocessed
+        gc.collect()
+        preprocessing_s = perf_counter() - prep_started
 
-    infer_started = perf_counter()
-    restored, device_restore_s = _infer_stage_prediction(
-        predictor,
-        network_input,
-        prep_props,
-        bundle,
-        force_no_background=spec.force_no_background,
-        save_probabilities=save_probabilities,
-        save_highres_path=save_highres_path,
-        geom=geom,
-        highres_mask_info=highres_mask_info,
-    )
-    patch = tuple(bundle.plans.configuration.patch_size)
-    padded = tuple(max(s, t) for s, t in zip(prep_shape[-3:], patch, strict=True))
-    tile_count = prod(len(axis) for axis in compute_steps(padded, patch, step_fraction=0.5)) * len(
-        folds
-    )
-    del network_input
-    tile_inference_s = perf_counter() - infer_started - device_restore_s
-
-    export_started = perf_counter()
-    seg_zyx = restored.segmentation
-    if tissue_mask_zyx is not None:
-        if tissue_mask_zyx.shape != seg_zyx.shape:
-            raise ContractError(
-                f"tissue mask shape {tissue_mask_zyx.shape} != prediction shape {seg_zyx.shape}"
+        with tempfile.TemporaryDirectory(
+            prefix=f".{output_prefix.name}.", dir=out_dir
+        ) as staging_name:
+            staging_dir = Path(staging_name)
+            staged_highres_path = (
+                None
+                if save_highres_path is None
+                else staging_dir / save_highres_path.name
             )
-        bg_in_mask = int(((seg_zyx == 0) & tissue_mask_zyx).sum())
-        if bg_in_mask > 0:
-            raise ContractError(
-                f"{bg_in_mask} background voxels predicted inside tissue mask for {spec.key}"
+            infer_started = perf_counter()
+            restored, device_restore_s = _infer_stage_prediction(
+                predictor,
+                network_input,
+                prep_props,
+                bundle,
+                force_no_background=spec.force_no_background,
+                save_probabilities=save_probabilities,
+                save_highres_path=staged_highres_path,
+                geom=geom,
+                highres_mask_info=highres_mask_info,
             )
-        seg_zyx = (seg_zyx * tissue_mask_zyx).astype(np.uint16, copy=False)
+            patch = tuple(bundle.plans.configuration.patch_size)
+            padded = tuple(max(s, t) for s, t in zip(prep_shape[-3:], patch, strict=True))
+            tile_count = prod(
+                len(axis) for axis in compute_steps(padded, patch, step_fraction=0.5)
+            ) * len(folds)
+            network_input = None
+            tile_inference_s = perf_counter() - infer_started - device_restore_s
 
-    seg_orig = canonical_seg_zyx_to_original_xyz(seg_zyx, geom)
-    save_nifti_array(seg_orig, geom.original_affine, output_seg_path)
+            export_started = perf_counter()
+            seg_zyx = restored.segmentation
+            if tissue_mask_zyx is not None:
+                if tissue_mask_zyx.shape != seg_zyx.shape:
+                    raise ContractError(
+                        f"tissue mask shape {tissue_mask_zyx.shape} != "
+                        f"prediction shape {seg_zyx.shape}"
+                    )
+                bg_in_mask = int(((seg_zyx == 0) & tissue_mask_zyx).sum())
+                if bg_in_mask > 0:
+                    raise ContractError(
+                        f"{bg_in_mask} background voxels predicted inside tissue mask for "
+                        f"{spec.key}"
+                    )
+                seg_zyx = (seg_zyx * tissue_mask_zyx).astype(np.uint16, copy=False)
 
-    proba_written: Path | None = None
-    if save_probabilities and output_proba_path is not None and restored.probabilities is not None:
-        proba_czyx = restored.probabilities
-        if tissue_mask_zyx is not None:
-            proba_czyx = mask_region_probabilities(
-                proba_czyx, tissue_mask_zyx, stage_key=spec.key
-            )
-        proba_orig = canonical_proba_czyx_to_original_xyz1c(proba_czyx, geom)
-        save_nifti_array(proba_orig, geom.original_affine, output_proba_path)
-        proba_written = output_proba_path
+            staged_seg_path = staging_dir / output_seg_path.name
+            seg_orig = canonical_seg_zyx_to_original_xyz(seg_zyx, geom)
+            save_nifti_array(seg_orig, geom.original_affine, staged_seg_path)
 
-    highres_written = (
-        save_highres_path
-        if (save_highres_path is not None and save_highres_path.is_file())
-        else None
-    )
-    written_outputs = [output_seg_path]
-    if proba_written is not None:
-        written_outputs.append(proba_written)
-    if highres_written is not None:
-        written_outputs.append(highres_written)
+            staged_pairs: list[tuple[Path, Path]] = [(staged_seg_path, output_seg_path)]
+            proba_written: Path | None = None
+            if (
+                save_probabilities
+                and output_proba_path is not None
+                and restored.probabilities is not None
+            ):
+                proba_czyx = restored.probabilities
+                if tissue_mask_zyx is not None:
+                    proba_czyx = mask_region_probabilities(
+                        proba_czyx, tissue_mask_zyx, stage_key=spec.key
+                    )
+                proba_orig = canonical_proba_czyx_to_original_xyz1c(proba_czyx, geom)
+                staged_proba_path = staging_dir / output_proba_path.name
+                save_nifti_array(proba_orig, geom.original_affine, staged_proba_path)
+                staged_pairs.append((staged_proba_path, output_proba_path))
+                proba_written = output_proba_path
 
-    shutil.copyfile(model_folder / "dataset.json", dst_dataset_json)
-    shutil.copyfile(model_folder / "plans.json", dst_plans_json)
-    if overwrite:
-        for stale in stale_optional_paths:
-            if stale.exists() and not stale.is_symlink():
-                stale.unlink()
-    _write_receipt(output_prefix, written_outputs, receipt_identity)
-    restoration_export_s = perf_counter() - export_started + device_restore_s
+            highres_written: Path | None = None
+            if (
+                save_highres_path is not None
+                and staged_highres_path is not None
+                and staged_highres_path.is_file()
+            ):
+                staged_pairs.append((staged_highres_path, save_highres_path))
+                highres_written = save_highres_path
 
-    peak_bytes = int(mx.get_peak_memory())
-    del restored
-    if loaded_stage is None:
-        del predictor, bundle
-    gc.collect()
-    mx.clear_cache()
+            written_outputs = [output_seg_path]
+            if proba_written is not None:
+                written_outputs.append(proba_written)
+            if highres_written is not None:
+                written_outputs.append(highres_written)
+
+            replace_outputs = overwrite or continue_existing
+            # Invalidate any prior receipt before mutating outputs on disk.
+            completion_receipt_path(output_prefix).unlink(missing_ok=True)
+            _publish_staged_files(staged_pairs, overwrite=replace_outputs)
+            shutil.copyfile(model_folder / "dataset.json", dst_dataset_json)
+            shutil.copyfile(model_folder / "plans.json", dst_plans_json)
+            if replace_outputs:
+                for stale in stale_optional_paths:
+                    if stale.exists() and not stale.is_symlink():
+                        stale.unlink()
+            _write_receipt(output_prefix, written_outputs, receipt_identity)
+            restoration_export_s = perf_counter() - export_started + device_restore_s
+
+        peak_bytes = int(mx.get_peak_memory())
+    finally:
+        restored = None
+        network_input = None
+        if loaded_stage is None:
+            predictor = None
+            bundle = None
+        gc.collect()
+        mx.clear_cache()
 
     total_wall_s = perf_counter() - started
     return StageResult(
@@ -677,23 +743,7 @@ def run_pipeline(
     started = perf_counter()
     stem = _nifti_stem(image_path)
     out_prefix = plan.output_prefix
-    output_dir.mkdir(parents=True, exist_ok=True)
-    input_sig = file_signature(image_path)
-
-    img_xyz, img_affine = load_nifti_xyz(image_path)
-    data_czyx, geom = canonicalize_xyz([img_xyz], img_affine)
     final_spacing = plan.final_tissue_model.spacing_mm
-    validate_zoom(
-        zoom,
-        zoom_highres_only=zoom_highres_only,
-        lowres=plan.lowres,
-        native_spacing_zyx=geom.native_spacing_zyx,
-        final_tissue_spacing_zyx=final_spacing,
-        case_name=image_path.name,
-    )
-
-    stages: list[StageMetrics] = []
-    peak_bytes = 0
     hr_prefix = _highres_prefix(final_spacing) if save_highres else None
 
     tissue_filename = f"{out_prefix}{stem}.nii.gz"
@@ -708,7 +758,66 @@ def run_pipeline(
         path for path in (possible_tissue_proba, possible_tissue_hr)
         if path not in (proba_path, highres_tissue_path)
     )
-    first_stage_path: Path | None = None
+    first_stage_path: Path | None = (
+        None
+        if plan.lowres
+        else output_dir / "first_stage_pred" / f"Pre_{out_prefix}{stem}.nii.gz"
+    )
+
+    deterministic_outputs: list[Path] = [tissue_path]
+    deterministic_receipts: list[Path] = [
+        completion_receipt_path(_stage_output_prefix(tissue_path))
+    ]
+    if proba_path is not None:
+        deterministic_outputs.append(proba_path)
+    if highres_tissue_path is not None:
+        deterministic_outputs.append(highres_tissue_path)
+    if first_stage_path is not None:
+        deterministic_outputs.append(first_stage_path)
+        deterministic_receipts.append(
+            completion_receipt_path(_stage_output_prefix(first_stage_path))
+        )
+    if regroup_regions and plan.region_models:
+        regroupable = regroupable_regions(plan.region_models)
+        if not regroupable:
+            raise ContractError(
+                "regroup_regions=True requires at least one sub-region with a tissue label "
+                "(Lesion stays separate)"
+            )
+        regroup_prefix = all_lab_prefix(regroupable)
+        deterministic_outputs.append(
+            output_dir / f"{regroup_prefix}{tissue_filename.removeprefix('pred_')}"
+        )
+    _check_destination_files(
+        deterministic_outputs,
+        input_files=(image_path,),
+        overwrite=overwrite or continue_existing,
+        extra_paths=deterministic_receipts,
+    )
+    if slicer_scene:
+        validate_slicer_scene_destinations(
+            image_path=image_path,
+            tissue_seg_path=tissue_path,
+            output_dir=output_dir,
+            expect_regrouped=regroup_regions and bool(plan.region_models),
+            overwrite=overwrite or continue_existing,
+        )
+
+    input_sig = file_signature(image_path)
+    img_xyz, img_affine = load_nifti_xyz(image_path)
+    data_czyx, geom = canonicalize_xyz([img_xyz], img_affine)
+    validate_zoom(
+        zoom,
+        zoom_highres_only=zoom_highres_only,
+        lowres=plan.lowres,
+        native_spacing_zyx=geom.native_spacing_zyx,
+        final_tissue_spacing_zyx=final_spacing,
+        case_name=image_path.name,
+    )
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    stages: list[StageMetrics] = []
+    peak_bytes = 0
 
     if plan.lowres:
         lowres_spec = plan.tissue_models[0]
@@ -766,7 +875,8 @@ def run_pipeline(
         fullres_folds = fullres_spec.selected_folds(plan.nb_fold)
 
         # Stage 1: 1 mm lowres tissue (save_proba and save_highres disabled, matching upstream).
-        first_stage_path = output_dir / "first_stage_pred" / f"Pre_{out_prefix}{stem}.nii.gz"
+        if first_stage_path is None:
+            raise ContractError("cascade mode missing stage-1 output path")
         stage1_spacing = effective_stage_spacing(
             geom.native_spacing_zyx,
             model_spacing_zyx=lowres_spec.spacing_mm,

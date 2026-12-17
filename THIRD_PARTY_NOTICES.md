@@ -1,8 +1,9 @@
 # Third-party notices
 
 This repository implements compatibility with the following upstream projects.
-Their licenses apply to upstream code and dependencies; the repository's own
-license remains in `LICENSE`.
+Their licenses apply to upstream code and dependencies; this package's own
+license is Apache-2.0 AND MIT (see `LICENSE` and the derived Metal kernel
+notices below).
 
 ## nnU-Net
 
@@ -125,7 +126,7 @@ checkpoints directly. Each model card lists the dataset citations and weight ter
 - Source: <https://github.com/ml-explore/mlx>
 - Historical MLX reference recorded for this port: v0.32.3,
   `64ea011cb65f14d9ce2737e60db9a4ae91ed7441`
-- Declared runtime dependency: `mlx==0.32.5` (see `pyproject.toml`).
+- Declared runtime dependency: `mlx>=0.32.5,<0.33` (see `pyproject.toml`).
   This runtime version is separate from the historical source reference above.
 - Derived kernels retain Apple copyright and MIT terms.
 - License: MIT
@@ -164,11 +165,9 @@ weights.
 nnU-Net MLX
 
 This product includes software developed by Joseph Sandoval and is licensed
-under the Apache License, Version 2.0 (see LICENSE).
-
-Kernels in src/nnunet_mlx/kernels/ are derived in part from Apple MLX,
-Copyright 2023 Apple Inc., licensed under the MIT License
-(see THIRD_PARTY_NOTICES.md).
+under the Apache License, Version 2.0 (see LICENSE), with derived Metal kernels
+in src/nnunet_mlx/kernels/ derived in part from Apple MLX, Copyright 2023 Apple Inc.,
+licensed under the MIT License (reproduced below).
 
 See THIRD_PARTY_NOTICES.md for the upstream projects this software is
 compatible with.

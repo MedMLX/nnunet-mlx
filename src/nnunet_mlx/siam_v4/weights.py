@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import stat
 from collections.abc import Callable
 from importlib import import_module
 from pathlib import Path
@@ -10,10 +11,12 @@ from typing import Protocol, cast
 
 from httpx import HTTPError
 from medmlx_core.errors import AssetNotReadyError, MissingDependencyError
-from medmlx_core.files import PathLike
+from medmlx_core.files import PathLike, write_atomic
 from medmlx_core.weights import cached_weights, pinned_revision, weights_repo, weights_revision
 
 from nnunet_mlx.siam_v4.catalog import HF_REPO, HF_REVISION, ModelPlan
+
+_HF_TRUTHY: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 
 
 class _HubModule(Protocol):
@@ -27,14 +30,131 @@ class _HubModule(Protocol):
     ) -> str: ...
 
 
-def default_cache_root() -> Path:
+def default_cache_root(repo: str = HF_REPO) -> Path:
     """Return the managed SIAM v4 weights directory under ``MEDMLX_ASSET_CACHE``."""
     cache = Path(os.environ.get("MEDMLX_ASSET_CACHE", Path.home() / ".cache/medmlx")).expanduser()
-    return cache / "siam-v4" / HF_REPO.replace("/", "--")
+    return cache / "siam-v4" / repo.replace("/", "--")
 
 
 def _hf_offline() -> bool:
-    return os.environ.get("HF_HUB_OFFLINE", "0") not in ("0", "", "false", "False")
+    return os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in _HF_TRUTHY
+
+
+def _unsafe_cache(cache: Path) -> AssetNotReadyError:
+    return AssetNotReadyError(
+        f"Managed SIAM v4 weight cache is not private: {cache}",
+        reason="unsafe managed cache",
+        hint="Use a cache owned by the current user without group or other write access.",
+    )
+
+
+def _owned_directory(path: Path, uid: int) -> bool:
+    metadata = path.lstat()
+    return (
+        stat.S_ISDIR(metadata.st_mode)
+        and metadata.st_uid == uid
+        and not (metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH))
+    )
+
+
+def _protected_ancestors(path: Path, uid: int) -> bool:
+    for directory in (path, *path.parents):
+        metadata = directory.lstat()
+        if stat.S_ISLNK(metadata.st_mode):
+            if metadata.st_uid not in (0, uid):
+                return False
+            continue
+        if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid not in (0, uid):
+            return False
+        writable = metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+        if writable and not (metadata.st_mode & stat.S_ISVTX):
+            return False
+    return True
+
+
+def _owned_tree(path: Path, uid: int, *, lock_folder: Path, directory: bool = False) -> bool:
+    metadata = path.lstat()
+    if metadata.st_uid != uid:
+        return False
+    if metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        return (
+            not directory
+            and stat.S_ISREG(metadata.st_mode)
+            and metadata.st_nlink == 1
+            and path.suffix == ".lock"
+            and path.is_relative_to(lock_folder)
+            and not (metadata.st_mode & stat.S_IWOTH)
+        )
+    if stat.S_ISREG(metadata.st_mode):
+        return not directory
+    if not stat.S_ISDIR(metadata.st_mode):
+        return False
+    return all(_owned_tree(child, uid, lock_folder=lock_folder) for child in path.iterdir())
+
+
+def _require_private_managed_tree(cache_root: Path, root: Path) -> None:
+    """Reject managed SIAM v4 cache directories writable or redirectable by other users."""
+    try:
+        uid = os.geteuid()
+        abs_cache = Path(os.path.abspath(cache_root))
+        abs_root = Path(os.path.abspath(root))
+        relative = abs_root.relative_to(abs_cache)
+        if abs_cache.exists() or abs_cache.is_symlink():
+            parent = abs_cache.parent
+            resolved_parent = parent.resolve(strict=True)
+            if not (
+                _protected_ancestors(parent, uid)
+                and _protected_ancestors(resolved_parent, uid)
+                and _owned_directory(abs_cache, uid)
+            ):
+                raise _unsafe_cache(cache_root)
+        else:
+            ancestor = abs_cache.parent
+            while not (ancestor.exists() or ancestor.is_symlink()):
+                if ancestor == ancestor.parent:
+                    break
+                ancestor = ancestor.parent
+            resolved_ancestor = ancestor.resolve(strict=True)
+            if not (
+                _protected_ancestors(ancestor, uid)
+                and _protected_ancestors(resolved_ancestor, uid)
+            ):
+                raise _unsafe_cache(cache_root)
+        current = abs_cache
+        for part in relative.parts[:-1]:
+            current /= part
+            if (current.exists() or current.is_symlink()) and not _owned_directory(current, uid):
+                raise _unsafe_cache(cache_root)
+        if (abs_root.exists() or abs_root.is_symlink()) and not _owned_tree(
+            abs_root,
+            uid,
+            lock_folder=abs_root / ".cache/huggingface/download",
+            directory=True,
+        ):
+            raise _unsafe_cache(cache_root)
+    except AssetNotReadyError:
+        raise
+    except (AttributeError, OSError, RuntimeError, ValueError) as error:
+        raise _unsafe_cache(cache_root) from error
+
+
+def _download_error_types() -> tuple[type[BaseException], ...]:
+    errors: list[type[BaseException]] = [HTTPError, OSError]
+    try:
+        hub_errors = import_module("huggingface_hub.errors")
+    except ImportError:
+        return tuple(errors)
+    for name in (
+        "HfHubHTTPError",
+        "EntryNotFoundError",
+        "LocalEntryNotFoundError",
+        "HFValidationError",
+        "XetDownloadError",
+    ):
+        cls = getattr(hub_errors, name, None)
+        if isinstance(cls, type) and issubclass(cls, BaseException):
+            errors.append(cls)
+    return tuple(errors)
 
 
 def missing_plan_files(root: Path, plan: ModelPlan) -> list[str]:
@@ -86,23 +206,37 @@ def ensure_plan_weights(
 
     repo = weights_repo("siam-v4") or HF_REPO
     revision = pinned_revision("siam-v4") or HF_REVISION
+    root = default_cache_root(repo)
     cached_full = cached_weights("siam-v4")
-    if cached_full is not None and not missing_plan_files(cached_full, plan):
+    if (
+        cached_full is not None
+        and cached_full == root
+        and not missing_plan_files(cached_full, plan)
+    ):
         notify(f"Using cached SIAM v4 weights in {cached_full}.")
         return cached_full, weights_revision(cached_full) or revision
 
-    root = default_cache_root()
+    cache_root = root.parent.parent
+    _require_private_managed_tree(cache_root, root)
     missing = missing_plan_files(root, plan)
-    if not missing:
+    cached_rev = weights_revision(root)
+    if not missing and cached_rev == revision:
         notify(f"Using cached SIAM v4 weights in {root}.")
         return root, revision
 
     if _hf_offline():
+        if missing:
+            raise AssetNotReadyError(
+                f"HF_HUB_OFFLINE is enabled and {len(missing)} required SIAM v4 file(s) are "
+                f"missing from {root}, starting with {missing[0]}",
+                reason="offline missing weights",
+                hint="Pre-download the required SIAM v4 models/folds while online.",
+            )
         raise AssetNotReadyError(
-            f"HF_HUB_OFFLINE is enabled and {len(missing)} required SIAM v4 file(s) are "
-            f"missing from {root}, starting with {missing[0]}",
-            reason="offline missing weights",
-            hint="Pre-download the required SIAM v4 models/folds while online.",
+            f"HF_HUB_OFFLINE is enabled and cached SIAM v4 weights in {root} lack verified "
+            f"revision {revision}",
+            reason="offline unverified weights",
+            hint="Download SIAM v4 weights while online to verify the pinned revision.",
         )
 
     try:
@@ -113,20 +247,27 @@ def ensure_plan_weights(
             hint="Install huggingface-hub or pass a local weights_path.",
         ) from error
 
-    cache_root = root.parent.parent
     cache_root.mkdir(parents=True, exist_ok=True, mode=0o700)
     root.parent.mkdir(exist_ok=True, mode=0o700)
     root.mkdir(exist_ok=True, mode=0o700)
-    to_fetch = list(missing)
-    if not (root / "config.json").is_file():
-        to_fetch.insert(0, "config.json")
+    _require_private_managed_tree(cache_root, root)
+
+    revision_file = root / ".medmlx-revision"
+    if cached_rev != revision:
+        revision_file.unlink(missing_ok=True)
+        to_fetch = list(plan.required_repo_files())
+    else:
+        to_fetch = list(missing)
+        if not (root / "config.json").is_file():
+            to_fetch.insert(0, "config.json")
     notify(
         f"Downloading {len(to_fetch)} SIAM v4 file(s) from {repo}@{revision[:12]}..."
     )
+    download_errors = _download_error_types()
     for rel_path in to_fetch:
         try:
             hub.hf_hub_download(repo, rel_path, revision=revision, local_dir=root)
-        except (HTTPError, OSError) as error:
+        except download_errors as error:
             raise AssetNotReadyError(
                 f"Failed to download {rel_path} from {repo}@{revision}: {error}",
                 reason="download failed",
@@ -139,4 +280,10 @@ def ensure_plan_weights(
             f"SIAM v4 download incomplete; missing {still_missing[0]}",
             reason="incomplete download",
         )
+    _require_private_managed_tree(cache_root, root)
+    write_atomic(
+        revision_file,
+        lambda staged: staged.write_text(revision + "\n", encoding="utf-8"),
+        prefix=".revision-",
+    )
     return root, revision

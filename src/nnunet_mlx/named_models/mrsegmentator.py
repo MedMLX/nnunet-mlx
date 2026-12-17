@@ -23,6 +23,7 @@ MODEL: ModelDeclaration = {
     "run": "nnunet_mlx.named_models.mrsegmentator:run",
     "input_requirements": [{"images": {"image_path": {"modality": "MRI"}}}],
     "cohort": "nnunet_mlx.named_models.mrsegmentator:load_model",
+    "setup_supported": False,
     "summary": "Multi-organ MRI segmentation with local MRSegmentator 1.2 base weights.",
     "example_arguments": {
         "image_path": "mri.nii.gz",

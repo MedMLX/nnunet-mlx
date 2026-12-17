@@ -149,3 +149,29 @@ def test_ordered_convolution_covers_odd_filters_and_strides(
     for convolution in (ordered_conv3d, padded_ordered_conv3d):
         actual = convolution(features, weights, offset, stride, padding)
         np.testing.assert_array_equal(np.array(actual, dtype=np.float32), expected)
+
+
+@pytest.mark.parametrize("channels", [3, 5, 6, 7])
+def test_ordered_convolution_channel_block_8_partial_channels_matches_native(
+    channels: int,
+) -> None:
+    """Disable offset caching when 8 is not divisible by channel block size."""
+    from nnunet_mlx.kernels.metal_fused_ordered_conv import ordered_conv3d
+
+    mx, nn = import_mlx()
+    rng = np.random.default_rng(716 + channels)
+    native = nn.Conv3d(channels, 8, 3, padding=1)
+    native.weight = mx.array(rng.normal(size=(8, 3, 3, 3, channels)).astype(np.float32))
+    native.bias = mx.array(rng.normal(size=(8,)).astype(np.float32))
+    values = mx.array(rng.normal(size=(1, 4, 4, 8, channels)).astype(np.float32))
+    expected = mx.conv3d(values, native.weight, padding=1) + native.bias
+    actual = ordered_conv3d(
+        values, native.weight, native.bias, (1, 1, 1), (1, 1, 1), channel_block=8,
+    )
+    mx.eval(expected, actual)
+    np.testing.assert_allclose(
+        np.array(actual, dtype=np.float32),
+        np.array(expected, dtype=np.float32),
+        rtol=1e-5,
+        atol=1e-5,
+    )

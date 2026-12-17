@@ -16,6 +16,7 @@ from time import perf_counter
 from typing import TYPE_CHECKING
 
 import numpy as np
+from medmlx_core.files import write_atomic
 
 from nnunet_mlx.contracts import parse_integer, parse_string
 from nnunet_mlx.data.cases import RawInputCase, discover_input_cases
@@ -45,6 +46,10 @@ from nnunet_mlx.prediction.io import (
 )
 from nnunet_mlx.prediction.sliding_window import compute_steps
 from nnunet_mlx.runtime import compile_inference_model
+from nnunet_mlx.storage.imageio import (
+    image_reader_input_sidecars,
+    segmentation_reader_input_sidecar,
+)
 
 if TYPE_CHECKING:
     from nibabel.nifti1 import Nifti1Image
@@ -150,6 +155,7 @@ class _PredictionCasePlan:
     output_prefix: Path
     previous_stage_file: Path | None
     identity: dict[str, object]
+    input_files: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -294,15 +300,16 @@ class ModelFolderPredictor:
             save_probabilities=True,
             probability_stem=probability_stem,
         )
-        inputs = (*image_files,
-                  *((previous_stage_file,) if previous_stage_file is not None else ()))
+        inputs = _case_input_files(
+            self.bundle.image_reader_writer, image_files, previous_stage_file,
+        )
         require_prediction_destination(
             expected, overwrite=overwrite, input_files=inputs,
             extra_paths=(completion_receipt_path(output_prefix),),
         )
         logits_path = None if logits_file is None else Path(logits_file)
         if logits_path is not None:
-            forbidden = {Path(path).resolve() for path in image_files}
+            forbidden = {Path(path).resolve() for path in inputs}
             for destination in (
                 expected.segmentation,
                 expected.probabilities,
@@ -312,8 +319,6 @@ class ModelFolderPredictor:
             ):
                 if destination is not None:
                     forbidden.add(destination.resolve())
-            if previous_stage_file is not None:
-                forbidden.add(Path(previous_stage_file).resolve())
             if logits_path.resolve() in forbidden or any(
                 logits_path.exists() and Path(path).exists() and logits_path.samefile(path)
                 for path in inputs
@@ -321,7 +326,9 @@ class ModelFolderPredictor:
                 raise ContractError(
                     "logits destination overlaps a prediction input or segmentation"
                 )
-            if logits_path.exists() and not overwrite:
+            if logits_path.is_dir() and not logits_path.is_symlink():
+                raise ContractError(f"logits destination is a directory: {logits_path}")
+            if not overwrite and (logits_path.exists() or logits_path.is_symlink()):
                 raise ContractError(f"logits destination already exists: {logits_path}")
         identity = self._prediction_identity(image_files, previous_stage_file, save_probabilities)
         if self.bundle.fold_plans:
@@ -354,16 +361,23 @@ class ModelFolderPredictor:
             output, properties, output_prefix,
             file_ending=self.bundle.file_ending,
             image_reader_writer=self.bundle.image_reader_writer,
-            overwrite=overwrite, completion_identity=identity, probability_stem=probability_stem,
+            overwrite=overwrite, completion_identity=identity, input_files=inputs,
+            probability_stem=probability_stem,
         )
         del output
         restoration_export_s = perf_counter() - export_started + device_restoration_s
         if logits_path is not None:
             if isinstance(inference, RestoredPrediction):
                 raise ContractError("requested logits export lacks host logits")
-            logits_path.parent.mkdir(parents=True, exist_ok=True)
-            with logits_path.open("wb") as stream:
-                np.save(stream, inference)
+            def write_logits(staged: Path) -> None:
+                # Passing a stream preserves the exact filename, even without .npy.
+                with staged.open("wb") as stream:
+                    np.save(stream, inference)
+
+            try:
+                write_atomic(logits_path, write_logits, overwrite=overwrite)
+            except FileExistsError as error:
+                raise ContractError(f"logits destination already exists: {logits_path}") from error
         patch = self.predictor.patch_size
         padded = tuple(
             max(size, tile)
@@ -482,12 +496,22 @@ class ModelFolderPredictor:
         """
         plans: list[_PredictionCasePlan] = []
         skipped: list[str] = []
+        previous_entries = (
+            ()
+            if previous_stage_folder is None
+            else tuple(path for path in previous_stage_folder.iterdir() if path.is_file())
+        )
         for case in cases:
             prefix = destination / case.identifier
             previous_file = (
                 None
                 if previous_stage_folder is None
-                else previous_stage_folder / f"{case.identifier}{self.bundle.file_ending}"
+                else _resolve_previous_stage_file(
+                    previous_entries,
+                    previous_stage_folder,
+                    case.identifier,
+                    self.bundle.file_ending,
+                )
             )
             identity = self._prediction_identity(
                 case.image_files, previous_file, save_probabilities
@@ -496,7 +520,9 @@ class ModelFolderPredictor:
                 prefix, file_ending=self.bundle.file_ending,
                 image_reader_writer=self.bundle.image_reader_writer, save_probabilities=True,
             )
-            inputs = (*case.image_files, *((previous_file,) if previous_file is not None else ()))
+            inputs = _case_input_files(
+                self.bundle.image_reader_writer, case.image_files, previous_file,
+            )
             require_prediction_destination(generation, overwrite=overwrite, input_files=inputs,
                                            extra_paths=(completion_receipt_path(prefix),))
             if continue_existing:
@@ -505,7 +531,9 @@ class ModelFolderPredictor:
                 if prediction_is_complete(prefix, expected, identity):
                     skipped.append(case.identifier)
                     continue
-            plans.append(_PredictionCasePlan(case, prefix, previous_file, identity))
+            plans.append(
+                _PredictionCasePlan(case, prefix, previous_file, identity, inputs)
+            )
         return tuple(plans), tuple(skipped)
 
     def _run_prediction_pipeline(
@@ -560,6 +588,7 @@ class ModelFolderPredictor:
                 file_ending=self.bundle.file_ending,
                 image_reader_writer=self.bundle.image_reader_writer,
                 overwrite=overwrite, completion_identity=plan.identity,
+                input_files=plan.input_files,
             )
             output_bytes = output.segmentation.nbytes
             if output.probabilities is not None:
@@ -884,3 +913,42 @@ def _previous_stage_folder(folder: str | Path | None) -> Path | None:
     if not result.is_dir():
         raise ContractError(f"previous-stage prediction folder does not exist: {result}")
     return result
+
+
+def _resolve_previous_stage_file(
+    entries: Sequence[Path], folder: Path, identifier: str, file_ending: str,
+) -> Path:
+    """Resolve a case's previous-stage label file case-insensitively."""
+    expected_name = f"{identifier}{file_ending}"
+    expected_folded = expected_name.casefold()
+    matches = [path for path in entries if path.name.casefold() == expected_folded]
+    if len(matches) > 1:
+        exact_stem = [
+            path for path in matches if path.name[: -len(file_ending)] == identifier
+        ]
+        if len(exact_stem) == 1:
+            return exact_stem[0]
+        raise ContractError(
+            f"ambiguous previous-stage file for case {identifier!r}: {matches}"
+        )
+    return matches[0] if matches else folder / expected_name
+
+
+def _case_input_files(
+    image_reader_writer: str,
+    image_files: Sequence[str | Path],
+    previous_stage_file: str | Path | None,
+) -> tuple[Path, ...]:
+    """Return case inputs and reader-consumed sidecars protected from output aliases."""
+    sidecars = image_reader_input_sidecars(image_reader_writer, image_files)
+    previous_sidecar = (
+        None
+        if previous_stage_file is None
+        else segmentation_reader_input_sidecar(image_reader_writer, previous_stage_file)
+    )
+    return (
+        *(Path(path) for path in image_files),
+        *sidecars,
+        *((Path(previous_stage_file),) if previous_stage_file is not None else ()),
+        *((previous_sidecar,) if previous_sidecar is not None else ()),
+    )
