@@ -30,8 +30,20 @@ AUTO_ZOOM_RANGE: tuple[float, float] = (0.7, 1.3)
 AUTO_ZOOM_ISOTROPY_TOL: float = 0.05
 
 
+_SPATIAL_UNIT_SCALE_TO_MM: dict[str, float] = {
+    "unknown": 1.0,
+    "mm": 1.0,
+    "meter": 1000.0,
+    "micron": 1e-3,
+}
+
+
 class _NiftiHeader(Protocol):
     def get_zooms(self) -> tuple[float, ...]: ...
+    def get_xyzt_units(self) -> tuple[str, str]: ...
+    def set_xyzt_units(
+        self, xyz: str | int | None = ..., t: str | int | None = ...
+    ) -> None: ...
 
 
 class _NiftiImage(Protocol):
@@ -100,7 +112,7 @@ def save_nifti_array(
     affine: npt.NDArray[np.float64],
     path: Path,
 ) -> None:
-    """Write ``(data, affine)`` atomically through ``medmlx_core.volumes.save_nifti``."""
+    """Write ``(data, affine)`` in mm atomically through ``medmlx_core.volumes.save_nifti``."""
     nib = _nib()
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -109,7 +121,9 @@ def save_nifti_array(
     os.close(fd)
     staged = Path(staged_name)
     try:
-        save_nifti(nib.Nifti1Image(data, affine), staged)
+        img = nib.Nifti1Image(data, affine)
+        img.header.set_xyzt_units(xyz="mm")
+        save_nifti(img, staged)
         os.replace(staged, target)
     finally:
         staged.unlink(missing_ok=True)
@@ -208,25 +222,47 @@ def _load_3d_nifti_image(path: Path, *, kind: str) -> _NiftiImage:
     return img
 
 
+def _nifti_affine_mm(img: _NiftiImage) -> npt.NDArray[np.float64]:
+    """Return ``img.affine`` normalized to mm using header ``xyzt_units``.
+
+    Both linear voxel axes and translations live in the header's spatial unit.
+    ``mm`` and ``unknown`` preserve the NIfTI millimeter convention unchanged;
+    ``meter`` and ``micron`` scale rows 0..2 while keeping row 3 homogeneous.
+    """
+    try:
+        xyz_unit, _ = img.header.get_xyzt_units()
+    except KeyError as error:
+        raise ValueError(f"unsupported NIfTI spatial unit code {error}") from error
+    scale = _SPATIAL_UNIT_SCALE_TO_MM.get(xyz_unit)
+    if scale is None:
+        raise ValueError(f"unsupported NIfTI spatial unit {xyz_unit!r}")
+    affine = np.array(img.affine, dtype=np.float64, copy=True)
+    if affine.shape != (4, 4):
+        raise ValueError(f"expected 4x4 affine, got {affine.shape}")
+    if scale != 1.0:
+        affine[:3, :] *= scale
+    return affine
+
+
 def load_nifti_xyz(path: Path) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float64]]:
-    """Load one 3-D NIfTI volume as ``(X, Y, Z)`` float32 and ``(4, 4)`` float64 affine."""
+    """Load one 3-D NIfTI volume as ``(X, Y, Z)`` float32 and ``(4, 4)`` float64 mm affine."""
     image_file_error = _image_file_error()
     img = _load_3d_nifti_image(path, kind="SIAM v4 takes one 3-D NIfTI volume")
     try:
         data = np.asarray(img.get_fdata(dtype=np.float32), dtype=np.float32)
-        affine = np.asarray(img.affine, dtype=np.float64)
+        affine = _nifti_affine_mm(img)
     except (OSError, EOFError, zlib.error, ValueError, image_file_error) as error:
         raise InvalidInputError(f"Cannot read NIfTI image {path}: {error}") from error
     return data, affine
 
 
 def load_label_nifti_xyz(path: Path) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float64]]:
-    """Load one 3-D integer label NIfTI volume as ``(X, Y, Z)`` int32 and float64 affine."""
+    """Load one 3-D integer label NIfTI volume as ``(X, Y, Z)`` int32 and float64 mm affine."""
     image_file_error = _image_file_error()
     img = _load_3d_nifti_image(path, kind="expected 3-D label NIfTI volume")
     try:
         data = np.asarray(img.dataobj, dtype=np.int32)
-        affine = np.asarray(img.affine, dtype=np.float64)
+        affine = _nifti_affine_mm(img)
     except (OSError, EOFError, zlib.error, ValueError, image_file_error) as error:
         raise InvalidInputError(f"Cannot read NIfTI image {path}: {error}") from error
     return data, affine

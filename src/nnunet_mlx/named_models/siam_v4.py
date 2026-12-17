@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import gc
+import os
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Self, cast
+from typing import TYPE_CHECKING, Self, TypedDict, cast
 
 from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import (
@@ -36,6 +37,13 @@ if TYPE_CHECKING:
     from nnunet_mlx.prediction.inference import ArrayPredictor
     from nnunet_mlx.siam_v4.engine import PipelineResult
 
+
+class _CacheCheck(TypedDict):
+    """Declare the optional cache check independently for installations of core 0.3.8."""
+
+    missing_cached_files: str
+
+
 MODEL: ModelDeclaration = {
     "id": "siam-v4",
     "label": "SIAM v4 head tissue and sub-region segmentation",
@@ -43,6 +51,7 @@ MODEL: ModelDeclaration = {
     "readiness": READINESS,
     "run": "nnunet_mlx.named_models.siam_v4:run",
     "validate_arguments": "nnunet_mlx.named_models.siam_v4:validate_arguments",
+    **_CacheCheck(missing_cached_files="nnunet_mlx.named_models.siam_v4:missing_cached_files"),
     "estimate_peak_bytes": "nnunet_mlx.medmlx:estimate_peak_bytes",
     "cohort": "nnunet_mlx.named_models.siam_v4:load_model",
     "input_requirements": [
@@ -423,6 +432,35 @@ def validate_arguments(
         precision=precision,
     )
     validate_zoom_options(zoom, zoom_highres_only=zoom_highres_only, lowres=plan.lowres)
+
+
+def missing_cached_files(*, arguments: Mapping[str, object]) -> tuple[str, ...]:
+    """Return required SIAM v4 plan files not yet cached at the pinned revision.
+
+    Inspects the exact ``(lowres, regions, nb_fold)`` file plan against the
+    managed cache (or supplied ``weights_path``) using ``siam_v4.weights``
+    helpers without downloading weights or initializing any accelerator.
+    """
+    from nnunet_mlx.siam_v4.weights import missing_cached_plan_files
+
+    raw_weights_path = arguments.get("weights_path")
+    if raw_weights_path is None:
+        weights_path: PathLike | None = None
+    elif isinstance(raw_weights_path, str | os.PathLike):
+        weights_path = cast(PathLike, raw_weights_path)
+    else:
+        raise InvalidInputError(f"weights_path must be a path or None, got {raw_weights_path!r}")
+
+    # The hub has already bound and validated these arguments. Use the same
+    # resolver for defaults and for the files needed by each selected stage.
+    plan = _validate_model_options(
+        lowres=cast(bool, arguments.get("lowres", False)),
+        regions=cast(str | Sequence[str], arguments.get("regions", "none")),
+        nb_fold=cast(int, arguments.get("nb_fold", 0)),
+        regroup_regions=cast(bool, arguments.get("regroup_regions", False)),
+        precision=cast(str, arguments.get("precision", "fast-fp32")),
+    )
+    return missing_cached_plan_files(plan, weights_path=weights_path)
 
 
 def run(

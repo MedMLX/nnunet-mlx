@@ -12,6 +12,7 @@ from types import ModuleType, SimpleNamespace
 from typing import cast
 
 import numpy as np
+import numpy.typing as npt
 import pytest
 from medmlx_core.cli import evaluate_annotation
 from medmlx_core.errors import AssetNotReadyError, InvalidInputError, ModelExecutionError
@@ -1628,3 +1629,253 @@ def test_siam_v4_reads_dataset_json_from_weights_root_not_output_dir(
         {"value": 0, "name": "background"},
         {"value": 1, "name": "CSF_ventricles"},
     ]
+
+
+@pytest.mark.host
+def test_nifti_unit_normalization_and_mm_writes_on_flipped_translated_grid(
+    tmp_path: Path,
+) -> None:
+    """Normalize meter/mm/micron/unknown image & label affines to mm and declare mm on writes."""
+    from importlib import import_module
+
+    nib = import_module("nibabel")
+    # Flipped, permuted PIL grid with anisotropic spacing and non-zero translations (in mm).
+    base_mm = np.array(
+        [
+            [0.0, 0.0, -1.25, 42.5],
+            [-0.75, 0.0, 0.0, -18.25],
+            [0.0, -1.5, 0.0, 63.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    expected_canon_mm = np.array(
+        [
+            [1.25, 0.0, 0.0, 36.25],
+            [0.0, 0.75, 0.0, -25.0],
+            [0.0, 0.0, 1.5, 52.5],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    rng = np.random.default_rng(29)
+    vol = rng.normal(size=(10, 8, 6)).astype(np.float32)
+    labels = np.zeros((10, 8, 6), dtype=np.uint8)
+    labels[2:7, 1:5, 1:4] = 3
+
+    loaded_labels: dict[str, tuple[npt.NDArray[np.int32], npt.NDArray[np.float64]]] = {}
+    for unit, scale in (("meter", 1e-3), ("mm", 1.0), ("unknown", 1.0), ("micron", 1e3)):
+        encoded_affine = base_mm.copy()
+        encoded_affine[:3, :] *= scale
+
+        img_path = tmp_path / f"img_{unit}.nii.gz"
+        raw_img = nib.Nifti1Image(vol, encoded_affine)
+        raw_img.header.set_xyzt_units(xyz=unit)
+        nib.save(raw_img, img_path)
+
+        lab_path = tmp_path / f"lab_{unit}.nii.gz"
+        raw_lab = nib.Nifti1Image(labels, encoded_affine)
+        raw_lab.header.set_xyzt_units(xyz=unit)
+        nib.save(raw_lab, lab_path)
+
+        img_data, img_aff = load_nifti_xyz(img_path)
+        lab_data, lab_aff = load_label_nifti_xyz(lab_path)
+        loaded_labels[unit] = (lab_data, lab_aff)
+
+        np.testing.assert_allclose(img_data, vol, rtol=0, atol=1e-6)
+        np.testing.assert_array_equal(lab_data, labels)
+        np.testing.assert_allclose(img_aff, base_mm, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(lab_aff, base_mm, rtol=1e-5, atol=1e-5)
+        np.testing.assert_array_equal(img_aff[3], [0.0, 0.0, 0.0, 1.0])
+        np.testing.assert_array_equal(lab_aff[3], [0.0, 0.0, 0.0, 1.0])
+
+        stacked, geom = canonicalize_xyz([img_data], img_aff)
+        assert geom.orientation == ("P", "I", "L")
+        assert stacked.shape == (1, 8, 10, 6)
+        assert geom.native_spacing_zyx == pytest.approx((1.5, 0.75, 1.25), rel=1e-5, abs=1e-5)
+        np.testing.assert_allclose(geom.original_affine, base_mm, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(geom.canonical_affine, expected_canon_mm, rtol=1e-5, atol=1e-5)
+
+        crop_img, crop_mask, crop_aff = crop_region_xyz(img_data, lab_data > 0, img_aff)
+        assert crop_img.shape == crop_mask.shape
+        placed = place_label_on_target_grid(
+            crop_mask.astype(np.int16) * 3, crop_aff, (10, 8, 6), base_mm
+        )
+        np.testing.assert_array_equal(placed, labels)
+
+        canon_lab, _ = canonicalize_xyz([lab_data], lab_aff)
+        restored = canonical_seg_zyx_to_original_xyz(canon_lab[0].astype(np.int32), geom)
+        np.testing.assert_array_equal(restored, labels)
+
+        out_path = tmp_path / f"saved_{unit}.nii.gz"
+        save_nifti_array(restored, geom.original_affine, out_path)
+        saved = nib.load(out_path)
+        assert saved.header.get_xyzt_units() == ("mm", "unknown")
+        np.testing.assert_allclose(saved.affine, base_mm, rtol=1e-5, atol=1e-5)
+        np.testing.assert_array_equal(np.asarray(saved.dataobj), labels)
+
+    # Preserve mm/unknown equivalence bit-for-bit, and align meter labels onto micron grid in mm.
+    np.testing.assert_array_equal(loaded_labels["mm"][1], loaded_labels["unknown"][1])
+    meter_lab, meter_aff = loaded_labels["meter"]
+    _, micron_aff = loaded_labels["micron"]
+    _, crop_meter_mask, crop_meter_aff = crop_region_xyz(
+        vol, meter_lab > 0, meter_aff
+    )
+    cross_placed = place_label_on_target_grid(
+        crop_meter_mask.astype(np.int16) * 3, crop_meter_aff, (10, 8, 6), micron_aff
+    )
+    np.testing.assert_array_equal(cross_placed, labels)
+
+
+@pytest.mark.host
+def test_missing_cached_files_inspects_plan_and_pinned_revision_without_hub_or_mlx(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inspect exact region/fold cache readiness and pinned revision without downloads or MLX."""
+    cache_dir = tmp_path / "cache"
+    monkeypatch.setenv("MEDMLX_ASSET_CACHE", str(cache_dir))
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", None)
+
+    def forbid_accelerator(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("missing_cached_files must not touch MLX or accelerator runtime")
+
+    monkeypatch.setattr("nnunet_mlx.runtime.runtime_info", forbid_accelerator)
+    monkeypatch.setattr("nnunet_mlx.runtime.import_mlx", forbid_accelerator)
+
+    lowres_1_files = TISSUE_LOWRES.repo_files(1)
+    assert (
+        siam_v4.missing_cached_files(
+            arguments={"lowres": True, "regions": "none", "nb_fold": 1}
+        )
+        == lowres_1_files
+    )
+    assert not cache_dir.exists()
+
+    cascade_plan = resolve_model_plan(lowres=False, regions=["CSF", "Lesion"], nb_fold=2)
+    expected_cascade = tuple(
+        rel for rel in cascade_plan.required_repo_files() if rel != "config.json"
+    )
+    assert (
+        siam_v4.missing_cached_files(
+            arguments={"lowres": False, "regions": ["CSF", "Lesion"], "nb_fold": 2}
+        )
+        == expected_cascade
+    )
+
+    default_plan = resolve_model_plan(lowres=False, regions="none", nb_fold=0)
+    expected_default = tuple(
+        rel for rel in default_plan.required_repo_files() if rel != "config.json"
+    )
+    assert siam_v4.missing_cached_files(arguments={}) == expected_default
+
+    # Populate fold 0 of lowres tissue at the pinned revision (without config.json).
+    root = default_cache_root(HF_REPO)
+    for rel_path in lowres_1_files:
+        _stub_download(rel_path, revision=HF_REVISION, local_dir=root)
+
+    assert (
+        siam_v4.missing_cached_files(
+            arguments={"lowres": True, "regions": "none", "nb_fold": 1}
+        )
+        == ()
+    )
+    assert siam_v4.missing_cached_files(
+        arguments={"lowres": True, "regions": "none", "nb_fold": 2}
+    ) == (f"{TISSUE_LOWRES.rel_dir}/fold_1/checkpoint_final.safetensors",)
+
+    csf_lowres_spec = resolve_model_plan(lowres=True, regions="CSF", nb_fold=1).region_models[0]
+    assert (
+        siam_v4.missing_cached_files(
+            arguments={"lowres": True, "regions": "CSF", "nb_fold": 1}
+        )
+        == csf_lowres_spec.repo_files(1)
+    )
+
+    # Mismatched download commit is reported missing even with a matching folder revision marker.
+    ckpt = f"{TISSUE_LOWRES.rel_dir}/fold_0/checkpoint_final.safetensors"
+    records = root / ".cache/huggingface/download"
+    (records / f"{ckpt}.metadata").write_text("0" * 40 + "\netag\n0\n", encoding="utf-8")
+    marker = root / ".medmlx-revision"
+    marker.write_text(HF_REVISION + "\n", encoding="utf-8")
+    assert siam_v4.missing_cached_files(
+        arguments={"lowres": True, "regions": "none", "nb_fold": 1}
+    ) == (ckpt,)
+
+    # Without per-file download records, the folder marker must match pinned_revision().
+    for record in records.rglob("*.metadata"):
+        record.unlink()
+    assert (
+        siam_v4.missing_cached_files(
+            arguments={"lowres": True, "regions": "none", "nb_fold": 1}
+        )
+        == ()
+    )
+    with monkeypatch.context() as patch:
+        def other_revision(_model: str) -> str:
+            return "f" * 40
+
+        patch.setattr("nnunet_mlx.siam_v4.weights.pinned_revision", other_revision)
+        assert (
+            siam_v4.missing_cached_files(
+                arguments={"lowres": True, "regions": "none", "nb_fold": 1}
+            )
+            == lowres_1_files
+        )
+    marker.unlink()
+    assert (
+        siam_v4.missing_cached_files(
+            arguments={"lowres": True, "regions": "none", "nb_fold": 1}
+        )
+        == lowres_1_files
+    )
+
+    # Local weights_path inspects that folder directly without requiring revision metadata.
+    local_weights = tmp_path / "local_weights"
+    for rel_path in lowres_1_files:
+        dest = local_weights / rel_path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"local")
+    assert (
+        siam_v4.missing_cached_files(
+            arguments={
+                "weights_path": local_weights,
+                "lowres": True,
+                "regions": "none",
+                "nb_fold": 1,
+            }
+        )
+        == ()
+    )
+    assert siam_v4.missing_cached_files(
+        arguments={
+            "weights_path": local_weights,
+            "lowres": True,
+            "regions": "none",
+            "nb_fold": 2,
+        }
+    ) == (f"{TISSUE_LOWRES.rel_dir}/fold_1/checkpoint_final.safetensors",)
+    assert (
+        siam_v4.missing_cached_files(
+            arguments={
+                "weights_path": tmp_path / "missing_local",
+                "lowres": True,
+                "regions": "none",
+                "nb_fold": 1,
+            }
+        )
+        == lowres_1_files
+    )
+
+    bad_arguments: tuple[dict[str, object], ...] = (
+        {"lowres": "yes"},
+        {"nb_fold": -1},
+        {"nb_fold": True},
+        {"regions": "NotARegion"},
+        {"regions": [1]},
+        {"regions": "none", "regroup_regions": True},
+        {"weights_path": 123},
+    )
+    for bad in bad_arguments:
+        with pytest.raises(InvalidInputError):
+            siam_v4.missing_cached_files(arguments=bad)

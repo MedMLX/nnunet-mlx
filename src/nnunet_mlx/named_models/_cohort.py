@@ -56,5 +56,5 @@ class MultiImageModel(_LoadedModel):
         channels = input_channels(image_paths, self._channels)
         return self._model.segment_case(
             image_paths=list(channels.values()), output_dir=output_dir, overwrite=overwrite,
-            grid_of="image_paths",
+            grid_of=f"image_paths.{self._channels[0]}",
         )

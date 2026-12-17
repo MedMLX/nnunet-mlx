@@ -14,7 +14,7 @@ from medmlx_core.errors import AssetNotReadyError, MissingDependencyError
 from medmlx_core.files import PathLike
 from medmlx_core.weights import pinned_revision, weights_repo, weights_revision
 
-from nnunet_mlx.siam_v4.catalog import HF_REPO, HF_REVISION, ModelPlan
+from nnunet_mlx.siam_v4.catalog import HF_CONFIG_FILE, HF_REPO, HF_REVISION, ModelPlan
 
 _HF_TRUTHY: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 
@@ -162,7 +162,7 @@ def missing_plan_files(root: Path, plan: ModelPlan) -> list[str]:
     return [
         rel_path
         for rel_path in plan.required_repo_files()
-        if rel_path != "config.json" and not (root / rel_path).is_file()
+        if rel_path != HF_CONFIG_FILE and not (root / rel_path).is_file()
     ]
 
 
@@ -190,6 +190,37 @@ def _outdated_plan_files(root: Path, plan: ModelPlan, revision: str) -> list[str
         if not (root / rel_path).is_file()
         or (_recorded_commit(root, rel_path) or marker) != revision
     ]
+
+
+def missing_cached_plan_files(
+    plan: ModelPlan,
+    *,
+    weights_path: PathLike | None = None,
+) -> tuple[str, ...]:
+    """Return required plan files missing or not cached at the pinned revision.
+
+    Pure filesystem inspection: never creates directories, downloads files, or
+    imports Hugging Face or accelerator modules.
+    """
+    if weights_path is not None:
+        folder = Path(weights_path).expanduser()
+        if not folder.is_dir():
+            return tuple(
+                rel_path
+                for rel_path in plan.required_repo_files()
+                if rel_path != HF_CONFIG_FILE
+            )
+        return tuple(missing_plan_files(folder, plan))
+
+    repo = weights_repo("siam-v4") or HF_REPO
+    revision = pinned_revision("siam-v4") or HF_REVISION
+    root = default_cache_root(repo)
+    _require_private_managed_tree(root.parent.parent, root)
+    return tuple(
+        rel_path
+        for rel_path in _outdated_plan_files(root, plan, revision)
+        if rel_path != HF_CONFIG_FILE
+    )
 
 
 def _noop(_message: str) -> None:
@@ -237,7 +268,7 @@ def ensure_plan_weights(
     cache_root = root.parent.parent
     _require_private_managed_tree(cache_root, root)
     outdated = _outdated_plan_files(root, plan, revision)
-    if not set(outdated) - {"config.json"}:
+    if not set(outdated) - {HF_CONFIG_FILE}:
         notify(f"Using cached SIAM v4 weights in {root}.")
         return root, revision
 

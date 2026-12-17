@@ -194,12 +194,14 @@ def estimate_peak_bytes(
 def validate_arguments(
     *, overwrite: object = False, use_mirroring: object = True, step_fraction: object = 0.5,
     precision: str = "fast-fp32", folds: Sequence[int | str] | None = None,
-    fold: int | None = None, save_probabilities: object = False, **_: object,
+    fold: int | None = None, checkpoint_name: object = "checkpoint_final",
+    save_probabilities: object = False, **_: object,
 ) -> None:
     """Apply the predictor's option checks before opening images or resolving weights."""
     with _reported_as("input"):
         parse_boolean(overwrite, name="overwrite")
         parse_boolean(save_probabilities, name="save_probabilities")
+        _validate_checkpoint_name(checkpoint_name)
         _check_preparation(
             [fold] if fold is not None else folds, None, precision, step_fraction, use_mirroring,
         )

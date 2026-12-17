@@ -54,15 +54,16 @@ def _resolve_images(
 
 def validate_arguments(
     *, image_path: PathLike | None, image_paths: Sequence[PathLike] | None,
-    folds: Sequence[int | str] | None = None, precision: str = "fast-fp32",
-    step_fraction: float = 0.5, use_mirroring: bool = True, overwrite: bool = False,
-    save_probabilities: bool = False, **_: object,
+    folds: Sequence[int | str] | None = None, checkpoint_name: object = "checkpoint_final",
+    precision: str = "fast-fp32", step_fraction: float = 0.5, use_mirroring: bool = True,
+    overwrite: bool = False, save_probabilities: bool = False, **_: object,
 ) -> None:
-    """Check the channel input choice before weights or images are opened."""
+    """Check the channel input choice and predictor options before weights or images are opened."""
     _resolve_images(image_path, image_paths)
     medmlx.validate_arguments(
-        folds=folds, precision=precision, step_fraction=step_fraction,
-        use_mirroring=use_mirroring, overwrite=overwrite, save_probabilities=save_probabilities,
+        folds=folds, checkpoint_name=checkpoint_name, precision=precision,
+        step_fraction=step_fraction, use_mirroring=use_mirroring, overwrite=overwrite,
+        save_probabilities=save_probabilities,
     )
 
 

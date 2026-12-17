@@ -249,7 +249,8 @@ def test_hub_special_contracts_unmirrored_region_ignore_and_multichannel(
         isles_batch = loaded.run(
             image_paths={"adc": vol_a, "dwi": vol_b}, output_dir=tmp_path / "isles_batch",
         )
-    assert isles_single["artifacts"]["mask"].get("grid_of") == "image_paths"
+    for result in (isles_single, isles_batch):
+        assert result["artifacts"]["mask"].get("grid_of") == "image_paths.adc"
     np.testing.assert_array_equal(
         nib.load(isles_single["outputs"]["mask"]).dataobj,
         nib.load(isles_batch["outputs"]["mask"]).dataobj,

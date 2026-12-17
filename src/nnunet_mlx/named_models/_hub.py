@@ -227,7 +227,8 @@ class MultiChannelHubModel:
         return medmlx.segment_case(
             weights_path=lambda: self._folder(weights_path), configuration="3d_fullres",
             folds=["all"], use_mirroring=use_mirroring, image_paths=list(ordered.values()),
-            output_dir=output_dir, overwrite=overwrite, grid_of="image_paths",
+            output_dir=output_dir, overwrite=overwrite,
+            grid_of=f"image_paths.{self.channel_keys[0]}",
         )
 
     def load_model(

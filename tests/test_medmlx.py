@@ -1331,3 +1331,20 @@ def test_liver_preflight_rejects_invalid_steps(step: float) -> None:
     """A valid patch size must not hide invalid sliding-window settings."""
     with pytest.raises(InvalidInputError, match="step_fraction"):
         liver.validate_arguments(patch_size=128, precision="fast-fp32", step_fraction=step)
+
+
+@pytest.mark.host
+def test_folder_validate_arguments_rejects_invalid_checkpoint_name() -> None:
+    """Reject empty or invalid checkpoint_name in folder and shared preflight validation."""
+    folder_runner.validate_arguments(image_path="scan.nii.gz", image_paths=None)
+    folder_runner.validate_arguments(
+        image_path="scan.nii.gz", image_paths=None, checkpoint_name="checkpoint_best"
+    )
+    medmlx.validate_arguments(checkpoint_name="checkpoint_best")
+    for bad_ckpt in ("", "sub/ckpt", "sub\\ckpt", ".", "..", "bad\x00ckpt", None):
+        with pytest.raises(InvalidInputError, match="checkpoint_name"):
+            folder_runner.validate_arguments(
+                image_path="scan.nii.gz", image_paths=None, checkpoint_name=bad_ckpt
+            )
+        with pytest.raises(InvalidInputError, match="checkpoint_name"):
+            medmlx.validate_arguments(checkpoint_name=bad_ckpt)

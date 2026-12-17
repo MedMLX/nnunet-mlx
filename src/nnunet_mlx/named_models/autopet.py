@@ -67,7 +67,8 @@ def run(
         weights_path=lambda: model_folder("nnunet-autopet", weights_path),
         image_paths=list(channels.values()), output_dir=output_dir,
         configuration=_CONFIGURATION, overwrite=overwrite,
-        grid_of="image_paths", use_mirroring=use_mirroring, step_fraction=step_fraction,
+        grid_of=f"image_paths.{CHANNELS[0]}",
+        use_mirroring=use_mirroring, step_fraction=step_fraction,
     )
 
 
