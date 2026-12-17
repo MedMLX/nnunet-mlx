@@ -52,8 +52,8 @@ use the default profile. Released models from other trainers need the profile fo
 exact dataset, trainer and configuration, selected with `--source-profile` or
 `source_profile=`. Profiles marked `source-fp32` also need
 `--precision source-fp32`, or `precision="source-fp32"` in Python. Loading
-checks each checkpoint's trainer, configuration and plans against the selected profile. Profiles cover inference only, not training or
-segmentation quality.
+checks each checkpoint's trainer, configuration and plans against the selected profile.
+Profiles cover inference only.
 
 | Profile | Architecture | Configuration | Notes |
 | --- | --- | --- | --- |

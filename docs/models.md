@@ -125,15 +125,16 @@ separately from `siam` v0.3, leaving v0.3 weights and defaults unchanged.
   classes: `GM`, `Thal`, `deep_nuclei`, `WM`, `Cereb`, `CSF`, `Skull`, `Head`).
   `lowres=True` runs the 1 mm tissue model alone and writes `siamV04_res1mm_*`
   outputs isolated from 0.5 mm cache receipts.
-- **Sub-regions and regrouping:** `regions=` accepts `"none"`, `"all"`, or a
-  subset of `CSF`, `GM_allen`, `GM_AssN`, `WM`, `Cereb`, `deep_nuclei`, `Thal`,
-  `Head`, `Skull`, and `Lesion`. `lowres=True` selects the 1 mm `P4` checkpoints
-  for `CSF`, `Head`, and `deep_nuclei` while `Lesion` uses its 0.5 mm `P2`
-  checkpoint in both modes. `regroup_regions=True` merges only the requested
-  sub-regions into `All_lab_Allen_*` or `All_lab_AssN_*` plus `Lobes_*` using
-  the pinned upstream CSV tables; merging both `GM_allen` and `GM_AssN` is
-  rejected, `Lesion` remains separate, and tissues with fewer than 1,000 voxels
-  skip sub-region inference and keep their tissue fallback ID.
+- **Sub-regions:** `regions=` accepts `"none"`, `"all"`, or a subset of `CSF`,
+  `GM_allen`, `GM_AssN`, `WM`, `Cereb`, `deep_nuclei`, `Thal`, `Head`, `Skull`, and
+  `Lesion`. Tissues with fewer than 1,000 voxels skip sub-region inference and keep
+  their tissue fallback ID.
+- **Checkpoints:** `lowres=True` selects the 1 mm `P4` checkpoints for `CSF`, `Head`,
+  and `deep_nuclei`. `Lesion` uses its 0.5 mm `P2` checkpoint in both modes.
+- **Regrouping:** `regroup_regions=True` merges only the requested sub-regions into
+  `All_lab_Allen_*` or `All_lab_AssN_*` plus `Lobes_*` using the pinned upstream CSV
+  tables. `Lesion` remains separate, and merging both `GM_allen` and `GM_AssN` is
+  rejected.
 - **Options and limits:** supports `nb_fold`, `zoom` (`0`, `>0`, or `-1`
   auto-zoom), `zoom_highres_only`, `save_probabilities`, `save_highres`,
   `continue_existing`, and opt-in `precision="fast-fp16"`. 3D Slicer scene

@@ -82,14 +82,20 @@ map on the input grid as `outputs["mask"]`, with a `label_map` artifact listing 
 ### DKFZ Hub models
 
 Each DKFZ Hub runner downloads only the pinned `fold_all` checkpoint and its metadata.
-Mirrored checkpoints default to the publisher's mirroring axes; pass `use_mirroring=False`
-for one view (`nnunet-aortaseg2024` runs without mirroring). `nnunet-kits2023` decodes overlapping regions into kidney (1), tumor (2) and cyst (3),
-and `nnunet-emidec` decodes overlapping regions into cavity (1), myocardium (2),
-myocardial infarction (3) and no-reflow (4). Multi-channel runners (`nnunet-isles2022`,
-`nnunet-mama-mia`, `nnunet-msd-prostate`, `nnunet-brain-mets-lung-mri`,
-`nnunet-brats2024-gli`, `nnunet-brats2024-met`, `nnunet-wmh2017`, `nnunet-autopet2023`, `nnunet-brats2024-africa`, `nnunet-brats2024-goat`, `nnunet-brats2024-ped`, `nnunet-mrbrains2018`, `nnunet-msd-braintumour`, `nnunet-upenn-gbm`) accept co-registered
-NIfTI maps in `image_paths`. For offline use, run `nnunet-mlx download <model-id>` in
-advance or pass its printed folder as `weights_path`.
+
+- **Mirroring:** mirrored checkpoints default to the publisher's mirroring axes. Pass
+  `use_mirroring=False` for one view (`nnunet-aortaseg2024` runs without mirroring).
+- **Overlapping regions:** `nnunet-kits2023` decodes kidney (1), tumor (2) and cyst (3).
+  `nnunet-emidec` decodes cavity (1), myocardium (2), myocardial infarction (3) and
+  no-reflow (4).
+- **Multi-channel runners:** `nnunet-isles2022`, `nnunet-mama-mia`, `nnunet-msd-prostate`,
+  `nnunet-brain-mets-lung-mri`, `nnunet-brats2024-gli`, `nnunet-brats2024-met`,
+  `nnunet-wmh2017`, `nnunet-autopet2023`, `nnunet-brats2024-africa`,
+  `nnunet-brats2024-goat`, `nnunet-brats2024-ped`, `nnunet-mrbrains2018`,
+  `nnunet-msd-braintumour` and `nnunet-upenn-gbm` accept co-registered NIfTI maps in
+  `image_paths`.
+- **Offline use:** run `nnunet-mlx download <model-id>` in advance or pass its printed
+  folder as `weights_path`.
 
 ```python
 from nnunet_mlx.named_models import hepaticvessel
