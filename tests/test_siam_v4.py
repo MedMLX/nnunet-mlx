@@ -29,6 +29,7 @@ from nnunet_mlx.siam_v4.catalog import (
     resolve_model_plan,
 )
 from nnunet_mlx.siam_v4.engine import (
+    BG_LOGIT,
     load_stage,
     run_model_stage,
     run_pipeline,
@@ -414,6 +415,16 @@ def test_write_highres_from_logits_skips_when_tissue_highres_missing(tmp_path: P
     assert not out_path.exists()
 
 
+def _stub_download(filename: str, *, revision: str, local_dir: str | Path) -> str:
+    """Write a stub file and the commit record ``hf_hub_download`` keeps beside it."""
+    dest = Path(local_dir) / filename
+    record = Path(local_dir) / ".cache/huggingface/download" / f"{filename}.metadata"
+    for path, text in ((dest, "stub"), (record, f"{revision}\netag\n0\n")):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    return str(dest)
+
+
 @pytest.mark.host
 def test_selective_downloads_and_offline_rerun(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -429,10 +440,7 @@ def test_selective_downloads_and_offline_rerun(
             self, repo_id: str, filename: str, *, revision: str, local_dir: str | Path
         ) -> str:
             downloaded.append((repo_id, filename, revision))
-            dest = Path(local_dir) / filename
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(b"stub")
-            return str(dest)
+            return _stub_download(filename, revision=revision, local_dir=local_dir)
 
     monkeypatch.setitem(sys.modules, "huggingface_hub", _FakeHub("huggingface_hub"))
 
@@ -1195,31 +1203,39 @@ def test_weights_cache_root_privacy_offline_truthy_revision_and_hub_errors(
         def hf_hub_download(
             self, repo_id: str, filename: str, *, revision: str, local_dir: str | Path
         ) -> str:
-            del repo_id, revision
+            del repo_id
             downloaded.append(filename)
-            dest = Path(local_dir) / filename
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(b"stub")
-            return str(dest)
+            return _stub_download(filename, revision=revision, local_dir=local_dir)
 
     monkeypatch.setitem(sys.modules, "huggingface_hub", _FakeHub("huggingface_hub"))
     # Non-truthy HF_HUB_OFFLINE values allow Hub downloads rather than treating offline as active.
     monkeypatch.setenv("HF_HUB_OFFLINE", "no")
     root, _ = ensure_plan_weights(plan)
-    assert (root / ".medmlx-revision").read_text(encoding="utf-8").strip() == HF_REVISION
     assert len(downloaded) == 4
 
-    # Removing or corrupting .medmlx-revision fails offline and forces full refetch online.
-    (root / ".medmlx-revision").unlink()
+    # A folder-wide marker cannot vouch for a file recorded at another commit.
+    records = root / ".cache/huggingface/download"
+    checkpoint = next(name for name in downloaded if name.endswith(".safetensors"))
+    (records / f"{checkpoint}.metadata").write_text("0" * 40 + "\netag\n0\n", encoding="utf-8")
+    marker = root / ".medmlx-revision"
+    marker.write_text(HF_REVISION + "\n", encoding="utf-8")
     monkeypatch.setenv("HF_HUB_OFFLINE", "true")
-    with pytest.raises(AssetNotReadyError, match="lack verified revision"):
+    with pytest.raises(AssetNotReadyError, match="are not from revision"):
         ensure_plan_weights(plan)
-
     monkeypatch.setenv("HF_HUB_OFFLINE", "off")
     downloaded.clear()
     ensure_plan_weights(plan)
+    assert downloaded == [checkpoint]
+
+    # Files without download records are covered by the marker, and refetched without one.
+    for record in records.rglob("*.metadata"):
+        record.unlink()
+    downloaded.clear()
+    ensure_plan_weights(plan)
+    assert downloaded == []
+    marker.unlink()
+    ensure_plan_weights(plan)
     assert len(downloaded) == 4
-    assert (root / ".medmlx-revision").read_text(encoding="utf-8").strip() == HF_REVISION
 
     error_cls = cast(
         type[Exception],
@@ -1233,7 +1249,7 @@ def test_weights_cache_root_privacy_offline_truthy_revision_and_hub_errors(
             del repo_id, filename, revision, local_dir
             raise error_cls("hub transport error")
 
-    (root / ".medmlx-revision").unlink()
+    (root / checkpoint).unlink()
     monkeypatch.setitem(sys.modules, "huggingface_hub", _FailingHub("huggingface_hub"))
     with pytest.raises(AssetNotReadyError, match="Failed to download"):
         ensure_plan_weights(plan)
@@ -1243,7 +1259,7 @@ def test_weights_cache_root_privacy_offline_truthy_revision_and_hub_errors(
 def test_engine_device_restore_fallback_staged_highres_preflight_and_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Guard device fallback, staged highres, stale optional pruning, preflight, and clear_cache."""
+    """Guard bounded-memory routes, staged highres, stale pruning, preflight, and clear_cache."""
     affine = np.eye(4, dtype=np.float64)
     vol = np.zeros((4, 4, 4), dtype=np.float32)
     img_path = tmp_path / "case.nii.gz"
@@ -1312,9 +1328,16 @@ def test_engine_device_restore_fallback_staged_highres_preflight_and_cleanup(
     monkeypatch.setattr("nnunet_mlx.siam_v4.engine.load_stage", fake_load_stage)
     monkeypatch.setattr("nnunet_mlx.siam_v4.engine.preprocess_raw_case", fake_preprocess)
 
-    # 1. device_class_restore_supported is checked BEFORE predict_mapped_ensemble / streaming.
-    def fail_device(*_args: object, **_kwargs: object) -> object:
-        raise AssertionError("entered device path when device_class_restore_supported=False")
+    # 1. Without on-device class restoration, a large ensemble still uses the mapped score
+    # volume, and a small one falls back to host logits.
+    def no_streaming(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    def mapped_zeros(
+        *_args: object, background_override: float, **_kwargs: object
+    ) -> tuple[RestoredPrediction, float]:
+        assert background_override == BG_LOGIT
+        return RestoredPrediction(np.zeros((4, 4, 4), dtype=np.uint16), None), 0.0
 
     def unsupported_device_restore(*_args: object, **_kwargs: object) -> bool:
         return False
@@ -1331,25 +1354,31 @@ def test_engine_device_restore_fallback_staged_highres_preflight_and_cleanup(
         "nnunet_mlx.siam_v4.engine.device_class_restore_supported", unsupported_device_restore
     )
     monkeypatch.setattr(
-        "nnunet_mlx.siam_v4.engine.predict_streaming_restored_segmentation", fail_device
+        "nnunet_mlx.siam_v4.engine.predict_streaming_restored_segmentation", no_streaming
     )
-    monkeypatch.setattr("nnunet_mlx.siam_v4.engine.predict_mapped_ensemble", fail_device)
+    monkeypatch.setattr("nnunet_mlx.siam_v4.engine.predict_mapped_ensemble", mapped_zeros)
     monkeypatch.setattr("nnunet_mlx.siam_v4.engine.restore_prediction", argmax_restore)
 
-    csf_seg = tmp_path / "csf_out" / "r1_siamV04_res1mm_case.nii.gz"
-    res = run_model_stage(
-        weights_root=tmp_path / "weights",
-        spec=csf_spec,
-        folds=(0, 1),
-        data_czyx=vol[np.newaxis, ...],
-        geom=geom,
-        input_spacing_zyx=(1.0, 1.0, 1.0),
-        output_seg_path=csf_seg,
-        input_files=(img_path,),
-        receipt_identity={"k": 0},
-    )
-    assert res.seg_path.is_file()
-    assert clear_calls == 1
+    foreground: dict[str, float] = {}
+    for name, use_map in (("mapped", True), ("host", False)):
+        def map_scores(*_args: object, mapped: bool = use_map) -> bool:
+            return mapped
+
+        monkeypatch.setattr("nnunet_mlx.siam_v4.engine.should_map_fold_scores", map_scores)
+        res = run_model_stage(
+            weights_root=tmp_path / "weights",
+            spec=csf_spec,
+            folds=(0, 1),
+            data_czyx=vol[np.newaxis, ...],
+            geom=geom,
+            input_spacing_zyx=(1.0, 1.0, 1.0),
+            output_seg_path=tmp_path / name / "r1_siamV04_res1mm_case.nii.gz",
+            input_files=(img_path,),
+            receipt_identity={"k": 0},
+        )
+        foreground[name] = float(load_label_nifti_xyz(res.seg_path)[0].mean())
+    assert foreground == {"mapped": 0.0, "host": 1.0}
+    assert clear_calls == 2
 
     # 2. Failed bg_in_mask check avoids publishing staged save_highres_path and clears cache.
     def fake_write_highres(
@@ -1399,7 +1428,7 @@ def test_engine_device_restore_fallback_staged_highres_preflight_and_cleanup(
             stale_optional_paths=(stale_proba,),
             continue_existing=True,
         )
-    assert clear_calls == 2
+    assert clear_calls == 3
     assert not stage_hr.exists()
     assert stale_proba.is_file()
 
@@ -1437,3 +1466,165 @@ def test_engine_device_restore_fallback_staged_highres_preflight_and_cleanup(
             weights_revision=None,
             plan=cascade_plan,
         )
+
+
+@pytest.mark.host
+def test_siam_v4_reads_dataset_json_from_weights_root_not_output_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Region artifacts, stage metadata, and scenes read dataset.json from weights_root."""
+    affine = np.eye(4, dtype=np.float64)
+    vol = np.zeros((12, 12, 12), dtype=np.float32)
+    img_path = tmp_path / "case.nii.gz"
+    save_nifti_array(vol, affine, img_path)
+    plan = resolve_model_plan(lowres=True, regions="CSF", nb_fold=1)
+    csf_spec = plan.region_models[0]
+    weights_root = tmp_path / "weights"
+
+    for rel_dir, labels_payload in (
+        (TISSUE_LOWRES.rel_dir, {"background": 0, "CSF": 6}),
+        (csf_spec.rel_dir, {"background": 0, "CSF_ventricles": 1}),
+    ):
+        model_dir = weights_root / rel_dir
+        (model_dir / "fold_0").mkdir(parents=True)
+        (model_dir / "plans.json").write_text('{"plans_name": "nnUNetPlans"}', encoding="utf-8")
+        (model_dir / "dataset.json").write_text(
+            json.dumps({"labels": labels_payload}), encoding="utf-8"
+        )
+        (model_dir / "fold_0" / "checkpoint_final.safetensors").write_bytes(b"ckpt")
+
+    stub_mx = SimpleNamespace(
+        float16="f16",
+        reset_peak_memory=lambda: None,
+        get_peak_memory=lambda: 256,
+        clear_cache=lambda: None,
+    )
+
+    def fake_logits(_arr: object) -> np.ndarray:
+        return np.ones((2, 12, 12, 12), dtype=np.float32)
+
+    def fake_load_stage(
+        wroot: Path, spec_arg: object, *_args: object, **_kwargs: object
+    ) -> tuple[ModelBundle, SimpleNamespace]:
+        rel = getattr(spec_arg, "rel_dir", TISSUE_LOWRES.rel_dir)
+        return (
+            _stub_binary_bundle(wroot / rel),
+            SimpleNamespace(
+                models=[None],
+                patch_size=(12, 12, 12),
+                predict_logits_from_preprocessed_data=fake_logits,
+            ),
+        )
+
+    def fake_preprocess(
+        data: object, props: object, *_args: object, **_kwargs: object
+    ) -> SimpleNamespace:
+        raw_props = dict(cast(dict[str, object], props)) if isinstance(props, dict) else {}
+        arr = np.asarray(data, dtype=np.float32)
+        spatial = (int(arr.shape[1]), int(arr.shape[2]), int(arr.shape[3]))
+        return SimpleNamespace(
+            data=arr,
+            properties={
+                **raw_props,
+                "shape_after_cropping_and_before_resampling": spatial,
+                "shape_before_cropping": spatial,
+                "bbox_used_for_cropping": tuple((0, size) for size in spatial),
+            },
+            previous_stage=None,
+        )
+
+    def fake_restore(
+        _inference: object, properties: dict[str, object], *_args: object, **_kwargs: object
+    ) -> RestoredPrediction:
+        shape = cast(tuple[int, int, int], properties["shape_before_cropping"])
+        val = 6 if shape == (12, 12, 12) else 1
+        return RestoredPrediction(
+            segmentation=np.full(shape, val, dtype=np.uint16), probabilities=None,
+        )
+
+    def fake_infer(*_args: object, **_kwargs: object) -> tuple[object, float]:
+        return np.ones((1, 12, 12, 12), dtype=np.float32), 0.0
+
+    monkeypatch.setattr("nnunet_mlx.runtime.runtime_info", lambda: SimpleNamespace(backend="metal"))
+    monkeypatch.setattr("nnunet_mlx.siam_v4.engine.import_mlx", lambda: (stub_mx, None))
+    monkeypatch.setattr("nnunet_mlx.siam_v4.engine.load_stage", fake_load_stage)
+    monkeypatch.setattr("nnunet_mlx.siam_v4.engine.preprocess_raw_case", fake_preprocess)
+    def disallow_device_restore(*_args: object, **_kwargs: object) -> bool:
+        return False
+
+    def no_streaming(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(
+        "nnunet_mlx.siam_v4.engine.device_class_restore_supported", disallow_device_restore
+    )
+    monkeypatch.setattr(
+        "nnunet_mlx.siam_v4.engine.predict_streaming_restored_segmentation", no_streaming
+    )
+    monkeypatch.setattr("nnunet_mlx.siam_v4.engine.infer_prediction", fake_infer)
+    monkeypatch.setattr("nnunet_mlx.siam_v4.engine.restore_inference", fake_restore)
+    monkeypatch.setattr("nnunet_mlx.siam_v4.engine.restore_prediction", fake_restore)
+
+    # Intercept write_slicer_scenes arguments to confirm weights_root dataset.json paths pass.
+    seen_scenes: list[tuple[Path | None, dict[Path, Path] | None]] = []
+    real_write_scenes = write_slicer_scenes
+
+    def spy_write_scenes(**kwargs: object) -> object:
+        seen_scenes.append((
+            cast(Path | None, kwargs.get("tissue_dataset_json")),
+            cast(dict[Path, Path] | None, kwargs.get("region_dataset_jsons")),
+        ))
+        return real_write_scenes(
+            image_path=cast(Path, kwargs["image_path"]),
+            tissue_seg_path=cast(Path, kwargs["tissue_seg_path"]),
+            output_dir=cast(Path, kwargs["output_dir"]),
+            region_files=cast(list[Path], kwargs["region_files"]),
+            tissue_dataset_json=cast(Path | None, kwargs.get("tissue_dataset_json")),
+            region_dataset_jsons=cast(dict[Path, Path] | None, kwargs.get("region_dataset_jsons")),
+            overwrite=cast(bool, kwargs.get("overwrite", False)),
+        )
+
+    monkeypatch.setattr("nnunet_mlx.siam_v4.engine.write_slicer_scenes", spy_write_scenes)
+
+    out_dir = tmp_path / "out_weights_ds"
+    assert csf_spec.output_subdir is not None
+    reg_out = out_dir / csf_spec.output_subdir
+    reg_out.mkdir(parents=True)
+    # Seed misleading dataset.json in output_dir; lookup must still read weights_root.
+    (out_dir / "dataset.json").write_text('{"labels": {"wrong_tissue": 99}}', encoding="utf-8")
+    (reg_out / "dataset.json").write_text('{"labels": {"wrong_region": 99}}', encoding="utf-8")
+
+    result = siam_v4.run(
+        image_path=img_path,
+        output_dir=out_dir,
+        weights_path=weights_root,
+        lowres=True,
+        regions="CSF",
+        nb_fold=1,
+        slicer_scene=True,
+        overwrite=True,
+    )
+    role = f"region_{csf_spec.region_name}"
+    assert result["artifacts"][role].get("labels") == [
+        {"value": 0, "name": "background"},
+        {"value": 1, "name": "CSF_ventricles"},
+    ]
+    assert seen_scenes == [(
+        weights_root / TISSUE_LOWRES.rel_dir / "dataset.json",
+        {reg_out: weights_root / csf_spec.rel_dir / "dataset.json"},
+    )]
+    (reg_out / "dataset.json").write_text('{"labels": {"stale": 99}}', encoding="utf-8")
+    cached_run = siam_v4.run(
+        image_path=img_path,
+        output_dir=out_dir,
+        weights_path=weights_root,
+        lowres=True,
+        regions="CSF",
+        nb_fold=1,
+        slicer_scene=True,
+        continue_existing=True,
+    )
+    assert cached_run["artifacts"][role].get("labels") == [
+        {"value": 0, "name": "background"},
+        {"value": 1, "name": "CSF_ventricles"},
+    ]

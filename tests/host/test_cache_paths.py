@@ -497,10 +497,17 @@ def test_storage_filesystem_cases_and_labels_contracts(
     (cases_dir / "bad_000².nii.gz").write_bytes(b"img")
     with pytest.raises(ContractError, match="four-digit channel suffix"):
         discover_input_cases(cases_dir, ".nii.gz")
+    (cases_dir / "bad_000².nii.gz").unlink()
+    (cases_dir / "mixed_0000.Nii.Gz").write_bytes(b"img")
+    with pytest.raises(ContractError, match=r"rename 'mixed_0000\.Nii\.Gz'"):
+        discover_input_cases(cases_dir, ".nii.gz")
 
-    # labels.py rejects duplicate class IDs and invalid regions_class_order.
-    with pytest.raises(ContractError, match="unique label IDs"):
-        parse_dataset_label_semantics({"labels": {"background": 0, "a": 1, "b": 1}})
+    # labels.py joins the names of one class and rejects an invalid regions_class_order.
+    shared = parse_dataset_label_semantics({"labels": {"background": 0, "a": 1, "b": 1, "c": 2}})
+    assert shared.output_channels == 3
+    assert [(label.name, label.value) for label in shared.label_table] == [
+        ("background", 0), ("a / b", 1), ("c", 2),
+    ]
     with pytest.raises(ContractError, match=r"1\.\.65535"):
         parse_dataset_label_semantics({
             "labels": {"background": 0, "r": [1, 2], "sub": 2},

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import tempfile
 from collections import deque
-from collections.abc import Callable, Generator, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence, Set
 from concurrent.futures import Future, ProcessPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
@@ -16,10 +17,9 @@ from time import perf_counter
 from typing import TYPE_CHECKING
 
 import numpy as np
-from medmlx_core.files import write_atomic
 
 from nnunet_mlx.contracts import parse_integer, parse_string
-from nnunet_mlx.data.cases import RawInputCase, discover_input_cases
+from nnunet_mlx.data.cases import RawInputCase, discover_input_cases, matches_file_ending
 from nnunet_mlx.errors import ContractError
 from nnunet_mlx.model.folder import ModelBundle
 from nnunet_mlx.prediction.export import (
@@ -46,6 +46,7 @@ from nnunet_mlx.prediction.io import (
 )
 from nnunet_mlx.prediction.sliding_window import compute_steps
 from nnunet_mlx.runtime import compile_inference_model
+from nnunet_mlx.storage.filesystem import publish_files, require_distinct_outputs
 from nnunet_mlx.storage.imageio import (
     image_reader_input_sidecars,
     segmentation_reader_input_sidecar,
@@ -369,15 +370,15 @@ class ModelFolderPredictor:
         if logits_path is not None:
             if isinstance(inference, RestoredPrediction):
                 raise ContractError("requested logits export lacks host logits")
-            def write_logits(staged: Path) -> None:
+            logits_path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(
+                prefix=f".{logits_path.name}.", dir=logits_path.parent
+            ) as staging:
+                staged = Path(staging) / logits_path.name
                 # Passing a stream preserves the exact filename, even without .npy.
                 with staged.open("wb") as stream:
                     np.save(stream, inference)
-
-            try:
-                write_atomic(logits_path, write_logits, overwrite=overwrite)
-            except FileExistsError as error:
-                raise ContractError(f"logits destination already exists: {logits_path}") from error
+                publish_files(((staged, logits_path),), overwrite=overwrite, name="logits")
         patch = self.predictor.patch_size
         padded = tuple(
             max(size, tile)
@@ -452,11 +453,14 @@ class ModelFolderPredictor:
         cases = discover_input_cases(input_folder, self.bundle.file_ending)
         selected = cases[part_id::num_parts]
         destination = _prepare_prediction_folder(output_folder)
+        require_distinct_outputs((case.identifier for case in cases), destination)
+        input_identities = {_file_identity(file) for case in cases for file in case.image_files}
         previous = _previous_stage_folder(previous_stage_folder)
         plans, skipped = self._prediction_case_plans(
             selected,
             destination,
             previous,
+            input_identities=input_identities,
             save_probabilities=save_probabilities,
             continue_existing=continue_existing,
             overwrite=overwrite or continue_existing,
@@ -485,6 +489,7 @@ class ModelFolderPredictor:
         destination: Path,
         previous_stage_folder: Path | None,
         *,
+        input_identities: Set[tuple[int, int]],
         save_probabilities: bool,
         continue_existing: bool,
         overwrite: bool,
@@ -493,6 +498,8 @@ class ModelFolderPredictor:
 
         With ``continue_existing`` a case whose receipt matches the current prediction
         identity is skipped; otherwise existing outputs raise unless ``overwrite``.
+        ``input_identities`` covers the whole input folder, so no partition can
+        replace an image that another one reads.
         """
         plans: list[_PredictionCasePlan] = []
         skipped: list[str] = []
@@ -525,6 +532,7 @@ class ModelFolderPredictor:
             )
             require_prediction_destination(generation, overwrite=overwrite, input_files=inputs,
                                            extra_paths=(completion_receipt_path(prefix),))
+            _require_unshared_inputs(generation, input_identities)
             if continue_existing:
                 expected = (generation if save_probabilities
                             else replace(generation, probabilities=None, properties=None))
@@ -918,20 +926,34 @@ def _previous_stage_folder(folder: str | Path | None) -> Path | None:
 def _resolve_previous_stage_file(
     entries: Sequence[Path], folder: Path, identifier: str, file_ending: str,
 ) -> Path:
-    """Resolve a case's previous-stage label file case-insensitively."""
-    expected_name = f"{identifier}{file_ending}"
-    expected_folded = expected_name.casefold()
-    matches = [path for path in entries if path.name.casefold() == expected_folded]
+    """Find the one previous-stage label file named exactly for this case."""
+    matches = [
+        path for path in entries
+        if matches_file_ending(path.name, file_ending)
+        and path.name[: -len(file_ending)] == identifier
+    ]
     if len(matches) > 1:
-        exact_stem = [
-            path for path in matches if path.name[: -len(file_ending)] == identifier
-        ]
-        if len(exact_stem) == 1:
-            return exact_stem[0]
         raise ContractError(
             f"ambiguous previous-stage file for case {identifier!r}: {matches}"
         )
-    return matches[0] if matches else folder / expected_name
+    if not matches:
+        raise ContractError(
+            f"previous-stage prediction {identifier}{file_ending} is missing from {folder}"
+        )
+    return matches[0]
+
+
+def _require_unshared_inputs(files: ExportedFiles, inputs: Set[tuple[int, int]]) -> None:
+    """Keep one case's outputs from replacing another case's input image."""
+    for path in files.paths:
+        if path.exists() and _file_identity(path) in inputs:
+            raise ContractError(f"prediction output would replace an input image: {path}")
+
+
+def _file_identity(path: Path) -> tuple[int, int]:
+    """Identify a file by device and inode, so links and case variants compare equal."""
+    metadata = path.stat()
+    return metadata.st_dev, metadata.st_ino
 
 
 def _case_input_files(

@@ -130,8 +130,8 @@ def ctbl_from_labels(
     write_ctbl(entries, path)
 
 
-def _dataset_labels(folder: Path) -> dict[str, int] | None:
-    ds_path = folder / "dataset.json"
+def _dataset_labels(path: Path) -> dict[str, int] | None:
+    ds_path = path / "dataset.json" if path.is_dir() else path
     if not ds_path.is_file():
         return None
     raw = read_json_object(ds_path).get("labels")
@@ -518,6 +518,8 @@ def write_slicer_scenes(
     regroup_merged_path: Path | None = None,
     regroup_lobe_path: Path | None = None,
     regroup_table_name: str | None = None,
+    tissue_dataset_json: Path | None = None,
+    region_dataset_jsons: Mapping[Path, Path] | None = None,
     scene_dir: Path | None = None,
     visible_regions: tuple[str, ...] = ("GM",),
     overwrite: bool = False,
@@ -580,7 +582,9 @@ def write_slicer_scenes(
         write_atomic(dst_path, lambda staged, data=src_bytes: staged.write_bytes(data))
 
     ctbl_tissue = target_dir / "tissue.ctbl"
-    tissue_labels = _dataset_labels(output_dir)
+    tissue_labels = _dataset_labels(
+        tissue_dataset_json if tissue_dataset_json is not None else output_dir
+    )
     if tissue_labels is not None:
         ctbl_from_labels(tissue_labels, ctbl_tissue, colors)
     else:
@@ -589,7 +593,12 @@ def write_slicer_scenes(
 
     region_ctbl: dict[Path, Path | None] = {}
     for rdir in region_dirs:
-        labels = _dataset_labels(rdir)
+        reg_source = (
+            region_dataset_jsons[rdir]
+            if region_dataset_jsons is not None and rdir in region_dataset_jsons
+            else rdir
+        )
+        labels = _dataset_labels(reg_source)
         if labels is not None:
             ctbl_path = target_dir / f"{rdir.name}.ctbl"
             ctbl_from_labels(labels, ctbl_path, colors)

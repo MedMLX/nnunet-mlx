@@ -168,6 +168,15 @@ def _read_legacy_checkpoint(source: Path) -> object:
     return raw
 
 
+def _same_instance(left: CheckpointFileStamp, right: CheckpointFileStamp) -> bool:
+    """Compare stamps around a read, ignoring the change time.
+
+    Cloud-synced folders download a placeholder on first read, which updates only
+    the change time.
+    """
+    return left._replace(ctime_ns=0) == right._replace(ctime_ns=0)
+
+
 def _load_stamped_checkpoint(path: Path) -> tuple[UpstreamCheckpoint, CheckpointFileStamp]:
     """Read an upstream checkpoint while checking its file instance stays unchanged."""
     if not path.is_file():
@@ -178,7 +187,7 @@ def _load_stamped_checkpoint(path: Path) -> tuple[UpstreamCheckpoint, Checkpoint
         after = checkpoint_file_stamp(path)
     except OSError as error:
         raise ContractError(f"cannot stat upstream checkpoint {path}: {error}") from error
-    if before != after:
+    if not _same_instance(before, after):
         raise ContractError(f"upstream checkpoint changed during conversion: {path}")
     return checkpoint, after
 
@@ -311,7 +320,7 @@ def convert_trained_model(
                     raise ContractError(
                         f"cannot stat upstream checkpoint {path}: {error}"
                     ) from error
-                if current_stamp != first_stamp:
+                if not _same_instance(current_stamp, first_stamp):
                     raise ContractError(f"upstream checkpoint changed during conversion: {path}")
                 checkpoint, stamp = first, first_stamp
             else:
@@ -343,13 +352,13 @@ def convert_trained_model(
                     dropped_source_keys=converted.dropped_keys,
                 ),
             )
-            # File size, timestamps, device, and inode detect retrained or replaced checkpoints.
+            # Size, timestamps and inode detect retrained or replaced checkpoints. The
+            # device number is left out because it changes when a drive is remounted.
             entries.append({
                 "fold": fold, "checkpoint": MLX_CHECKPOINT,
                 "source_checkpoint": checkpoint_name,
                 "source_size_bytes": stamp.size,
                 "source_mtime_ns": stamp.mtime_ns,
-                "source_device": stamp.device,
                 "source_inode": stamp.inode,
                 "source_ctime_ns": stamp.ctime_ns,
             })
@@ -478,11 +487,16 @@ def _select_cache_target(
     disambiguated = dataset_cache / _disambiguated_cache_name(
         cache_folder, source_identity, checkpoint_name
     )
+    primary = dataset_cache / cache_folder.name
     if checkpoint_name not in _DEFAULT_CACHE_CHECKPOINTS:
+        # v0.12.0 kept every checkpoint name under the primary entry.
+        if not disambiguated.exists() and _owned_cache_for_checkpoint(
+            primary, source_identity, checkpoint_name
+        ):
+            return primary
         return disambiguated
     if _owned_cache_for_checkpoint(disambiguated, source_identity, checkpoint_name):
         return disambiguated
-    primary = dataset_cache / cache_folder.name
     if not primary.exists() and not primary.is_symlink():
         return primary
     if _owned_cache_for_checkpoint(primary, source_identity, checkpoint_name):
@@ -686,14 +700,13 @@ def _conversion_is_current(
             return False
     except ContractError:
         return False
-    recorded: dict[object, tuple[object, object, object, object, object, object]] = {}
+    recorded: dict[object, tuple[object, object, object, object, object]] = {}
     for value in parse_sequence(manifest.get("folds"), name="conversion folds"):
         entry = parse_mapping(value, name="conversion fold")
         recorded[entry.get("fold")] = (
             entry.get("source_checkpoint"),
             entry.get("source_size_bytes"),
             entry.get("source_mtime_ns"),
-            entry.get("source_device"),
             entry.get("source_inode"),
             entry.get("source_ctime_ns"),
         )
@@ -704,13 +717,14 @@ def _conversion_is_current(
             file_stamp = checkpoint_file_stamp(folder / f"fold_{fold}" / checkpoint_name)
         except OSError:
             return False
-        if recorded[fold] != (
-            checkpoint_name,
-            file_stamp.size,
-            file_stamp.mtime_ns,
-            file_stamp.device,
-            file_stamp.inode,
-            file_stamp.ctime_ns,
+        checkpoint, size, mtime_ns, inode, ctime_ns = recorded[fold]
+        if (checkpoint, size, mtime_ns) != (
+            checkpoint_name, file_stamp.size, file_stamp.mtime_ns,
+        ):
+            return False
+        # Conversions written by v0.12.0 and earlier record only size and mtime.
+        if (inode, ctime_ns) not in (
+            (None, None), (file_stamp.inode, file_stamp.ctime_ns),
         ):
             return False
     return True

@@ -30,11 +30,11 @@ from nnunet_mlx.prediction.export import (
     require_prediction_destination,
 )
 from nnunet_mlx.prediction.inference import probabilities_to_segmentation
+from nnunet_mlx.storage.filesystem import require_distinct_outputs
 from nnunet_mlx.storage.properties import load_properties_pickle
 
 type FloatArray = npt.NDArray[np.float32]
 
-_MAX_PROBABILITY_BYTES = 16 << 30
 _PROBABILITY_READ_BYTES = 16 << 20
 
 
@@ -48,7 +48,7 @@ def average_probability_files(
     Exported arrays use the selected reader's array grid; a reorienting reader can
     differ from the source file's axis order. This function checks shapes, not geometry.
     With ``semantics``, the channel count must equal ``semantics.output_channels`` and
-    class-based files must sum to 1 over channels in float64 within
+    class-based files must sum to 1 over channels within
     ``max(1e-5, 4 * C * eps_float32)``. Returns the float32 mean.
 
     Raises:
@@ -183,6 +183,7 @@ def ensemble_folders(
                 f"ensemble input folders must contain the same case files: {source}"
             )
     case_files = sorted(files_per_folder[0])
+    require_distinct_outputs((name[:-4] for name in case_files), destination)
     for name in case_files:
         for source in sources:
             properties_file = (source / name).with_suffix(".pkl")
@@ -246,9 +247,6 @@ def _load_probabilities(path: Path, semantics: LabelSemantics | None) -> FloatAr
                     raise ContractError("probability files require channel-first 2-D/3-D arrays")
                 count = math.prod(shape)
                 raw_bytes = count * dtype.itemsize
-                float32_bytes = count * np.dtype(np.float32).itemsize
-                if raw_bytes > _MAX_PROBABILITY_BYTES or float32_bytes > _MAX_PROBABILITY_BYTES:
-                    raise ContractError(f"probability array exceeds 16 GiB limit: {path}")
                 if info.file_size != stream.tell() + raw_bytes:
                     raise ContractError(
                         f"probability payload length does not match its shape: {path}"
@@ -296,10 +294,11 @@ def _load_probabilities(path: Path, semantics: LabelSemantics | None) -> FloatAr
         if values.shape[0] != semantics.output_channels:
             raise ContractError("ensemble probabilities do not match dataset output channels")
         tolerance = max(1e-5, 4 * values.shape[0] * float(np.finfo(np.float32).eps))
-        if not semantics.has_regions and not np.allclose(
-            values.sum(axis=0, dtype=np.float64), 1, rtol=0, atol=tolerance,
-        ):
-            raise ContractError("class probabilities must sum to one")
+        if not semantics.has_regions:
+            # Adding C float32 channels rounds by less than C * eps, inside the tolerance.
+            sums = values.sum(axis=0)
+            if max(1 - float(sums.min()), float(sums.max()) - 1) > tolerance:
+                raise ContractError("class probabilities must sum to one")
     return values
 
 

@@ -33,10 +33,18 @@ from nnunet_mlx.prediction.ensembling import (
     merge_probability_files,
     validate_ensemble_properties,
 )
-from nnunet_mlx.prediction.export import RestoredPrediction, export_prediction
+from nnunet_mlx.prediction.export import (
+    ExportedFiles,
+    RestoredPrediction,
+    export_prediction,
+    prediction_is_complete,
+)
+from nnunet_mlx.storage.filesystem import publish_files
 
 if TYPE_CHECKING:
     from mlx.core import array
+
+    from nnunet_mlx.prediction.pipeline import ModelFolderPredictor
 
 pytestmark = pytest.mark.host
 
@@ -375,6 +383,39 @@ def test_publication_race_preserves_competitor_and_rolls_back_owned_files(
         )
 
 
+def test_export_without_hard_links_keeps_outputs_and_receipts(exfat_volume: Path) -> None:
+    """exFAT publication still refuses existing files, rolls back and records a valid receipt."""
+    prediction = RestoredPrediction(
+        np.ones((2, 3, 4), dtype=np.uint16), np.ones((1, 2, 3, 4), dtype=np.float32),
+    )
+    prefix = exfat_volume / "case"
+
+    def export(*, overwrite: bool) -> ExportedFiles:
+        return export_prediction(
+            prediction,
+            {"spacing": (1, 1, 1), "nibabel_stuff": {"original_affine": np.eye(4)}},
+            prefix, file_ending=".nii.gz", image_reader_writer="NibabelIO",
+            overwrite=overwrite, completion_identity={"case": 1},
+        )
+
+    files = export(overwrite=False)
+    assert prediction_is_complete(prefix, files, {"case": 1})
+    with pytest.raises(ContractError, match="already exist"):
+        export(overwrite=False)
+
+    staged = exfat_volume / "staged"
+    staged.mkdir()
+    pairs: list[tuple[Path, Path]] = []
+    for name in ("first", "second"):
+        (staged / name).write_bytes(b"new")
+        pairs.append((staged / name, exfat_volume / name))
+    pairs[1][1].write_bytes(b"competitor")
+    with pytest.raises(ContractError, match="cannot publish output"):
+        publish_files(pairs, overwrite=False, name="output")
+    assert not pairs[0][1].exists()
+    assert pairs[1][1].read_bytes() == b"competitor"
+
+
 def _check_competing_publication(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str, contents: bytes,
 ) -> None:
@@ -426,10 +467,10 @@ def test_sparse_label_metadata_is_rejected_without_expanding_its_range(label: in
         parse_dataset_label_semantics({"labels": {"background": 0, "foreground": label}})
 
 
-def test_load_probabilities_rejects_corrupt_oversized_and_malformed_archives(
+def test_load_probabilities_rejects_corrupt_truncated_and_malformed_archives(
     tmp_path: Path,
 ) -> None:
-    """Reject corrupt archives, oversized NPY headers, unsupported dtypes, and empty shapes."""
+    """Reject corrupt archives, missing payloads, unsupported dtypes, and empty shapes."""
     corrupt = tmp_path / "corrupt.npz"
     corrupt.write_bytes(b"not a zip archive")
     with pytest.raises(ContractError, match="unreadable"):
@@ -440,15 +481,15 @@ def test_load_probabilities_rejects_corrupt_oversized_and_malformed_archives(
     with pytest.raises(ContractError, match="lacks 'probabilities'"):
         average_probability_files((missing,))
 
-    oversized = tmp_path / "oversized.npz"
+    truncated = tmp_path / "truncated.npz"
     header = io.BytesIO()
     np.lib.format.write_array_header_1_0(
         header, {"descr": "<f4", "fortran_order": False, "shape": (2, 2000, 2000, 2000)},
     )
-    with ZipFile(oversized, "w") as archive:
+    with ZipFile(truncated, "w") as archive:
         archive.writestr("probabilities.npy", header.getvalue())
-    with pytest.raises(ContractError, match="16 GiB"):
-        average_probability_files((oversized,))
+    with pytest.raises(ContractError, match="payload length"):
+        average_probability_files((truncated,))
 
     for name, payload in (
         ("complex", np.ones((2, 2, 2), dtype=np.complex64)),
@@ -595,11 +636,11 @@ def test_postprocessing_rejects_aliases_dirs_and_stages_atomically(
         apply_postprocessing_to_file,
         apply_postprocessing_to_folder,
     )
-    from nnunet_mlx.storage.imageio import write_segmentation
+    from nnunet_mlx.storage.imageio import read_exported_segmentation, write_segmentation
 
     steps = (PostprocessingStep((1,), 0),)
     labels = np.zeros((2, 3, 4), dtype=np.uint16)
-    labels[0, 0, 0] = 1
+    labels[0, 0, :2] = 1
     labels[1, 2, 3] = 1
 
     # Folder checks: same dir (direct + symlink), file at destination, case-folded file_ending.
@@ -612,16 +653,13 @@ def test_postprocessing_rejects_aliases_dirs_and_stages_atomically(
         {"spacing": (1.0, 1.0, 1.0), "nibabel_stuff": {"original_affine": np.eye(4)}},
         overwrite=False,
     )
-    with pytest.raises(ContractError, match="must differ"):
-        apply_postprocessing_to_folder(
-            "NibabelIO", in_dir, in_dir, steps, file_ending=".nii.gz", overwrite=True,
-        )
     sym_dir = tmp_path / "sym-dir"
     sym_dir.symlink_to(in_dir, target_is_directory=True)
-    with pytest.raises(ContractError, match="must differ"):
-        apply_postprocessing_to_folder(
-            "NibabelIO", in_dir, sym_dir, steps, file_ending=".nii.gz", overwrite=True,
-        )
+    for same_dir in (in_dir, sym_dir):
+        with pytest.raises(ContractError, match="in place requires overwrite"):
+            apply_postprocessing_to_folder(
+                "NibabelIO", in_dir, same_dir, steps, file_ending=".nii.gz",
+            )
     not_a_dir = tmp_path / "not-a-dir"
     not_a_dir.write_text("file")
     with pytest.raises(ContractError, match="not a directory"):
@@ -633,6 +671,13 @@ def test_postprocessing_rejects_aliases_dirs_and_stages_atomically(
         "NibabelIO", in_dir, out_dir, steps, file_ending=".nii.gz",
     )
     assert [path.name for path in written] == ["case_0.NII.GZ"]
+    separate = read_exported_segmentation("NibabelIO", written[0])[0]
+    assert np.count_nonzero(separate) == 2
+    apply_postprocessing_to_folder(
+        "NibabelIO", in_dir, in_dir, steps, file_ending=".nii.gz", overwrite=True,
+    )
+    in_place = read_exported_segmentation("NibabelIO", in_dir / "case_0.NII.GZ")[0]
+    np.testing.assert_array_equal(in_place, separate)
 
     # File checks: TIFF input/sidecar aliases, existing dirs, and atomic staging/rollback.
     tiff_dir = tmp_path / "tiff"
@@ -642,7 +687,9 @@ def test_postprocessing_rejects_aliases_dirs_and_stages_atomically(
         "Tiff3DIO", labels, tiff_in, {"spacing": (1.0, 2.0, 3.0)}, overwrite=False,
     )
     tiff_sidecar = tiff_in.with_suffix(".json")
-    for alias in (tiff_in, tiff_dir / "scan.tiff", tiff_sidecar):
+    with pytest.raises(ContractError, match="must differ"):
+        apply_postprocessing_to_file("Tiff3DIO", tiff_in, tiff_in, steps)
+    for alias in (tiff_dir / "scan.tiff", tiff_sidecar):
         with pytest.raises(ContractError, match="must differ"):
             apply_postprocessing_to_file("Tiff3DIO", tiff_in, alias, steps, overwrite=True)
     hardlink = tiff_dir / "hardlink.tif"
@@ -701,11 +748,8 @@ class _StubModel:
         raise AssertionError("pipeline preflight tests must not execute inference")
 
 
-def test_pipeline_protects_tiff_sidecars_logits_dirs_and_previous_stage_casing(
-    tmp_path: Path, tiny_spec: PlainConvUNetSpec, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Protect TIFF sidecars, reject logits dirs, and resolve cascade files case-insensitively."""
-    from nnunet_mlx.prediction import pipeline as pipeline_module
+def _tiff_cascade_predictor(folder: Path, spec: PlainConvUNetSpec) -> ModelFolderPredictor:
+    """Build a cascade predictor over TIFF files whose model must never run."""
     from nnunet_mlx.prediction.pipeline import ModelFolderPredictor
 
     plans = PlansContract.from_payload(raw_inference_fixture()[0], configuration="3d_fullres")
@@ -716,11 +760,11 @@ def test_pipeline_protects_tiff_sidecars_logits_dirs_and_previous_stage_casing(
     )
     semantics = parse_dataset_label_semantics({"labels": {"background": 0, "lesion": 1}})
     bundle = ModelBundle(
-        folder=tmp_path,
+        folder=folder,
         plans=plans,
         dataset_json={"labels": {"background": 0, "lesion": 1}, "file_ending": ".tif"},
         semantics=semantics,
-        models=(_StubModel(tiny_spec),),
+        models=(_StubModel(spec),),
         folds=(0,),
         checkpoints=(CheckpointProvenance(0, "checkpoint_final", [1, 1]),),
         mirroring_axes=(),
@@ -729,8 +773,40 @@ def test_pipeline_protects_tiff_sidecars_logits_dirs_and_previous_stage_casing(
         input_channels=1,
         image_reader_writer="Tiff3DIO",
     )
-    predictor = ModelFolderPredictor(bundle, compile_models=False)
+    return ModelFolderPredictor(bundle, compile_models=False)
 
+
+def test_folder_prediction_rejects_colliding_outputs(
+    tmp_path: Path, tiny_spec: PlainConvUNetSpec, case_sensitive_volume: Path,
+) -> None:
+    """Two cases cannot share an output, and no case can replace another case's image."""
+    predictor = _tiff_cascade_predictor(tmp_path, tiny_spec)
+    cased = case_sensitive_volume / "cased-inputs"
+    cased.mkdir()
+    for name in ("Case_0000.tif", "case_0000.tif"):
+        (cased / name).write_bytes(b"image")
+    for part in (0, 1):
+        with pytest.raises(ContractError, match="'Case' and 'case' would write the same file"):
+            predictor.predict_folder(cased, tmp_path / "out", num_parts=2, part_id=part)
+
+    inputs, outputs = tmp_path / "inputs", tmp_path / "outputs"
+    inputs.mkdir()
+    outputs.mkdir()
+    for name in ("scan_0000.tif", "scan_0000_0000.tif"):
+        (inputs / name).write_bytes(b"image")
+    (outputs / "scan_0000.tif").hardlink_to(inputs / "scan_0000.tif")
+    with pytest.raises(ContractError, match="would replace an input image"):
+        predictor.predict_folder(inputs, outputs, overwrite=True)
+
+
+def test_pipeline_protects_tiff_sidecars_logits_dirs_and_previous_stage_casing(
+    tmp_path: Path, tiny_spec: PlainConvUNetSpec, monkeypatch: pytest.MonkeyPatch,
+    case_sensitive_volume: Path,
+) -> None:
+    """Protect TIFF sidecars, reject logits dirs, and match cascade files by exact case name."""
+    from nnunet_mlx.prediction import pipeline as pipeline_module
+
+    predictor = _tiff_cascade_predictor(tmp_path, tiny_spec)
     image = tmp_path / "scan_0000.tif"
     image_sidecar = tmp_path / "scan.json"
     previous = tmp_path / "prev.tif"
@@ -766,14 +842,19 @@ def test_pipeline_protects_tiff_sidecars_logits_dirs_and_previous_stage_casing(
             overwrite=True,
         )
 
-    # Case-insensitive previous_stage_file lookup and collision rejection through predict_folder.
+    # The previous-stage case name must match exactly; its file ending can be upper case.
     in_folder = tmp_path / "folder-in"
     out_folder = tmp_path / "folder-out"
     prev_folder = tmp_path / "folder-prev"
     in_folder.mkdir()
     prev_folder.mkdir()
     (in_folder / "case_01_0000.tif").write_bytes(b"img")
-    upper_prev = prev_folder / "CASE_01.TIF"
+    other_patient = prev_folder / "CASE_01.tif"
+    other_patient.write_bytes(b"prev")
+    with pytest.raises(ContractError, match=r"case_01\.tif is missing"):
+        predictor.predict_folder(in_folder, out_folder, previous_stage_folder=prev_folder)
+    other_patient.unlink()
+    upper_prev = prev_folder / "case_01.TIF"
     upper_prev.write_bytes(b"prev")
 
     seen_previous: list[Path | None] = []
@@ -795,18 +876,9 @@ def test_pipeline_protects_tiff_sidecars_logits_dirs_and_previous_stage_casing(
         predictor.predict_folder(in_folder, out_folder, previous_stage_folder=prev_folder)
     assert seen_previous == [upper_prev]
 
-    real_iterdir = Path.iterdir
-    real_is_file = Path.is_file
-
-    def colliding_iterdir(self: Path) -> object:
-        if self == prev_folder:
-            return iter((prev_folder / "case_01.tif", prev_folder / "case_01.TIF"))
-        return real_iterdir(self)
-
-    def colliding_is_file(self: Path) -> bool:
-        return True if self.parent == prev_folder else real_is_file(self)
-
-    monkeypatch.setattr(Path, "iterdir", colliding_iterdir)
-    monkeypatch.setattr(Path, "is_file", colliding_is_file)
+    both_endings = case_sensitive_volume / "previous-stage"
+    both_endings.mkdir()
+    for name in ("case_01.tif", "case_01.TIF"):
+        (both_endings / name).write_bytes(b"prev")
     with pytest.raises(ContractError, match="ambiguous previous-stage file"):
-        predictor.predict_folder(in_folder, out_folder, previous_stage_folder=prev_folder)
+        predictor.predict_folder(in_folder, out_folder, previous_stage_folder=both_endings)

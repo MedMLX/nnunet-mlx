@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+import shutil
 from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -337,10 +337,10 @@ def test_prepare_training_data_rejects_corrupt_header_and_invalid_geometry(
 
 
 def test_prepare_training_data_resolves_label_suffix_case_and_rejects_collisions(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, case_sensitive_volume: Path,
 ) -> None:
     """Resolve labelsTr case-insensitively on file_ending and reject case collisions."""
-    raw = tmp_path / "raw"
+    raw = case_sensitive_volume / "raw"
     raw.mkdir()
     images, labels = _write_dataset_layout(raw, {"0": "MRI"}, ignore=False)
     (raw / "dataset.json").write_text(
@@ -365,21 +365,16 @@ def test_prepare_training_data_resolves_label_suffix_case_and_rejects_collisions
     _, loaded_labels = prepared.arrays("case0")
     assert int(loaded_labels.max()) == 1
 
-    # Simulate a case-sensitive directory containing colliding extension casings.
-    real_iterdir = Path.iterdir
-    real_is_file = Path.is_file
-
-    def colliding_iterdir(self: Path) -> Iterator[Path]:
-        if self == labels:
-            return iter((labels / "case0.nii.gz", labels / "case0.NII.GZ"))
-        return real_iterdir(self)
-
-    def colliding_is_file(self: Path) -> bool:
-        if self.parent == labels and self.name in {"case0.nii.gz", "case0.NII.GZ"}:
-            return True
-        return real_is_file(self)
-
-    monkeypatch.setattr(Path, "iterdir", colliding_iterdir)
-    monkeypatch.setattr(Path, "is_file", colliding_is_file)
+    nibabel.save(Nifti1Image(mask, np.eye(4)), labels / "case0.nii.gz")
     with pytest.raises(ContractError, match="multiple training labels"):
         prepare_training_data(raw, tmp_path / "colliding", fold="all")
+
+    # The default macOS volume opens a label whose case ID is capitalized differently.
+    plain = tmp_path / "raw"
+    shutil.copytree(raw, plain, ignore=shutil.ignore_patterns("case0.NII.GZ"))
+    (plain / "labelsTr" / "case0.nii.gz").rename(plain / "labelsTr" / "Case0.nii.gz")
+    if (plain / "labelsTr" / "case0.nii.gz").exists():
+        prepare_training_data(plain, tmp_path / "recased", fold="all")
+    else:
+        with pytest.raises(ContractError, match="missing training label"):
+            prepare_training_data(plain, tmp_path / "recased", fold="all")

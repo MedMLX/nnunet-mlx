@@ -110,7 +110,7 @@ def predict_command(
         str,
         typer.Option(
             "-device",
-            help="Execution device; nnunet-mlx runs only on 'mlx' or 'metal'.",
+            help="Execution device: 'mlx', 'metal' or nnU-Net's 'mps'. All run MLX on Metal.",
         ),
     ] = "mlx",
     preprocessing_processes: Annotated[
@@ -141,15 +141,19 @@ def predict_command(
     """
     from nnunet_mlx.storage.upstream import cached_conversion, resolve_results_folder
 
-    if device.casefold() not in {"mlx", "metal"}:
+    if device.casefold() not in {"mlx", "metal", "mps"}:
         raise ContractError(
             f"unsupported device {device!r}: nnunet-mlx runs only on Apple Silicon MLX "
-            "('mlx' or 'metal')"
+            "('mlx', 'metal' or 'mps')"
         )
     if not math.isfinite(step_size) or not 0 < step_size <= 1:
         raise ContractError(f"step_size must be finite and in (0, 1], got {step_size}")
     if more_folds and not first_fold:
         raise ContractError(f"unexpected arguments {more_folds}; list folds after -f")
+    # Click collects repeated and trailing values separately, which loses their order,
+    # and fold order determines the accumulated sum.
+    if more_folds and first_fold and len(first_fold) > 1:
+        raise ContractError("list folds once, as -f 0 1 2 or as -f 0 -f 1 -f 2, not both")
     fold_values = None if first_fold is None else [*first_fold, *(more_folds or [])]
     if model_folder is not None:
         if dataset is not None or configuration is not None:

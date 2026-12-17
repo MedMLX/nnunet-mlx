@@ -199,6 +199,57 @@ def test_cache_tracks_metadata_and_repairs_missing_payloads(
 
 
 @pytest.mark.metal
+def test_cache_survives_upgrade_and_remount_but_not_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reuse v0.12.0 records and remounted sources; rebuild for a same-size replacement."""
+    import os
+    import shutil
+
+    from nnunet_mlx.model.residency import CheckpointFileStamp, checkpoint_file_stamp
+    from nnunet_mlx.storage import upstream
+
+    source = tmp_path / "Dataset999" / "trained"
+    source.parent.mkdir()
+    plans, dataset = copy.deepcopy(raw_inference_fixture())
+    _write_trained_folder(
+        source, _tiny_plans(plans), dataset, trainer="nnUNetTrainer", mirroring_axes=None,
+    )
+    cache = tmp_path / "cache"
+    converted = upstream.cached_conversion(source, folds=None, cache=cache)
+    sentinel = converted / "reuse"
+    sentinel.touch()
+
+    def remounted_stamp(path: Path) -> CheckpointFileStamp:
+        stamp = checkpoint_file_stamp(path)
+        return stamp._replace(device=stamp.device + 1)
+
+    monkeypatch.setattr(upstream, "checkpoint_file_stamp", remounted_stamp)
+    upstream.cached_conversion(source, folds=None, cache=cache)
+    assert sentinel.exists()
+    monkeypatch.undo()
+
+    manifest_file = converted / "conversion.json"
+    recorded = manifest_file.read_text()
+    manifest = json.loads(recorded)
+    for entry in manifest["folds"]:
+        del entry["source_inode"], entry["source_ctime_ns"]
+    manifest_file.write_text(json.dumps(manifest))
+    upstream.cached_conversion(source, folds=None, cache=cache)
+    assert sentinel.exists()
+
+    manifest_file.write_text(recorded)
+    checkpoint = source / "fold_0" / "checkpoint_final.pth"
+    before = checkpoint.stat()
+    replacement = checkpoint.with_name("replacement")
+    shutil.copy2(checkpoint, replacement)
+    os.replace(replacement, checkpoint)
+    os.utime(checkpoint, ns=(before.st_atime_ns, before.st_mtime_ns))
+    upstream.cached_conversion(source, folds=None, cache=cache)
+    assert not sentinel.exists()
+
+
+@pytest.mark.metal
 def test_predict_cli_selects_sole_fold_all(
     tmp_path: Path, tiny_model_plans: dict[str, object], tiny_model_dataset: dict[str, object],
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
@@ -343,13 +394,14 @@ def test_convert_and_predict_cli_options(
     # -d / -c lookup through $nnUNet_results.
     assert main([
         "predict", "-d", "3", "-c", "3d_fullres", "-i", str(inputs),
-        "-o", str(tmp_path / "out_dc"), "-f", "0", "--json",
+        "-o", str(tmp_path / "out_dc"), "-f", "0", "-device", "mps", "--json",
     ]) == 0
     assert json.loads(capsys.readouterr().out)["predictions"][0]["prediction"]["folds"] == [0]
 
-    # Reject non-MLX devices and invalid step sizes before converting or running.
+    # Reject non-MLX devices, invalid step sizes and fold lists whose order is lost.
     for bad_args in (
         ["-device", "cpu"],
+        ["-f", "0", "1", "-f", "2"],
         ["-step_size", "0"],
         ["-step_size", "nan"],
     ):

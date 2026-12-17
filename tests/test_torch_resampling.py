@@ -232,7 +232,7 @@ def test_torch_linear_metal_preserves_float32_range(
 
 
 @pytest.mark.metal
-def test_torch_resize_skips_zero_weight_extreme_stencil_corners() -> None:
+def test_torch_resize_ignores_zero_weight_extreme_stencil_corners() -> None:
     """Zero-weight neighbor corners must not inflate exponent and flush contributing samples."""
     from nnunet_mlx.kernels.metal_torch_resample import torch_resize
     from nnunet_mlx.runtime import import_mlx

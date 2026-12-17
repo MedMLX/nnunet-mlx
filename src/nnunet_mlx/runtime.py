@@ -175,8 +175,10 @@ def compile_inference_model[I, O](model: Callable[[I], O]) -> Callable[[I], O]:
 
     mx, _ = import_mlx()
     if type(model) is network.PlainConvUNet:
-        plain = cast(network.PlainConvUNet, model)
-        return cast(Callable[[I], O], mx.compile(plain.lazy_logits, inputs=plain.state))
+        return cast(
+            Callable[[I], O],
+            network.compile_plain_inference_model(cast(network.PlainConvUNet, model)),
+        )
     if isinstance(getattr(model, "spec", None), ResidualEncoderUNetSpec):
         return cast(
             Callable[[I], O],

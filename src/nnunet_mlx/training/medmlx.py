@@ -107,6 +107,7 @@ def train_folder(
     written: list[FoldId] = []
     fold_results: dict[str, dict[str, object]] = {}
     shared_plans: Path | None = None
+    best_metric = _best_metric_name(best_label)
 
     for fold in folds:
         if stop_requested():
@@ -153,17 +154,18 @@ def train_folder(
                 break
 
             label_names = _foreground_label_names(prepared)
-            existing_history = _read_resume_history(run_dir / "metrics.json") if resume else []
-            reporter = _EpochReporter(
-                progress,
-                fold=fold,
-                epochs=epochs,
-                label_names=label_names,
-                history=existing_history,
-                best_label=best_label,
-            )
             fold_resume = resume and (run_dir / "training.json").is_file()
             try:
+                # The runner rejects a resume that names a different label.
+                selection = _recorded_best_label(run_dir) if fold_resume else best_label
+                reporter = _EpochReporter(
+                    progress,
+                    fold=fold,
+                    epochs=epochs,
+                    label_names=label_names,
+                    metrics_path=run_dir / "metrics.json",
+                    best_label=selection,
+                )
                 train_model(
                     prepared,
                     run_dir,
@@ -195,8 +197,9 @@ def train_folder(
                     history=history,
                     label_names=label_names,
                     stopped=fold_stopped,
-                    best_label=best_label,
+                    best_label=selection,
                 )
+                best_metric = _best_metric_name(selection)
             if fold_stopped:
                 status = "stopped"
                 break
@@ -243,9 +246,9 @@ def train_folder(
         result["final_label_metrics"] = combined_labels
     if len(fold_results) == 1:
         (only,) = fold_results.values()
-        if "best_validation_dice" in only and "best_epoch" in only:
+        if "best_epoch" in only:
             result["best_metrics"] = {
-                "validation_dice": only["best_validation_dice"],
+                best_metric: only[f"best_{best_metric}"],
                 "epoch": only["best_epoch"],
             }
     return result
@@ -303,16 +306,22 @@ def _resolve_split(
             parse_string(item, name="validation_case_ids")
             for item in parse_sequence(split.get("validation_case_ids"), name="validation_case_ids")
         ]
+        splits_file = work_root / "splits_final.json"
         prepared_file = work_root / "prepared_fold_0" / "prepared.json"
-        if resume and prepared_file.exists():
+        if prepared_file.exists():
+            if not resume:
+                raise ContractError(
+                    f"work folder already holds a prepared fold: {prepared_file.parent}; "
+                    "resume it or choose another work folder"
+                )
             prepared_meta = read_json_object(prepared_file)
             existing_split = Split.from_payload(
                 prepared_meta.get("split"),
                 allow_empty_validation=prepared_meta.get("fold") == "all",
             )
             if existing_split.train != tuple(train_ids) or existing_split.val != tuple(val_ids):
-                raise ContractError("resume cannot change explicit split case IDs")
-        splits_file = work_root / "splits_final.json"
+                # Order seeds the patch sampler, so the same IDs reordered also differ.
+                raise ContractError("resume cannot change explicit split case IDs or their order")
         payload = json.dumps([{"train": train_ids, "val": val_ids}], indent=2) + "\n"
         with TemporaryDirectory(dir=work_root, prefix=".splits-") as temporary:
             staged = Path(temporary) / splits_file.name
@@ -346,13 +355,6 @@ def _read_history(metrics_path: Path) -> list[dict[str, object]]:
     return [parse_mapping(item, name="epoch metrics") for item in cast(list[object], raw)]
 
 
-def _read_resume_history(metrics_path: Path) -> list[dict[str, object]]:
-    try:
-        return _read_history(metrics_path)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ContractError):
-        return []
-
-
 def _finite(value: object) -> float | None:
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
@@ -379,24 +381,33 @@ def _selection_score(row: Mapping[str, object], *, best_label: int | None) -> fl
     return _finite(scores[index])
 
 
-def _select_best(
+def _best_epoch(
     rows: Iterable[Mapping[str, object]], *, best_label: int | None
-) -> tuple[tuple[float, int] | None, bool]:
-    marked: tuple[float, int] | None = None
-    highest: tuple[float, int] | None = None
+) -> tuple[float, int] | None:
+    """Return the score and epoch of the latest row the runner marked as best."""
+    best: tuple[float, int] | None = None
     for row in rows:
+        if row.get("best") is not True:
+            continue
         score = _selection_score(row, best_label=best_label)
         epoch = _valid_epoch(row.get("epoch"))
-        if score is None or epoch is None:
-            continue
-        flag = row.get("best")
-        if flag is True:
-            marked = (score, epoch)
-        if flag is not False and (highest is None or score > highest[0]):
-            highest = (score, epoch)
-    if marked is not None:
-        return marked, True
-    return highest, False
+        if score is not None and epoch is not None:
+            best = (score, epoch)
+    return best
+
+
+def _best_metric_name(best_label: int | None) -> str:
+    """Name the validation score that selects ``checkpoint_best``."""
+    return "validation_dice" if best_label is None else f"label_{best_label}_dice"
+
+
+def _recorded_best_label(run_dir: Path) -> int | None:
+    """Read the selection label a resumed run keeps when the caller omits it."""
+    settings = parse_mapping(
+        read_json_object(run_dir / "training.json").get("settings"), name="training settings"
+    )
+    label = settings.get("best_label")
+    return None if label is None else parse_integer(label, name="best_label")
 
 
 def _label_metrics(
@@ -423,15 +434,15 @@ class _EpochReporter:
         fold: FoldId,
         epochs: int,
         label_names: tuple[str, ...],
-        history: list[dict[str, object]],
-        best_label: int | None = None,
+        metrics_path: Path,
+        best_label: int | None,
     ) -> None:
         self._progress = progress
         self._fold = fold
         self._epochs = epochs
         self._label_names = label_names
+        self._metrics_path = metrics_path
         self._best_label = best_label
-        self._best, self._has_marked_best = _select_best(history, best_label=best_label)
 
     def __call__(self, summary: Mapping[str, object]) -> None:
         epoch = parse_integer(summary.get("epoch"), name="epoch")
@@ -450,26 +461,16 @@ class _EpochReporter:
         val_dice = _finite(summary.get("validation_dice"))
         if val_dice is not None:
             fields["metrics"] = {"validation_dice": val_dice}
-        score = _selection_score(summary, best_label=self._best_label)
-        if score is not None:
-            flag = summary.get("best")
-            if flag is True:
-                self._best = (score, epoch)
-                self._has_marked_best = True
-            elif (
-                flag is not False
-                and not self._has_marked_best
-                and (self._best is None or score > self._best[0])
-            ):
-                self._best = (score, epoch)
         label_metrics = _label_metrics(summary.get("validation_per_output"), self._label_names)
         if label_metrics:
             fields["label_metrics"] = label_metrics
-        if self._best is not None:
+        # The runner commits metrics.json, including epochs before a resume, first.
+        best = _best_epoch(_read_history(self._metrics_path), best_label=self._best_label)
+        if best is not None:
             fields["best"] = {
-                "name": "validation_dice",
-                "value": self._best[0],
-                "epoch": self._best[1],
+                "name": _best_metric_name(self._best_label),
+                "value": best[0],
+                "epoch": best[1],
                 "fold": self._fold,
             }
         self._progress(**fields)
@@ -503,10 +504,15 @@ def _export_fold_to_model_dir(
     _write_json_atomic(dest_fold / "plans.json", plans_payload)
     for name in ("checkpoint_final", "checkpoint_best"):
         source = source_fold / name
+        destination = dest_fold / name
         if not source.exists():
+            # An earlier run's best checkpoint does not belong beside this final one.
+            if destination.is_dir() and not destination.is_symlink():
+                shutil.rmtree(destination)
+            else:
+                destination.unlink(missing_ok=True)
             continue
         resolved = source.resolve()
-        destination = dest_fold / name
         with TemporaryDirectory(dir=dest_fold, prefix=f".{name}-") as temporary:
             staged = Path(temporary) / name
             shutil.copytree(resolved, staged)
@@ -531,13 +537,13 @@ def _fold_summary(
     history: list[dict[str, object]],
     label_names: tuple[str, ...],
     stopped: bool,
-    best_label: int | None = None,
+    best_label: int | None,
 ) -> dict[str, object]:
     summary: dict[str, object] = {
         "epochs_completed": len(history),
         "stopped": stopped,
     }
-    best, _ = _select_best(history, best_label=best_label)
+    best = _best_epoch(history, best_label=best_label)
     last_val: float | None = None
     last_per_output: object = None
     for row in history:
@@ -549,7 +555,7 @@ def _fold_summary(
     if last_val is not None:
         summary["final_validation_dice"] = round(last_val, 6)
     if best is not None:
-        summary["best_validation_dice"] = round(best[0], 6)
+        summary[f"best_{_best_metric_name(best_label)}"] = round(best[0], 6)
         summary["best_epoch"] = best[1]
     per_label = _label_metrics(last_per_output, label_names, decimals=6)
     if per_label:

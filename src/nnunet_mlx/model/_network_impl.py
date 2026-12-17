@@ -12,6 +12,7 @@ import weakref
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import lru_cache
 from math import prod
 from typing import TYPE_CHECKING, cast
@@ -463,17 +464,41 @@ class ConvNorm(MlxModule):
 
 _SPLIT_WEIGHT_CACHE: dict[tuple[int, int, int, object], tuple[weakref.ref[array], array]] = {}
 _ZERO_BIAS_CACHE: dict[tuple[int, object], array] = {}
-_COMPILED_TRACE: ContextVar[int] = ContextVar("_COMPILED_TRACE", default=0)
+
+
+@dataclass(slots=True)
+class _CompiledTrace:
+    """Record whether a traced forward reached a layer that must evaluate internally."""
+
+    needs_evaluation: bool = False
+
+
+_COMPILED_TRACE: ContextVar[_CompiledTrace | None] = ContextVar("_COMPILED_TRACE", default=None)
 
 
 @contextmanager
-def _compiled_trace() -> Generator[None]:
-    """Track whether MLX is tracing a compiled forward where internal eval is disallowed."""
-    token = _COMPILED_TRACE.set(_COMPILED_TRACE.get() + 1)
+def _compiled_trace(trace: _CompiledTrace) -> Generator[None]:
+    """Collect layers that cannot be traced while MLX compiles a forward."""
+    token = _COMPILED_TRACE.set(trace)
     try:
         yield
     finally:
         _COMPILED_TRACE.reset(token)
+
+
+def _traceable_nax(
+    conv: Conv3d, values: array, weight: array, *, in_channels: int, exact: bool,
+) -> bool:
+    """Reject packed layers that evaluate between slabs, which MLX cannot trace."""
+    trace = _COMPILED_TRACE.get()
+    if trace is None or nax_single_slab(
+        int(values.shape[0]), int(values.shape[1]), int(values.shape[2]), int(values.shape[3]),
+        in_channels, exact=exact, stride=conv.stride, channels_last=True,
+        out_channels=int(weight.shape[0]),
+    ):
+        return True
+    trace.needs_evaluation = True
+    return False
 
 
 def _zero_bias(channels: int, dtype: Dtype) -> array:
@@ -538,24 +563,14 @@ def _nax_applies(
         return False
     spatial = (int(values.shape[1]), int(values.shape[2]), int(values.shape[3]))
     channels = int(values.shape[-1]) if in_channels is None else in_channels
-    if _COMPILED_TRACE.get() > 0 and not nax_single_slab(
-        int(values.shape[0]),
-        *spatial,
-        channels,
-        exact=values.dtype == mx.float32,
-        stride=conv.stride,
-        channels_last=True,
-        out_channels=int(weight.shape[0]),
-    ):
-        return False
-    dtype_bits = 32 if values.dtype == mx.float32 else 16
+    exact = values.dtype == mx.float32
     return nax_conv3d_beneficial(
         spatial,
         channels,
         int(weight.shape[0]),
         stride=conv.stride,
-        dtype_bits=dtype_bits,
-    )
+        dtype_bits=32 if exact else 16,
+    ) and _traceable_nax(conv, values, weight, in_channels=channels, exact=exact)
 
 
 def _nax_applies_fp16(
@@ -579,23 +594,13 @@ def _nax_applies_fp16(
         return False
     spatial = (int(values.shape[1]), int(values.shape[2]), int(values.shape[3]))
     channels = int(values.shape[-1]) if in_channels is None else in_channels
-    if _COMPILED_TRACE.get() > 0 and not nax_single_slab(
-        int(values.shape[0]),
-        *spatial,
-        channels,
-        exact=False,
-        stride=conv.stride,
-        channels_last=True,
-        out_channels=int(weight.shape[0]),
-    ):
-        return False
     return nax_conv3d_beneficial(
         spatial,
         channels,
         int(weight.shape[0]),
         stride=conv.stride,
         dtype_bits=16,
-    )
+    ) and _traceable_nax(conv, values, weight, in_channels=channels, exact=False)
 
 
 def configure_fast_fp16(model: Network) -> None:
@@ -1286,8 +1291,7 @@ class PlainConvUNet(MlxModule):
 
     def lazy_logits(self, values: array) -> array:
         """Build the complete graph without evaluating stages during MLX compilation."""
-        with _compiled_trace():
-            return self._forward(values, head=self.segmentation_head(), materialize=False)
+        return self._forward(values, head=self.segmentation_head(), materialize=False)
 
     def segmentation_head(self) -> MlxModule:
         """Return the projection applied to the finest decoder features."""
@@ -1672,6 +1676,45 @@ class ResidualEncoderUNet(MlxModule):
         return cast("MlxModule", getattr(self, f"up{self._decoders - 1}"))
 
 
+class _CompiledPlainInference:
+    """Run a compiled plain U-Net wherever compilation keeps the uncompiled result.
+
+    Packed convolutions larger than one slab evaluate between slabs, which MLX cannot
+    trace. Input shapes that need one run the ordinary forward instead.
+    """
+
+    def __init__(self, model: PlainConvUNet) -> None:
+        """Compile the complete forward against the model's current state."""
+        self._model = model
+        self._trace = _CompiledTrace()
+        self._uncompiled: set[tuple[tuple[int, ...], Dtype]] = set()
+
+        def forward(values: array) -> array:
+            with _compiled_trace(self._trace):
+                return model.lazy_logits(values)
+
+        self._compiled = _mx().compile(forward, inputs=model.state)
+
+    def __call__(self, values: array) -> array:
+        """Return logits identical to the uncompiled model."""
+        key = (tuple(values.shape), values.dtype)
+        if key not in self._uncompiled:
+            # Only a new shape is traced. The traced output is lazy, so dropping
+            # it below costs no computation.
+            self._trace.needs_evaluation = False
+            output = self._compiled(values)
+            if not self._trace.needs_evaluation:
+                return output
+            del output
+            self._uncompiled.add(key)
+        return self._model(values)
+
+
+def compile_plain_inference_model(model: PlainConvUNet) -> _CompiledPlainInference:
+    """Compile a fixed-state plain U-Net without changing its logits."""
+    return _CompiledPlainInference(model)
+
+
 class _CompiledResidualInference:
     """Callable wrapper that runs a residual model with a compiled final upsample."""
 
@@ -1682,13 +1725,8 @@ class _CompiledResidualInference:
         self.model = model
         self.spec = model.spec
         final_upsample = model.final_upsample()
-
-        def traced_final_upsample(values: array) -> array:
-            with _compiled_trace():
-                return cast(ArrayTransform, final_upsample)(values)
-
         self._final_upsample = _mx().compile(
-            traced_final_upsample,
+            cast(ArrayTransform, final_upsample),
             inputs=final_upsample.state,
         )
 

@@ -631,7 +631,9 @@ def test_radnn_checkpoint_converts_recursion_error_and_rejects_bad_weights_keys(
 
     save_file = cast(_SaveSafeFile, import_module("safetensors.numpy").save_file)
     path = tmp_path / _CHECKPOINT
-    nested = b'{"a":' * 12_000 + b"0" + b"}" * 12_000
+    # Python 3.14 parses JSON nested about 100,000 deep; 2,000,000 levels still
+    # overflow and stay under the 16 MiB state limit.
+    nested = b'{"a":' * 2_000_000 + b"0" + b"}" * 2_000_000
     save_file(
         {_STATE: np.frombuffer(nested, dtype=np.uint8)},
         path,

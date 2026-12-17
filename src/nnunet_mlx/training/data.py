@@ -20,7 +20,7 @@ from numpy.lib.npyio import NpzFile
 from scipy.ndimage import affine_transform
 
 from nnunet_mlx.contracts import parse_integer, parse_mapping, parse_sequence, parse_string
-from nnunet_mlx.data.cases import RawInputCase, discover_input_cases
+from nnunet_mlx.data.cases import RawInputCase, discover_input_cases, matches_file_ending
 from nnunet_mlx.data.labels import LabelSemantics, parse_dataset_label_semantics
 from nnunet_mlx.data.preprocessing import preprocess_raw_case
 from nnunet_mlx.data.resampling import resample_segmentation
@@ -279,13 +279,12 @@ def prepare_training_data(
 def _resolve_label_files(
     labels_dir: Path, selected: Sequence[str], ending: str,
 ) -> dict[str, Path]:
-    """Resolve label paths case-insensitively on ``ending``, rejecting case collisions."""
+    """Match each case ID to one label, accepting a lower- or uppercase ``ending``."""
     if not labels_dir.is_dir():
         raise ContractError(f"training label folder does not exist: {labels_dir}")
-    ending_folded = ending.casefold()
     matches: dict[str, list[Path]] = {}
     for path in sorted(labels_dir.iterdir()):
-        if not path.is_file() or not path.name.casefold().endswith(ending_folded):
+        if not path.is_file() or not matches_file_ending(path.name, ending):
             continue
         stem = path.name[: -len(ending)]
         matches.setdefault(stem, []).append(path)
@@ -293,7 +292,12 @@ def _resolve_label_files(
     for case_id in selected:
         found = matches.get(case_id)
         if not found:
-            raise ContractError(f"missing training label for {case_id!r}")
+            # Most macOS volumes ignore case, so this also opens a label whose case ID
+            # is capitalized differently from its images.
+            direct = labels_dir / f"{case_id}{ending}"
+            if not direct.is_file():
+                raise ContractError(f"missing training label for {case_id!r}")
+            found = [direct]
         if len(found) > 1:
             raise ContractError(
                 f"multiple training labels match {case_id!r} with extension {ending!r}"

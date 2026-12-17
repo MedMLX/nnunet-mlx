@@ -13,6 +13,7 @@ as ``__cause__``.
 
 from __future__ import annotations
 
+import gc
 import os
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
@@ -32,6 +33,7 @@ from nnunet_mlx.errors import ContractError
 from nnunet_mlx.medmlx_types import RunResult
 
 if TYPE_CHECKING:
+    from nnunet_mlx.model.folder import ModelBundle
     from nnunet_mlx.prediction.pipeline import ModelFolderPredictor
 
 Failure = Literal["input", "asset", "dependency", "execution"]
@@ -387,87 +389,98 @@ def segment_case(
         backend = runtime_info().backend
         mx, _ = import_mlx()
     started = perf_counter()
-    if prepared is None:
-        from nnunet_mlx.model.folder import load_model_bundle
-        from nnunet_mlx.prediction.pipeline import ModelFolderPredictor
+    bundle: ModelBundle | None = None
+    case_predictor: ModelFolderPredictor | None = None
+    try:
+        if prepared is None:
+            from nnunet_mlx.model.folder import load_model_bundle
+            from nnunet_mlx.prediction.pipeline import ModelFolderPredictor
 
-        mx.reset_peak_memory()
-        with _reported_as("asset"):
-            bundle = load_model_bundle(
-                folder,
-                configuration=configuration,
-                folds=selected_folds,
-                checkpoint_name=checkpoint_name,
-                source_profile=source_profile,
-                precision=precision,
-            )
-        if not use_mirroring:
-            bundle = replace(bundle, mirroring_axes=())
-        model_load_s = perf_counter() - started
-        record_seconds("loading", model_load_s)
+            mx.reset_peak_memory()
+            with _reported_as("asset"):
+                bundle = load_model_bundle(
+                    folder,
+                    configuration=configuration,
+                    folds=selected_folds,
+                    checkpoint_name=checkpoint_name,
+                    source_profile=source_profile,
+                    precision=precision,
+                )
+            if not use_mirroring:
+                bundle = replace(bundle, mirroring_axes=())
+            model_load_s = perf_counter() - started
+            record_seconds("loading", model_load_s)
+            with _reported_as("execution"):
+                case_predictor = ModelFolderPredictor(
+                    bundle, step_fraction=step_fraction, accumulation=ACCUMULATION,
+                    patch_size=patch_size,
+                )
+        else:
+            bundle, case_predictor = prepared.bundle, prepared
+            model_load_s = 0.0
         with _reported_as("execution"):
-            case_predictor = ModelFolderPredictor(
-                bundle, step_fraction=step_fraction, accumulation=ACCUMULATION,
-                patch_size=patch_size,
+            result = case_predictor.predict_case(
+                images,
+                prefix,
+                save_probabilities=save_probabilities,
+                overwrite=overwrite,
+                probability_stem=_PROBABILITY_STEM,
             )
-    else:
-        bundle, case_predictor = prepared.bundle, prepared
-        model_load_s = 0.0
-    with _reported_as("execution"):
-        result = case_predictor.predict_case(
-            images,
-            prefix,
-            save_probabilities=save_probabilities,
-            overwrite=overwrite,
-            probability_stem=_PROBABILITY_STEM,
+        metrics: dict[str, object] = {}
+        if result.metrics is not None:
+            record_seconds("preprocessing", result.metrics.preprocessing_s)
+            record_seconds("inference", result.metrics.tile_inference_s)
+            metrics = {
+                key: list(cast(tuple[int, ...], value)) if isinstance(value, tuple) else value
+                for key, value in result.metrics.to_payload().items()
+            }
+        metrics.update(
+            model_load_s=model_load_s,
+            total_wall_s=perf_counter() - started,
+            peak_memory_bytes=int(mx.get_peak_memory()),
         )
-    metrics: dict[str, object] = {}
-    if result.metrics is not None:
-        record_seconds("preprocessing", result.metrics.preprocessing_s)
-        record_seconds("inference", result.metrics.tile_inference_s)
-        metrics = {
-            key: list(cast(tuple[int, ...], value)) if isinstance(value, tuple) else value
-            for key, value in result.metrics.to_payload().items()
+        artifacts: dict[str, Artifact] = {
+            "mask": artifact(
+                kind=output_kind(labels), coordinate_space="image_physical", grid_of=grid_of,
+                labels=[
+                    {"value": cast(int, item["value"]), "name": cast(str, item["name"])}
+                    for item in labels
+                ],
+            ),
         }
-    metrics.update(
-        model_load_s=model_load_s,
-        total_wall_s=perf_counter() - started,
-        peak_memory_bytes=int(mx.get_peak_memory()),
-    )
-    artifacts: dict[str, Artifact] = {
-        "mask": artifact(
-            kind=output_kind(labels), coordinate_space="image_physical", grid_of=grid_of,
-            labels=[
-                {"value": cast(int, item["value"]), "name": cast(str, item["name"])}
-                for item in labels
-            ],
-        ),
-    }
-    if save_probabilities:
-        # nnU-Net's preprocessed (cropped, resampled) grid, which is not written.
-        artifacts["probabilities"] = artifact(kind="scalar_field", coordinate_space="unresolved")
-    payload: RunResult = {
-        "outputs": {role: path.resolve().as_posix() for role, path in targets.items()},
-        "artifacts": artifacts,
-        "details": {
-            "weights_revision": weights_revision(folder),
-            "labels": labels,
-            "configuration": configuration,
-            "source_profile": source_profile,
-            "precision": precision,
-            "folds": list(bundle.folds),
-            "checkpoints": [item.to_payload() for item in bundle.checkpoints],
-            "mirroring_axes": list(bundle.mirroring_axes),
-            "step_fraction": step_fraction,
-            "accumulation": result.accumulation,
-            "decoding": result.decoding,
-            "save_probabilities": save_probabilities,
-            "backend": backend,
-            "preprocessed_shape": list(result.preprocessed_shape),
-            "metrics": metrics,
-        },
-    }
-    return payload
+        if save_probabilities:
+            # nnU-Net's preprocessed (cropped, resampled) grid, which is not written.
+            artifacts["probabilities"] = artifact(
+                kind="scalar_field", coordinate_space="unresolved",
+            )
+        payload: RunResult = {
+            "outputs": {role: path.resolve().as_posix() for role, path in targets.items()},
+            "artifacts": artifacts,
+            "details": {
+                "weights_revision": weights_revision(folder),
+                "labels": labels,
+                "configuration": configuration,
+                "source_profile": source_profile,
+                "precision": precision,
+                "folds": list(bundle.folds),
+                "checkpoints": [item.to_payload() for item in bundle.checkpoints],
+                "mirroring_axes": list(bundle.mirroring_axes),
+                "step_fraction": step_fraction,
+                "accumulation": result.accumulation,
+                "decoding": result.decoding,
+                "save_probabilities": save_probabilities,
+                "backend": backend,
+                "preprocessed_shape": list(result.preprocessed_shape),
+                "metrics": metrics,
+            },
+        }
+        return payload
+    finally:
+        if prepared is None:
+            case_predictor = None
+            bundle = None
+            gc.collect()
+            mx.clear_cache()
 
 
 

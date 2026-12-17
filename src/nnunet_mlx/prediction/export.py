@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import pickle
 import platform
 import tempfile
@@ -47,6 +46,7 @@ from nnunet_mlx.prediction.sliding_window import (
     predict_labels,
     predict_restored_labels,
 )
+from nnunet_mlx.storage.filesystem import publish_files
 from nnunet_mlx.storage.imageio import (
     image_reader_output_sidecar,
     validate_segmentation_geometry,
@@ -61,7 +61,7 @@ if TYPE_CHECKING:
 type FloatArray = npt.NDArray[np.float32]
 
 # Bump only when prediction, export, or continuation equivalence changes.
-PREDICTION_CONTRACT_VERSION = 5
+PREDICTION_CONTRACT_VERSION = 6
 COMPLETION_RECEIPT_SCHEMA_VERSION = 3
 _PROBABILITY_CHUNK_BYTES = 16 * 1024 * 1024
 _ENSEMBLE_SLAB_BYTES = 256 << 20
@@ -667,10 +667,10 @@ def publish_prediction(
     """Publish validated staged files under final names, then commit their receipt.
 
     All entry points supply their complete generation, including optional artifacts
-    to retire on overwrite. No-clobber hardlinks enforce overwrite=False at each
-    publication, even when another process creates a target during inference.
+    to retire on overwrite. No-clobber publication enforces overwrite=False for each
+    file, even when another process creates a target during inference.
     Interrupted overwrites have no receipt; failed no-clobber publications remove
-    only links this call created. File replacement is atomic, the group is not.
+    only files this call created. File replacement is atomic, the group is not.
     """
     receipt_path = completion_receipt_path(output_prefix)
     if verify_destination:
@@ -702,16 +702,9 @@ def publish_prediction(
             path.unlink(missing_ok=True)
         staged_receipt.replace(receipt_path)
         return
-    published: list[tuple[Path, Path]] = []
-    try:
-        for source, target in (*pairs, (staged_receipt, receipt_path)):
-            os.link(source, target)
-            published.append((source, target))
-    except OSError as error:
-        for source, target in reversed(published):
-            if target.exists() and target.samefile(source):
-                target.unlink()
-        raise ContractError(f"cannot publish prediction without overwrite: {error}") from error
+    publish_files(
+        (*pairs, (staged_receipt, receipt_path)), overwrite=False, name="prediction",
+    )
 
 
 def _identity_inputs(identity: Mapping[str, object] | None) -> tuple[Path, ...]:

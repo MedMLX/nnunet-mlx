@@ -419,7 +419,7 @@ def test_logits_preserve_concurrent_writer(
         link(staged, destination)
 
     monkeypatch.setattr(os, "link", raced)
-    with pytest.raises(ContractError, match="logits destination already exists"):
+    with pytest.raises(ContractError, match="cannot publish logits"):
         predictor.predict_case([source], tmp_path / "mask", logits_file=logits, overwrite=False)
     assert logits.read_bytes() == b"other writer"
 

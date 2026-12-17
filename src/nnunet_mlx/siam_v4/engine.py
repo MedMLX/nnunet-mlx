@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import gc
 import json
-import os
 import shutil
 import tempfile
 from collections.abc import Mapping, Sequence
@@ -65,6 +64,7 @@ from nnunet_mlx.siam_v4.slicer_scene import (
     validate_slicer_scene_destinations,
     write_slicer_scenes,
 )
+from nnunet_mlx.storage.filesystem import publish_files
 
 ACCUMULATION = "nnunet-fp16"
 BG_LOGIT = -1e4
@@ -215,23 +215,6 @@ def _check_destination_files(
     )
 
 
-def _publish_staged_files(pairs: Sequence[tuple[Path, Path]], *, overwrite: bool) -> None:
-    if overwrite:
-        for source, target in pairs:
-            source.replace(target)
-        return
-    published: list[tuple[Path, Path]] = []
-    try:
-        for source, target in pairs:
-            os.link(source, target)
-            published.append((source, target))
-    except OSError as error:
-        for source, target in reversed(published):
-            if target.exists() and target.samefile(source):
-                target.unlink()
-        raise ContractError(f"cannot publish SIAM v4 output without overwrite: {error}") from error
-
-
 def write_highres_from_logits(
     logits: LogitArray,
     properties: Mapping[str, object],
@@ -324,6 +307,27 @@ def _infer_stage_prediction(
     if force_no_background and not need_host_logits:
         if bundle.semantics.has_regions:
             raise ContractError("force_no_background is incompatible with region-based models")
+        # Bounded-memory routes come first: they do not need on-device class restoration.
+        if len(predictor.patch_size) == 3:
+            streamed = predict_streaming_restored_segmentation(
+                predictor,
+                network_input,
+                properties,
+                bundle.plans,
+                bundle.semantics,
+                background_override=BG_LOGIT,
+            )
+            if streamed is not None:
+                return streamed, 0.0
+            if len(predictor.models) > 1 and should_map_fold_scores(predictor, network_input):
+                return predict_mapped_ensemble(
+                    predictor,
+                    network_input,
+                    properties,
+                    bundle.plans,
+                    bundle.semantics,
+                    background_override=BG_LOGIT,
+                )
         crop_shape = cast(
             tuple[int, int, int],
             tuple(
@@ -344,25 +348,6 @@ def _infer_stage_prediction(
             bundle.plans.configuration.probability_resampling,
             classes=bundle.semantics.output_channels,
         ):
-            streamed = predict_streaming_restored_segmentation(
-                predictor,
-                network_input,
-                properties,
-                bundle.plans,
-                bundle.semantics,
-                background_override=BG_LOGIT,
-            )
-            if streamed is not None:
-                return streamed, 0.0
-            if len(predictor.models) > 1 and should_map_fold_scores(predictor, network_input):
-                return predict_mapped_ensemble(
-                    predictor,
-                    network_input,
-                    properties,
-                    bundle.plans,
-                    bundle.semantics,
-                    background_override=BG_LOGIT,
-                )
             device_logits = predictor.predict_device_logits_from_preprocessed_data(network_input)
             restore_started = perf_counter()
             restored_dev = restore_device_segmentation(
@@ -492,6 +477,7 @@ def run_model_stage(
 ) -> StageResult:
     """Execute or reuse one SIAM v4 nnU-Net model stage on Metal."""
     model_folder = weights_root / spec.rel_dir
+    src_dataset_json = model_folder / "dataset.json"
     out_dir = output_seg_path.parent
     out_dir.mkdir(parents=True, exist_ok=True)
     dst_dataset_json = out_dir / "dataset.json"
@@ -506,7 +492,7 @@ def run_model_stage(
 
     if continue_existing and _receipt_matches(output_prefix, expected_outputs, receipt_identity):
         if not dst_dataset_json.is_file():
-            shutil.copyfile(model_folder / "dataset.json", dst_dataset_json)
+            shutil.copyfile(src_dataset_json, dst_dataset_json)
         if not dst_plans_json.is_file():
             shutil.copyfile(model_folder / "plans.json", dst_plans_json)
         return StageResult(
@@ -525,7 +511,7 @@ def run_model_stage(
                 if (save_highres_path is not None and save_highres_path.is_file())
                 else None
             ),
-            dataset_json_path=dst_dataset_json,
+            dataset_json_path=src_dataset_json,
             metrics=StageMetrics(
                 stage_key=spec.key,
                 cached=True,
@@ -679,8 +665,8 @@ def run_model_stage(
             replace_outputs = overwrite or continue_existing
             # Invalidate any prior receipt before mutating outputs on disk.
             completion_receipt_path(output_prefix).unlink(missing_ok=True)
-            _publish_staged_files(staged_pairs, overwrite=replace_outputs)
-            shutil.copyfile(model_folder / "dataset.json", dst_dataset_json)
+            publish_files(staged_pairs, overwrite=replace_outputs, name="SIAM v4 output")
+            shutil.copyfile(src_dataset_json, dst_dataset_json)
             shutil.copyfile(model_folder / "plans.json", dst_plans_json)
             if replace_outputs:
                 for stale in stale_optional_paths:
@@ -704,7 +690,7 @@ def run_model_stage(
         seg_path=output_seg_path,
         proba_path=proba_written,
         highres_path=highres_written,
-        dataset_json_path=dst_dataset_json,
+        dataset_json_path=src_dataset_json,
         metrics=StageMetrics(
             stage_key=spec.key,
             cached=False,
@@ -1131,6 +1117,11 @@ def run_pipeline(
             regroup_merged_path=None if regroup_res is None else regroup_res.merged_path,
             regroup_lobe_path=None if regroup_res is None else regroup_res.lobe_path,
             regroup_table_name=None if regroup_res is None else regroup_res.table_name,
+            tissue_dataset_json=tissue_dataset_json,
+            region_dataset_jsons={
+                reg_path.parent: ds_json
+                for _spec, reg_path, ds_json in region_regroup_entries.values()
+            },
             overwrite=overwrite or continue_existing,
         )
 

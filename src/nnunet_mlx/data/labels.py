@@ -112,8 +112,10 @@ def parse_dataset_label_semantics(
                 ),
             ),
         )
-    if len(label_values) != len(all_labels):
-        raise ContractError("dataset class labels must have unique label IDs")
+    # nnU-Net accepts several names for one class; result tables need one entry per value.
+    class_names: dict[int, list[str]] = {value: [] for value in all_labels}
+    for name, values in label_values.items():
+        class_names[values[0]].append(name)
     return LabelSemantics(
         has_regions=False,
         ignore_label=ignore_label,
@@ -122,10 +124,7 @@ def parse_dataset_label_semantics(
         regions=(),
         regions_class_order=None,
         label_table=tuple(
-            sorted(
-                (DatasetLabel(name, values[0]) for name, values in label_values.items()),
-                key=lambda label: label.value,
-            )
+            DatasetLabel(" / ".join(names), value) for value, names in class_names.items()
         ),
     )
 

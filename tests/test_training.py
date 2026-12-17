@@ -966,6 +966,9 @@ def test_hosted_folder_reports_per_label_best_and_skips_missing_best_epoch(
     def record(**fields: object) -> None:
         reports.append(dict(fields))
 
+    stale_best = tmp_path / "model" / "fold_0" / "checkpoint_best"
+    stale_best.mkdir(parents=True)
+    (stale_best / "earlier-run").touch()
     result = nnunet_folder.train(
         dataset_dir=raw,
         model_dir=tmp_path / "model",
@@ -988,12 +991,13 @@ def test_hosted_folder_reports_per_label_best_and_skips_missing_best_epoch(
     details = parse_mapping(result["details"], name="details")
     folds = parse_mapping(details["folds"], name="folds")
     fold_summary = parse_mapping(folds["0"], name="fold 0")
+    assert not (stale_best / "earlier-run").exists()
 
     if selected_scores[-1][1] is None:
         assert all("best" not in row for row in training_reports)
         assert "best_metrics" not in result
         assert "best_epoch" not in fold_summary
-        assert "best_validation_dice" not in fold_summary
+        assert "best_label_2_dice" not in fold_summary
         assert training_reports[0]["label_metrics"] == {"organ": {"dice": 0.9}}
     else:
         assert training_reports[0]["label_metrics"] == {
@@ -1001,24 +1005,72 @@ def test_hosted_folder_reports_per_label_best_and_skips_missing_best_epoch(
             "lesion": {"dice": 0.7},
         }
         assert training_reports[1]["best"] == {
-            "name": "validation_dice",
+            "name": "label_2_dice",
             "value": 0.7,
             "epoch": 1,
             "fold": 0,
         }
         assert training_reports[2]["best"] == {
-            "name": "validation_dice",
+            "name": "label_2_dice",
             "value": 0.8,
             "epoch": 3,
             "fold": 0,
         }
-        assert result["best_metrics"] == {"validation_dice": 0.8, "epoch": 3}
+        assert result["best_metrics"] == {"label_2_dice": 0.8, "epoch": 3}
         assert fold_summary["best_epoch"] == 3
-        assert fold_summary["best_validation_dice"] == 0.8
+        assert fold_summary["best_label_2_dice"] == 0.8
         assert result["final_label_metrics"] == {
             "organ": {"dice": 0.3},
             "lesion": {"dice": 0.8},
         }
+
+
+@pytest.mark.metal
+def test_hosted_folder_resume_keeps_recorded_label_and_earlier_best(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Report the committed best when resume omits best_label and metrics.json is damaged."""
+    from nnunet_mlx.named_models import folder as nnunet_folder
+    from nnunet_mlx.training import validation
+    from nnunet_mlx.training.validation import ValidationScore
+
+    raw = tmp_path / "raw"
+    _write_dataset(raw)
+    dataset_file = raw / "dataset.json"
+    dataset = read_json_object(dataset_file)
+    dataset["labels"] = {"background": 0, "organ": 1, "lesion": 2}
+    dataset_file.write_text(json.dumps(dataset), encoding="utf-8")
+    trace = iter(((0.1, 0.7), (0.9, 0.6)))
+
+    def next_score(_model: object, _data: object) -> ValidationScore:
+        return ValidationScore(0.5, next(trace))
+
+    monkeypatch.setattr(validation, "validate_cases", next_score)
+    reports: list[dict[str, object]] = []
+
+    def record(**fields: object) -> None:
+        reports.append(dict(fields))
+
+    def run(epochs: int, *, resume: bool, best_label: int | None) -> dict[str, object]:
+        return nnunet_folder.train(
+            dataset_dir=raw, model_dir=tmp_path / "model", work_dir=tmp_path / "work",
+            device="mlx",
+            split={
+                "mode": "explicit",
+                "training_case_ids": ["case0", "case1", "case2"],
+                "validation_case_ids": ["case3"],
+            },
+            epochs=epochs, progress=record, stop_requested=lambda: False, resume=resume,
+            configuration="2d", steps_per_epoch=1, validate_every=1, best_label=best_label,
+        )
+
+    run(1, resume=False, best_label=2)
+    (tmp_path / "work" / "run_fold_0" / "metrics.json").write_text("{damaged", encoding="utf-8")
+    reports.clear()
+    result = run(2, resume=True, best_label=None)
+    (resumed,) = (row for row in reports if row.get("stage") == "training")
+    assert resumed["best"] == {"name": "label_2_dice", "value": 0.7, "epoch": 1, "fold": 0}
+    assert result["best_metrics"] == {"label_2_dice": 0.7, "epoch": 1}
 
 
 @pytest.mark.metal
@@ -1060,25 +1112,26 @@ def test_hosted_folder_resume_rejects_split_mismatch_and_restores_export_backup(
 
     splits_file = work_dir / "splits_final.json"
     original_splits = splits_file.read_text(encoding="utf-8")
-    with pytest.raises(InvalidInputError, match="explicit split"):
-        nnunet_folder.train(
-            dataset_dir=raw,
-            model_dir=model_dir,
-            work_dir=work_dir,
-            device="mlx",
-            split={
-                "mode": "explicit",
-                "training_case_ids": ["case0", "case1"],
-                "validation_case_ids": ["case2", "case3"],
-            },
-            epochs=2,
-            progress=noop,
-            stop_requested=lambda: False,
-            resume=True,
-            configuration="2d",
-            steps_per_epoch=1,
-            validate_every=1,
-        )
+    for resume, message in ((True, "explicit split"), (False, "already holds a prepared fold")):
+        with pytest.raises(InvalidInputError, match=message):
+            nnunet_folder.train(
+                dataset_dir=raw,
+                model_dir=model_dir,
+                work_dir=work_dir,
+                device="mlx",
+                split={
+                    "mode": "explicit",
+                    "training_case_ids": ["case0", "case1"],
+                    "validation_case_ids": ["case2", "case3"],
+                },
+                epochs=2,
+                progress=noop,
+                stop_requested=lambda: False,
+                resume=resume,
+                configuration="2d",
+                steps_per_epoch=1,
+                validate_every=1,
+            )
     assert splits_file.read_text(encoding="utf-8") == original_splits
 
     exported_final = model_dir / "fold_0" / "checkpoint_final"

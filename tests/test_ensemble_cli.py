@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import pickle
+import shutil
 from importlib import import_module
 from pathlib import Path
 
@@ -145,7 +146,7 @@ def test_ensemble_c118_softmax_probabilities_tolerates_float32_sum_drift(tmp_pat
 
 @pytest.mark.host
 def test_ensemble_folders_matches_uppercase_npz_and_protects_receipt_and_inputs(
-    tmp_path: Path,
+    tmp_path: Path, case_sensitive_volume: Path,
 ) -> None:
     """Discover .NPZ files case-insensitively and check receipts and aliases upfront."""
     from nnunet_mlx.data.labels import parse_dataset_label_semantics
@@ -199,6 +200,19 @@ def test_ensemble_folders_matches_uppercase_npz_and_protects_receipt_and_inputs(
             overwrite=True,
         )
     assert not (alias_out / "case_a.nii.gz").exists()
+
+    both_endings = case_sensitive_volume / "probabilities"
+    shutil.copytree(folders[0], both_endings)
+    shutil.copyfile(both_endings / "case_a.NPZ", both_endings / "case_a.npz")
+    with pytest.raises(ContractError, match="would write the same file"):
+        ensemble_folders(
+            (both_endings,),
+            tmp_path / "collision",
+            file_ending=".nii.gz",
+            image_reader_writer="NibabelIO",
+            semantics=semantics,
+            overwrite=True,
+        )
 
     merged = tmp_path / "merged"
     results = ensemble_folders(

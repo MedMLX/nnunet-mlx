@@ -714,8 +714,8 @@ def test_chunked_wrapped_ring_finalizers_match_single_chunk_bitwise(
 
 
 @pytest.mark.metal
-def test_compiled_plain_unet_handles_multislab_shape_without_eval() -> None:
-    """Compile PlainConvUNet on a multi-slab NAX shape without triggering internal eval."""
+def test_compiled_plain_unet_keeps_exact_logits_on_multislab_shapes() -> None:
+    """Keep uncompiled logits bit for bit where packed layers evaluate between slabs."""
     import gc
 
     from nnunet_mlx.model.network import PlainConvUNet
@@ -748,7 +748,7 @@ def test_compiled_plain_unet_handles_multislab_shape_without_eval() -> None:
         expected_out = model(values)
         expected = host_array(expected_out, copy=True)
         del expected_out, values, model
-        np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-4)
+        np.testing.assert_array_equal(actual, expected, strict=True)
     finally:
         mx.set_cache_limit(previous_cache_limit)
         mx.clear_cache()

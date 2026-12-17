@@ -1,9 +1,12 @@
-"""Shared fixtures: recorded runner outputs, tiny plans and tiny network specs."""
+"""Shared fixtures: recorded outputs, tiny plans and networks, and small disk images."""
 
 from __future__ import annotations
 
 import copy
 import json
+import subprocess
+from collections.abc import Generator, Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -16,6 +19,46 @@ from nnunet_reference.fixture_types import (
 )
 
 from nnunet_mlx.model.topology import PlainConvUNetSpec, ResidualEncoderUNetSpec
+
+
+@contextmanager
+def _disk_image(folder: Path, filesystem: str) -> Generator[Path]:
+    """Mount a small disk image, for behavior the default volume cannot show."""
+    image, mount = folder / "volume.dmg", folder / "mount"
+    mount.mkdir()
+    try:
+        subprocess.run(
+            ["hdiutil", "create", "-size", "16m", "-fs", filesystem, "-volname", "nnunet-mlx",
+             "-quiet", str(image)],
+            check=True, capture_output=True,
+        )
+        subprocess.run(
+            ["hdiutil", "attach", str(image), "-nobrowse", "-quiet", "-mountpoint", str(mount)],
+            check=True, capture_output=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as error:
+        pytest.skip(f"cannot mount a {filesystem} disk image: {error}")
+    try:
+        yield mount
+    finally:
+        subprocess.run(
+            ["hdiutil", "detach", str(mount), "-force", "-quiet"], check=True, capture_output=True,
+        )
+        image.unlink()
+
+
+@pytest.fixture(scope="session")
+def case_sensitive_volume(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    """Provide a volume that stores names differing only in capitalization."""
+    with _disk_image(tmp_path_factory.mktemp("case"), "Case-sensitive APFS") as mount:
+        yield mount
+
+
+@pytest.fixture(scope="session")
+def exfat_volume(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    """Provide a volume without hard links, as most shared external drives are."""
+    with _disk_image(tmp_path_factory.mktemp("exfat"), "ExFAT") as mount:
+        yield mount
 
 
 @pytest.fixture

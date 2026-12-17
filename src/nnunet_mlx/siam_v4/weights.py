@@ -11,8 +11,8 @@ from typing import Protocol, cast
 
 from httpx import HTTPError
 from medmlx_core.errors import AssetNotReadyError, MissingDependencyError
-from medmlx_core.files import PathLike, write_atomic
-from medmlx_core.weights import cached_weights, pinned_revision, weights_repo, weights_revision
+from medmlx_core.files import PathLike
+from medmlx_core.weights import pinned_revision, weights_repo, weights_revision
 
 from nnunet_mlx.siam_v4.catalog import HF_REPO, HF_REVISION, ModelPlan
 
@@ -166,6 +166,32 @@ def missing_plan_files(root: Path, plan: ModelPlan) -> list[str]:
     ]
 
 
+def _recorded_commit(root: Path, rel_path: str) -> str | None:
+    """Read the commit that ``hf_hub_download`` recorded beside one downloaded file."""
+    metadata = root / ".cache/huggingface/download" / f"{rel_path}.metadata"
+    try:
+        with metadata.open(encoding="utf-8") as stream:
+            return stream.readline().strip() or None
+    except (FileNotFoundError, UnicodeDecodeError):
+        return None
+
+
+def _outdated_plan_files(root: Path, plan: ModelPlan, revision: str) -> list[str]:
+    """Return required files that are missing or were not downloaded at ``revision``.
+
+    Each file answers for itself, because plans fetch different subsets into one
+    folder. The folder's revision marker, written by ``medmlx setup`` after checking
+    its own files, covers only files without a download record.
+    """
+    marker = weights_revision(root)
+    return [
+        rel_path
+        for rel_path in plan.required_repo_files()
+        if not (root / rel_path).is_file()
+        or (_recorded_commit(root, rel_path) or marker) != revision
+    ]
+
+
 def _noop(_message: str) -> None:
     return None
 
@@ -182,7 +208,8 @@ def ensure_plan_weights(
     any download. When omitted, only the files required by ``plan`` are fetched
     from ``RomainValabregue/siam-model-v04`` at pinned revision
     ``e8f482dbae230d2b7276cfd1f9ec5942cb6ab781``. If every required file is
-    already cached, no network request is made so offline reruns succeed.
+    already cached at that revision, no network request is made so offline reruns
+    succeed.
     """
     notify: Callable[[str], None] = _noop if progress is None else progress
     if weights_path is not None:
@@ -207,23 +234,14 @@ def ensure_plan_weights(
     repo = weights_repo("siam-v4") or HF_REPO
     revision = pinned_revision("siam-v4") or HF_REVISION
     root = default_cache_root(repo)
-    cached_full = cached_weights("siam-v4")
-    if (
-        cached_full is not None
-        and cached_full == root
-        and not missing_plan_files(cached_full, plan)
-    ):
-        notify(f"Using cached SIAM v4 weights in {cached_full}.")
-        return cached_full, weights_revision(cached_full) or revision
-
     cache_root = root.parent.parent
     _require_private_managed_tree(cache_root, root)
-    missing = missing_plan_files(root, plan)
-    cached_rev = weights_revision(root)
-    if not missing and cached_rev == revision:
+    outdated = _outdated_plan_files(root, plan, revision)
+    if not set(outdated) - {"config.json"}:
         notify(f"Using cached SIAM v4 weights in {root}.")
         return root, revision
 
+    missing = missing_plan_files(root, plan)
     if _hf_offline():
         if missing:
             raise AssetNotReadyError(
@@ -233,8 +251,8 @@ def ensure_plan_weights(
                 hint="Pre-download the required SIAM v4 models/folds while online.",
             )
         raise AssetNotReadyError(
-            f"HF_HUB_OFFLINE is enabled and cached SIAM v4 weights in {root} lack verified "
-            f"revision {revision}",
+            f"HF_HUB_OFFLINE is enabled and cached SIAM v4 weights in {root} are not from "
+            f"revision {revision}, starting with {outdated[0]}",
             reason="offline unverified weights",
             hint="Download SIAM v4 weights while online to verify the pinned revision.",
         )
@@ -252,19 +270,14 @@ def ensure_plan_weights(
     root.mkdir(exist_ok=True, mode=0o700)
     _require_private_managed_tree(cache_root, root)
 
-    revision_file = root / ".medmlx-revision"
-    if cached_rev != revision:
-        revision_file.unlink(missing_ok=True)
-        to_fetch = list(plan.required_repo_files())
-    else:
-        to_fetch = list(missing)
-        if not (root / "config.json").is_file():
-            to_fetch.insert(0, "config.json")
+    if weights_revision(root) != revision:
+        # Files left from the older revision must not borrow a newer marker.
+        (root / ".medmlx-revision").unlink(missing_ok=True)
     notify(
-        f"Downloading {len(to_fetch)} SIAM v4 file(s) from {repo}@{revision[:12]}..."
+        f"Downloading {len(outdated)} SIAM v4 file(s) from {repo}@{revision[:12]}..."
     )
     download_errors = _download_error_types()
-    for rel_path in to_fetch:
+    for rel_path in outdated:
         try:
             hub.hf_hub_download(repo, rel_path, revision=revision, local_dir=root)
         except download_errors as error:
@@ -281,9 +294,4 @@ def ensure_plan_weights(
             reason="incomplete download",
         )
     _require_private_managed_tree(cache_root, root)
-    write_atomic(
-        revision_file,
-        lambda staged: staged.write_text(revision + "\n", encoding="utf-8"),
-        prefix=".revision-",
-    )
     return root, revision

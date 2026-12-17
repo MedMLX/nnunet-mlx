@@ -147,6 +147,7 @@ def _build_run_result(
     result: PipelineResult,
     *,
     plan: ModelPlan,
+    weights_root: Path,
     resolved_revision: str | None,
     zoom: float,
     zoom_highres_only: bool,
@@ -202,12 +203,17 @@ def _build_run_result(
                 for item in tissue_label_items
             ],
         )
+    region_dataset_jsons = {
+        rspec.region_name: weights_root / rspec.rel_dir / "dataset.json"
+        for rspec in plan.region_models
+        if rspec.region_name is not None
+    }
     for reg_name, reg_path in sorted(result.region_paths.items()):
         role = f"region_{reg_name}"
         outputs[role] = reg_path.resolve().as_posix()
         reg_labels: list[OutputLabel] = []
-        reg_ds_json = reg_path.parent / "dataset.json"
-        if reg_ds_json.is_file():
+        reg_ds_json = region_dataset_jsons.get(reg_name)
+        if reg_ds_json is not None and reg_ds_json.is_file():
             raw_labels = read_json_object(reg_ds_json).get("labels")
             if isinstance(raw_labels, dict):
                 pairs = [
@@ -390,6 +396,7 @@ def _execute_case(
     return _build_run_result(
         result,
         plan=plan,
+        weights_root=weights_root,
         resolved_revision=weights_revision,
         zoom=zoom,
         zoom_highres_only=zoom_highres_only,

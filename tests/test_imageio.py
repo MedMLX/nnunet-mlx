@@ -316,9 +316,9 @@ def test_shifted_grid_is_not_hidden_by_a_large_origin(tmp_path: Path, reader: st
 
 @pytest.mark.host
 def test_segmentation_export_checks_spacing_against_affine() -> None:
-    """Export and modality checks use the same absolute spacing tolerance."""
+    """Export and modality checks use nnU-Net's relative spacing tolerance."""
     geometry = {"original_affine": np.eye(4)}
-    for delta in (0.0, 5e-7):
+    for delta in (0.0, 5e-6):
         imageio.validate_segmentation_geometry(
             "NibabelIO", (3, 4, 5),
             {"nibabel_stuff": geometry, "spacing": (1 + delta, 1, 1)},
@@ -326,8 +326,46 @@ def test_segmentation_export_checks_spacing_against_affine() -> None:
     with pytest.raises(ContractError, match="different spacing"):
         imageio.validate_segmentation_geometry(
             "NibabelIO", (3, 4, 5),
-            {"nibabel_stuff": geometry, "spacing": (1.000008, 1, 1)},
+            {"nibabel_stuff": geometry, "spacing": (1.00002, 1, 1)},
         )
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("reader", ["SimpleITKIO", "NibabelIO"])
+@pytest.mark.parametrize(
+    ("spacing", "origin", "other_spacing", "other_origin", "matches"),
+    [
+        (5.0, 0.0, 5.00001, 0.0, True),
+        (4e-6, 0.0, 4.9e-6, 0.0, False),
+        (1.0, float(np.float32(-1234.5678)), 1.0,
+         float(np.nextafter(np.float32(-1234.5678), np.float32(0))), True),
+        (1.0, -1234.5, 1.0, -1234.49, False),
+        (2e-4, 0.0, 2e-4, 1e-5, False),
+    ],
+)
+def test_grid_tolerance_follows_voxel_size(
+    reader: str, spacing: float, origin: float, other_spacing: float, other_origin: float,
+    matches: bool,
+) -> None:
+    """Float32 rounding is not a different grid; a hundredth of a voxel is, at any scale."""
+    def properties(side: float, offset: float) -> dict[str, object]:
+        affine = np.diag((side, side, side, 1.0))
+        affine[:3, 3] = offset
+        return {
+            "spacing": (side,) * 3,
+            "sitk_stuff": {
+                "spacing": (side,) * 3, "origin": (offset,) * 3,
+                "direction": tuple(np.eye(3).ravel().tolist()),
+            },
+            "nibabel_stuff": {"original_affine": affine},
+        }
+
+    actual, expected = properties(other_spacing, other_origin), properties(spacing, origin)
+    if matches:
+        imageio.require_matching_geometry(reader, actual, expected)
+    else:
+        with pytest.raises(ContractError, match="segmentation has different"):
+            imageio.require_matching_geometry(reader, actual, expected)
 
 
 @pytest.mark.host
@@ -734,7 +772,7 @@ def test_sitk_fast_nifti_reader_rejects_nifti2_and_scales_form_mismatch() -> Non
                 imageio, "_decompress_nifti_gz_image",
                 side_effect=AssertionError("NIfTI-2 must bypass fast reader"),
             ),
-            pytest.raises(RuntimeError),
+            pytest.raises(ContractError, match="SimpleITK cannot read"),
         ):
             read_images("SimpleITKIO", (n2_path,))
 

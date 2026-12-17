@@ -152,7 +152,8 @@ float64 and rounds back to float16 before the softmax or argmax, again as nnU-Ne
 near ties the first class wins. `ModelFolderPredictor` used directly accumulates in float32.
 Its `compile_models=True` compiles only where that reproduces uncompiled results exactly:
 `PlainConvUNet` with up to 3 outputs, and the final upsampling of 3D residual `BasicBlockD`
-models with up to 27 outputs. Compilation is off by default because it is no faster than
+models with up to 27 outputs. `PlainConvUNet` inputs whose packed convolutions need more than
+one slab, such as 192³ patches, run uncompiled. Compilation is off by default because it is no faster than
 the fused native kernels (128³ forward, M5 Max: 96.8 vs 98.2 ms uncompiled vs compiled for
 the liver `PlainConvUNet`).
 
@@ -223,7 +224,8 @@ geometry and rejects native/reoriented arrays that do not align.
 All file-based prediction APIs publish staged, read-back-validated outputs through one
 helper. The completion receipt is written under the final names last. Overwrites remove
 obsolete probability sidecars; `overwrite=False` protects the complete generation and
-uses no-clobber publication. Outputs that alias inputs, including hardlinks, are rejected.
+uses no-clobber publication, including on exFAT and FAT drives. Outputs that alias inputs,
+including hardlinks, are rejected, as are cases whose names would share one output file.
 `details` holds the `dataset.json` label table, `output_kind` (`binary_mask` or
 `label_map`), the selected options, checkpoint signatures and timings. The Python runner
 does not expose cascade stages; use the CLI's `--previous-stage`.
@@ -241,9 +243,9 @@ channel-count mismatch.
 replaces stale ones; it cannot be combined with `--overwrite`. For local resume, inputs
 and checkpoint weights are compared by size, modification time, device, inode, and
 change time, so replacing a file with a timestamp-preserving copy invalidates the result.
-These are not content hashes or portable source identities. The receipt format used for
-explicit probability ensembling is unchanged; pre-change receipts rerun once on resume.
-Exported file signatures remain size and modification time.
+These are not content hashes or portable source identities. Exported file signatures are
+size and modification time. Receipts written by v0.12.0 or earlier rerun once on resume,
+and probability files saved with them must be predicted again before ensembling.
 Reload a long-lived model bundle after replacing its weights. A multi-fold bundle checks
 the validated file metadata before and after switching folds; it does not check weights
 that remain resident.
@@ -254,8 +256,11 @@ pass `--plans-json` and `--dataset-json` from the model folder. Every folder mus
 same `.npz` cases, each with its `.pkl` sidecar, on the same grid.
 
 `apply-postprocessing` applies a released model's `postprocessing.pkl` to exported
-segmentations, as `nnUNetv2_apply_postprocessing` does. Prediction never applies it
-automatically.
+segmentations, as `nnUNetv2_apply_postprocessing` does. With `--overwrite`, the output
+folder can be the input folder. Prediction never applies it automatically.
+
+For a cascade, each file in the `--previous-stage-folder` must match its case name exactly,
+including capitalization. File endings can be in lower or upper case, but not mixed.
 
 ## Untrusted files
 
@@ -709,7 +714,8 @@ selected resolution, fold count, and sub-regions.
   count, zoom, exported outputs, and precision), and opt-in `precision="fast-fp16"`.
 - **Slicer scenes and cohorts:** `slicer_scene=True` writes `<name>_all_region.mrml`
   and (when regrouped outputs exist) `<name>.mrml` in `<output_dir>/slicer_scene`
-  with `.ctbl` colormaps, `segment_groups.json`, and `open_scene.py`.
+  with `.ctbl` colormaps, `segment_groups.json`, and `open_scene.py`. The folder also
+  holds a copy of the input volume, so share or delete it with the same care as the scan.
   `load_model()` exposes `siam-v4` for `medmlx cohort` and warm sessions,
   keeping single-stage plans resident across cases and loading multi-stage plans
   sequentially per case within the 9.9 GB memory budget.
@@ -727,7 +733,8 @@ autocast and TF32 disabled) provided full-cascade and multi-region baselines; on
 voxels (99.99993%), whereas upstream default CUDA AMP differed on 433 voxels (99.99266%).
 MLX ran on Apple M5 Max (macOS 27.2.1, Python 3.13.18, MLX 0.32.5, `MLX_ENABLE_TF32=0`,
 `HF_HUB_OFFLINE=1`). Every compared output matched exact shape, orientation, label set, and
-affine (`max_abs_diff = 0.0`).
+affine (`max_abs_diff = 0.0`). Sub-region `save_probabilities` and `save_highres` outputs have
+unit tests for masking and geometry but no row below, because they were not compared with upstream.
 
 | Case and mode | Reference | Folds | Differing voxels | Agreement | Labels matched | Min foreground Dice | Probability error |
 | --- | --- | --- | ---: | ---: | ---: | ---: | --- |
@@ -753,6 +760,12 @@ bit-exact SHA-256 digests and affine differences below 1e-6 across all eight tis
 with exact Allen tissue fallback IDs `5` and `245`). End-to-end cache isolation tests confirmed
 that 1 mm and 0.5 mm outputs, and changed `zoom` factors, never reuse each other's receipts in
 a shared output directory.
+
+Voxel spacing and orientation come from the affine NiBabel selects (the sform when it is set).
+Upstream reads spacing from `pixdim`, so a file whose sform and `pixdim` disagree can resample
+differently. `overwrite=True` replaces the files the current run writes. As upstream, it leaves
+`reg_*`, `All_lab_*`, and `Lobes_*` files from an earlier run with other regions in place; use a
+fresh output directory when changing `regions` or regrouping.
 
 ### Benchmarks and profiling on Apple M5 Max
 
