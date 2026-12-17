@@ -28,6 +28,8 @@ MODEL: ModelDeclaration = {
     }],
     "readiness": READINESS,
     "run": "nnunet_mlx.named_models.brats:run",
+    "validate_arguments": "nnunet_mlx.named_models.brats:validate_arguments",
+    "estimate_peak_bytes": "nnunet_mlx.medmlx:estimate_peak_bytes",
     "cohort": "nnunet_mlx.named_models.brats:load_model",
     # Measured MLX peak for a 240x240x155 four-sequence MRI; larger inputs need more.
     "peak_memory_gb": 7.5,
@@ -50,6 +52,11 @@ def _folds(fold: int | None) -> list[int]:
     if fold is not None and (type(fold) is not int or fold not in range(5)):
         raise InvalidInputError("BraTS fold must be between 0 and 4")
     return list(range(5)) if fold is None else [fold]
+
+
+def validate_arguments(*, fold: int | None, **_: object) -> None:
+    """Check the selected fold before resolving the four input channels."""
+    _folds(fold)
 
 
 def run(

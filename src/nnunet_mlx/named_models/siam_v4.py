@@ -42,6 +42,8 @@ MODEL: ModelDeclaration = {
     "task": "segmentation",
     "readiness": READINESS,
     "run": "nnunet_mlx.named_models.siam_v4:run",
+    "validate_arguments": "nnunet_mlx.named_models.siam_v4:validate_arguments",
+    "estimate_peak_bytes": "nnunet_mlx.medmlx:estimate_peak_bytes",
     "cohort": "nnunet_mlx.named_models.siam_v4:load_model",
     "input_requirements": [
         {"images": {"image_path": {"modality": "MRI"}}},
@@ -407,6 +409,20 @@ def _execute_case(
         precision=precision,
         backend=backend,
     )
+
+
+def validate_arguments(
+    *, lowres: bool, regions: str | Sequence[str], nb_fold: int, regroup_regions: bool,
+    precision: str, zoom: float, zoom_highres_only: bool, **_: object,
+) -> None:
+    """Resolve the staged model selection and zoom without loading any networks."""
+    from nnunet_mlx.siam_v4.geometry import validate_zoom_options
+
+    plan = _validate_model_options(
+        lowres=lowres, regions=regions, nb_fold=nb_fold, regroup_regions=regroup_regions,
+        precision=precision,
+    )
+    validate_zoom_options(zoom, zoom_highres_only=zoom_highres_only, lowres=plan.lowres)
 
 
 def run(

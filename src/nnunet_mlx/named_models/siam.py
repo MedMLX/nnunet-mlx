@@ -28,6 +28,8 @@ MODEL: ModelDeclaration = {
         {"images": {"image_path": {"modality": "MRI"}}},
         {"images": {"image_path": {"modality": "CT"}}},
     ],
+    "validate_arguments": "nnunet_mlx.named_models.siam:validate_arguments",
+    "estimate_peak_bytes": "nnunet_mlx.medmlx:estimate_peak_bytes",
     "cohort": "nnunet_mlx.named_models.siam:load_model",
     "summary": "Contrast-agnostic full-head tissue segmentation of one MRI or CT volume "
                "(SIAM v0.3, with an anomaly label).",
@@ -48,6 +50,19 @@ MODEL: ModelDeclaration = {
 def _check_precision(precision: str) -> None:
     if precision not in {"fast-fp32", "fast-fp16"}:
         raise InvalidInputError(f"unsupported precision {precision!r}")
+
+
+def validate_arguments(
+    *, voxel_size: float | None, precision: str, fold: int | None, **_: object,
+) -> None:
+    """Check spacing, fold and precision before resolving SIAM assets."""
+    _check_precision(precision)
+    if voxel_size is not None and not (
+        isinstance(cast(object, voxel_size), int | float)
+        and not isinstance(cast(object, voxel_size), bool) and 0 < voxel_size < 10
+    ):
+        raise InvalidInputError("voxel_size must be a spacing in mm between 0 and 10")
+    medmlx.validate_arguments(precision=precision, fold=fold)
 
 
 def run(
@@ -137,12 +152,7 @@ def _segment(
         require_prediction_destination,
     )
 
-    _check_precision(precision)
-    if voxel_size is not None and not (
-        isinstance(cast(object, voxel_size), int | float)
-        and not isinstance(cast(object, voxel_size), bool) and 0 < voxel_size < 10
-    ):
-        raise InvalidInputError("voxel_size must be a spacing in mm between 0 and 10")
+    validate_arguments(voxel_size=voxel_size, precision=precision, fold=fold)
     (source_path,), _ = medmlx.check_request(
         [image_path], output_dir=output_dir, overwrite=overwrite,
         folds=None if fold is None else [fold], precision=precision, use_mirroring=False,

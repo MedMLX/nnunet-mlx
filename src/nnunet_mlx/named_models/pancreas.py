@@ -18,6 +18,8 @@ MODEL: ModelDeclaration = {
     "readiness": READINESS,
     "run": "nnunet_mlx.named_models.pancreas:run",
     "input_requirements": [{"images": {"image_path": {"modality": "CT", "units": "HU"}}}],
+    "validate_arguments": "nnunet_mlx.medmlx:validate_arguments",
+    "estimate_peak_bytes": "nnunet_mlx.medmlx:estimate_peak_bytes",
     "cohort": "nnunet_mlx.named_models.pancreas:load_model",
     # Measured MLX peak for a 768x768x101 abdominal CT with mirroring; larger inputs need more.
     "peak_memory_gb": 7.2,

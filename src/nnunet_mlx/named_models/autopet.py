@@ -26,6 +26,8 @@ MODEL: ModelDeclaration = {
     }],
     "readiness": READINESS,
     "run": "nnunet_mlx.named_models.autopet:run",
+    "validate_arguments": "nnunet_mlx.medmlx:validate_arguments",
+    "estimate_peak_bytes": "nnunet_mlx.medmlx:estimate_peak_bytes",
     "cohort": "nnunet_mlx.named_models.autopet:load_model",
     # Measured MLX peak for a 400x400x284 whole-body PET/CT; larger inputs need more.
     "peak_memory_gb": 4.8,

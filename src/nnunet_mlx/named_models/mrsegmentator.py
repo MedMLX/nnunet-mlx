@@ -22,6 +22,7 @@ MODEL: ModelDeclaration = {
     "readiness": READINESS,
     "run": "nnunet_mlx.named_models.mrsegmentator:run",
     "input_requirements": [{"images": {"image_path": {"modality": "MRI"}}}],
+    "validate_arguments": "nnunet_mlx.named_models.mrsegmentator:validate_arguments",
     "cohort": "nnunet_mlx.named_models.mrsegmentator:load_model",
     "setup_supported": False,
     "summary": "Multi-organ MRI segmentation with local MRSegmentator 1.2 base weights.",
@@ -81,6 +82,11 @@ def _folds(fast: bool, fold: int | None) -> list[int]:
     if not isinstance(cast(object, fast), bool):
         raise InvalidInputError("fast must be boolean; pass fast=true or fast=false")
     return [fold] if fold is not None else [0] if fast else list(range(5))
+
+
+def validate_arguments(*, fast: bool, fold: int | None, **_: object) -> None:
+    """Reject unsupported fold selections without loading the model."""
+    _folds(fast, fold)
 
 
 def run(

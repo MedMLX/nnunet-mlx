@@ -113,6 +113,8 @@ class HubModel:
             "id": self.model_id, "label": label, "task": "segmentation",
             "readiness": READINESS, "run": f"{module}:run", "cohort": f"{module}:load_model",
             "input_requirements": options,
+            "validate_arguments": "nnunet_mlx.medmlx:validate_arguments",
+            "estimate_peak_bytes": "nnunet_mlx.medmlx:estimate_peak_bytes",
             "summary": summary, "peak_memory_gb": peak_memory_gb,
             "labels": _declared_labels(self.foreground, self.declared_labels),
             "example_arguments": {"image_path": example, "output_dir": f"{self.model_id}_out"},
@@ -188,6 +190,8 @@ class MultiChannelHubModel:
                 "images": {f"image_paths.{key}": images[key] for key in self.channel_keys},
                 "same_grid": True,
             }],
+            "validate_arguments": "nnunet_mlx.medmlx:validate_arguments",
+            "estimate_peak_bytes": "nnunet_mlx.medmlx:estimate_peak_bytes",
             "summary": summary, "peak_memory_gb": peak_memory_gb,
             "labels": _declared_labels(self.foreground, self.declared_labels),
             "example_arguments": {

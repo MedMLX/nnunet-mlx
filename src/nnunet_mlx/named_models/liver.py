@@ -52,9 +52,14 @@ def _patch(edge: object, precision: object) -> tuple[int, int, int] | None:
     return (edge, edge, edge)
 
 
-def validate_arguments(*, patch_size: object, precision: object, **_: object) -> None:
+def validate_arguments(*, patch_size: object, precision: str, **options: object) -> None:
     """Validate the tiling and arithmetic options before resolving model weights."""
     _patch(patch_size, precision)
+    medmlx.validate_arguments(
+        step_fraction=options.get("step_fraction", 0.5),
+        use_mirroring=options.get("use_mirroring", True),
+        overwrite=options.get("overwrite", False), precision=precision,
+    )
 
 
 def estimate_peak_bytes(

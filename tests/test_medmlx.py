@@ -1323,3 +1323,11 @@ def test_loaded_model_scopes_source_signature_to_selected_folds(
             prepared.run(image_paths=[str(source)], output_dir=str(tmp_path / "selected_stale"))
     finally:
         prepared.close()
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("step", [0.0, -1.0, 1.01, float("inf"), float("nan")])
+def test_liver_preflight_rejects_invalid_steps(step: float) -> None:
+    """A valid patch size must not hide invalid sliding-window settings."""
+    with pytest.raises(InvalidInputError, match="step_fraction"):
+        liver.validate_arguments(patch_size=128, precision="fast-fp32", step_fraction=step)

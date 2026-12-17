@@ -14,6 +14,7 @@ as ``__cause__``.
 from __future__ import annotations
 
 import gc
+import math
 import os
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
@@ -23,6 +24,7 @@ from pathlib import Path
 from time import perf_counter
 from typing import TYPE_CHECKING, Literal, cast
 
+from medmlx_core.declarations import EstimateImage
 from medmlx_core.files import PathLike
 from medmlx_core.outputs import Artifact, artifact
 from medmlx_core.timing import record_seconds
@@ -167,6 +169,40 @@ def _check_preparation(
     if source_profile is not None:
         resolve_inference_source_profile(source_profile)
     return selected
+
+
+def estimate_peak_bytes(
+    *, arguments: Mapping[str, object], images: Sequence[EstimateImage],
+    device: Mapping[str, object], reference_peak_bytes: int | None = None,
+) -> int | None:
+    """Allow room for the full uncropped inputs in addition to the measured peak.
+
+    Named nnU-Net models have different folding, resampling and patch plans. Use
+    their own reference peaks as the tile budget and reserve one FP32 grid per
+    channel for the input stack. This intentionally overcounts the reference
+    input and does not predict the nonzero crop from intensities.
+    """
+    if not reference_peak_bytes or not images or arguments.get("weights_path") is not None:
+        return None
+    if arguments.get("save_probabilities") or any(
+        len(image["shape"]) != 3 or min(image["shape"]) <= 0 for image in images
+    ):
+        return None
+    return reference_peak_bytes + 4 * sum(math.prod(image["shape"]) for image in images)
+
+
+def validate_arguments(
+    *, overwrite: object = False, use_mirroring: object = True, step_fraction: object = 0.5,
+    precision: str = "fast-fp32", folds: Sequence[int | str] | None = None,
+    fold: int | None = None, save_probabilities: object = False, **_: object,
+) -> None:
+    """Apply the predictor's option checks before opening images or resolving weights."""
+    with _reported_as("input"):
+        parse_boolean(overwrite, name="overwrite")
+        parse_boolean(save_probabilities, name="save_probabilities")
+        _check_preparation(
+            [fold] if fold is not None else folds, None, precision, step_fraction, use_mirroring,
+        )
 
 
 def check_request(
