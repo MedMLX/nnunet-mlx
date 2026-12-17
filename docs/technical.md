@@ -588,9 +588,9 @@ completed features.
 `siam()` runs the five-fold release on Zenodo 17733431 (`Dataset1007_Partialization_MixLowDill`,
 `nnUNetTrainerNoDA`, ResEnc XL `3d_fullres`, 256×256×192 patch, 0.75 mm). Its folds
 convert with `nnunet-mlx convert` to the tensors published as `MedMLX/siam`. The
-upstream reference runs `nnUNetPredictor` with the settings `siam-pred -m 0` uses
-(0.5 step, Gaussian weighting, no mirroring, all folds) under PyTorch 2.13 and nnU-Net
-2.8.1 on the CPU in float32.
+upstream reference runs `nnUNetPredictor` with the settings `siam-pred -m 3`
+(formerly `-m 0` before v0.4; 0.5 step, Gaussian weighting, no mirroring, all folds)
+under PyTorch 2.13 and nnU-Net 2.8.1 on the CPU in float32.
 
 | Case | Folds | Voxels agreeing | Minimum Dice | Largest probability difference |
 | --- | --- | --- | --- | --- |
@@ -671,12 +671,9 @@ selected resolution, fold count, and sub-regions.
 
 | Component | Pin | SHA-256 / Terms |
 | --- | --- | --- |
-| Upstream SIAM source | `romainVala/SIAM` commit `0d3e032a8bd74ceb56683d9defab696406284abd` | Apache-2.0 (`LICENSE` `b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1`) |
+| Upstream SIAM source | `romainVala/SIAM` tag `v0.4` (`44c72643424f19cadc41885b7871830929d6bec9`) | Apache-2.0 (`LICENSE` `b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1`) |
 | Upstream nnU-Net reference | `MIC-DKFZ/nnUNet` commit `9920db74331c3a8a6813357c9ba4fde5e5104998` (`nnunetv2==2.9.0`) | Required by SIAM `pyproject.toml` for v4 safetensors support |
 | Hugging Face weights | `RomainValabregue/siam-model-v04` revision `e8f482dbae230d2b7276cfd1f9ec5942cb6ab781` | 102 files across 15 model folders (20.40 GB). No `LICENSE` file or model card; fetched selectively from upstream and never redistributed |
-| `SIAMpred/nn_prediction.py` | Commit `0d3e032` | `08e6831de1c3fe10acae609a38331e5c59903fc243972b87d0617208f5420ff5` |
-| `SIAMpred/paths.py` | Commit `0d3e032` | `54ed05f2e503fd01c267fb4a34656b35fffb1b0aed405e235ffd369cb39a0313` |
-| `SIAMpred/entry_point.py` | Commit `0d3e032` | `29f52ecbb8d259426dfa0587e9b50e90b2b1d994aad7c6086aa8c67e2675a3a0` |
 | `All_lab_Allen_remaps.csv` | Copied verbatim in `nnunet_mlx/siam_v4/labels/` | `281bedb0c61c566361cbd55aeea3570b691811835388f730e4a2f6f94b12c303` |
 | `All_lab_AssN_remaps.csv` | Copied verbatim in `nnunet_mlx/siam_v4/labels/` | `19090cfa63bccfd4754cd35d1bc274336caf645d0719a89463c16f9bbe69cc20` |
 
@@ -687,24 +684,34 @@ selected resolution, fold count, and sub-regions.
   `deep_nuclei`, `WM`, `Cereb`, `CSF`, `Skull`, `Head`). `lowres=True` runs only the 1 mm stage
   and prefixes outputs with `siamV04_res1mm_` so 1 mm and 0.5 mm cache receipts stay isolated.
 - **Sub-regions:** `regions=` accepts `"none"` (default), `"all"`, or a subset of `CSF`,
-  `GM_allen`, `GM_AssN`, `WM`, `Cereb`, `deep_nuclei`, `Thal`, `Head`, `Skull`, and `Lesion`.
-  `lowres=True` selects the 1 mm `P4` checkpoints for `CSF`, `Head`, and `deep_nuclei` (5 folds
-  each), while `Lesion` uses its 0.5 mm `P2` checkpoint in both modes. Regions with fewer than
-  1,000 tissue voxels skip sub-region inference and keep their tissue fallback ID in regrouped maps.
+  `GM_allen`, `GM_AssN`, `WM`, `Cereb`, `deep_nuclei`, `Thal`, `Head`, `Skull`, and `Lesion`,
+  written into resolution-independent `reg_*` folders (`reg_GM_Allen`, `reg_GM_AssN`,
+  `reg_Lesion`, etc.). `lowres=True` selects the 1 mm `P4` checkpoints for `CSF`, `Head`, and
+  `deep_nuclei` (5 folds each), while `Lesion` uses its 0.5 mm `P2` checkpoint in both modes.
+  Regions with fewer than 1,000 tissue voxels skip sub-region inference and keep their tissue
+  fallback ID in regrouped maps.
 - **Regrouping:** `regroup_regions=True` merges only the requested regions into
   `All_lab_Allen_*` or `All_lab_AssN_*` plus `Lobes_GMAllen_*` / `Lobes_GMAssN_*`, keeping
   `Lesion` separate and rejecting requests that select both `GM_allen` and `GM_AssN` together.
 - **Options:** supports `nb_fold`, `zoom` (`0`, `>0`, or `-1` automatic zoom), `zoom_highres_only`
-  (rejected with `lowres=True`), `save_probabilities` (`proba_*.nii.gz`), `save_highres`
-  (`r05_*.nii.gz`), `continue_existing` (cache-keyed by image, resolution, fold count, zoom,
-  and precision), and opt-in `precision="fast-fp16"`.
-- **Unsupported:** 3D Slicer scene export (`slicer_scene=True`) is kept separate from inference
-  and rejected until verified.
+  (rejected with `lowres=True`), `save_probabilities` (`proba_*.nii.gz` for the tissue stage and
+  each selected sub-region, masked on the cropped grid for tissue sub-regions and unmasked for
+  `Lesion`), `save_highres` (`r05_*.nii.gz` / `r1_*.nii.gz` for the final tissue stage and
+  matching-resolution sub-regions), `continue_existing` (cache-keyed by image, resolution, fold
+  count, zoom, exported outputs, and precision), and opt-in `precision="fast-fp16"`.
+- **Slicer scenes and cohorts:** `slicer_scene=True` writes `<name>_all_region.mrml`
+  and (when regrouped outputs exist) `<name>.mrml` in `<output_dir>/slicer_scene`
+  with `.ctbl` colormaps, `segment_groups.json`, and `open_scene.py`.
+  `load_model()` exposes `siam-v4` for `medmlx cohort` and warm sessions,
+  keeping single-stage plans resident across cases and loading multi-stage plans
+  sequentially per case within the 9.9 GB memory budget.
 
 ### Parity verification
 
-All reference runs installed pinned SIAM `0d3e032` with pinned `nnunetv2@9920db74` and wrote
-each run to a fresh absolute output directory to prevent upstream reuse of earlier fold outputs.
+All reference runs in the table below were measured against pinned SIAM `0d3e032` with pinned
+`nnunetv2@9920db74` (using the same `RomainValabregue/siam-model-v04` weights at revision `e8f482db`
+and identical inference numerics as `v0.4`) and wrote each run to a fresh absolute output
+directory to prevent upstream reuse of earlier fold outputs.
 Local M5 Max CPU float32 served as the reference for 1 mm tissue-only, stage-2 conditioning,
 and TorchIO crop parity. An IEEE float32 CUDA oracle on DGX Spark (PyTorch 2.15.0+cu132,
 autocast and TF32 disabled) provided full-cascade and multi-region baselines; on the 1 mm

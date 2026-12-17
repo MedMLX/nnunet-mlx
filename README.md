@@ -106,11 +106,11 @@ print(result["outputs"]["mask"])
 
 ### Run a cohort
 
-All named DKFZ Hub models, liver, pancreas, AutoPET, BraTS, MRSegmentator and SIAM v0.3 support
-`medmlx.start_cohort` in Python, `medmlx cohort` on the command line and
+All named DKFZ Hub models, liver, pancreas, AutoPET, BraTS, MRSegmentator and SIAM (v0.3 and v4)
+support `medmlx.start_cohort` in Python, `medmlx cohort` on the command line and
 `run_cohort` over MCP. Set weights and model options once in `preparation`.
 Give each case a unique `case_id`, its own `output_dir` and the input fields
-listed above. For SIAM, set `voxel_size` per case if needed.
+listed above. For SIAM v0.3, set `voxel_size` per case if needed.
 
 For a Python loop, call the module's `load_model()` once and pass each scan to
 `model.run()`. This example segments two liver CTs.

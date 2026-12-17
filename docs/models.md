@@ -118,7 +118,7 @@ trained on synthetic images.
 - **Memory:** a typical head MRI needs about 16 GB, more for larger fields of view.
 
 **SIAM v4** (`siam-v4`) ports upstream `siam-pred -m 4`
-([commit `0d3e032`](https://github.com/romainVala/SIAM/tree/0d3e032a8bd74ceb56683d9defab696406284abd))
+([tag `v0.4`](https://github.com/romainVala/SIAM/tree/44c72643424f19cadc41885b7871830929d6bec9))
 separately from `siam` v0.3, leaving v0.3 weights and defaults unchanged.
 
 - **Modes:** default runs the 1 mm → 0.5 mm tissue cascade (8 foreground tissue
@@ -127,7 +127,8 @@ separately from `siam` v0.3, leaving v0.3 weights and defaults unchanged.
   outputs isolated from 0.5 mm cache receipts.
 - **Sub-regions:** `regions=` accepts `"none"`, `"all"`, or a subset of `CSF`,
   `GM_allen`, `GM_AssN`, `WM`, `Cereb`, `deep_nuclei`, `Thal`, `Head`, `Skull`, and
-  `Lesion`. Tissues with fewer than 1,000 voxels skip sub-region inference and keep
+  `Lesion`, writing into `reg_*` folders (`reg_GM_Allen`, `reg_GM_AssN`, `reg_Lesion`,
+  etc.). Tissues with fewer than 1,000 voxels skip sub-region inference and keep
   their tissue fallback ID.
 - **Checkpoints:** `lowres=True` selects the 1 mm `P4` checkpoints for `CSF`, `Head`,
   and `deep_nuclei`. `Lesion` uses its 0.5 mm `P2` checkpoint in both modes.
@@ -135,10 +136,13 @@ separately from `siam` v0.3, leaving v0.3 weights and defaults unchanged.
   `All_lab_Allen_*` or `All_lab_AssN_*` plus `Lobes_*` using the pinned upstream CSV
   tables. `Lesion` remains separate, and merging both `GM_allen` and `GM_AssN` is
   rejected.
-- **Options and limits:** supports `nb_fold`, `zoom` (`0`, `>0`, or `-1`
-  auto-zoom), `zoom_highres_only`, `save_probabilities`, `save_highres`,
-  `continue_existing`, and opt-in `precision="fast-fp16"`. 3D Slicer scene
-  export (`slicer_scene=True`) is unsupported and rejected explicitly.
+- **Options and cohorts:** supports `nb_fold`, `zoom` (`0`, `>0`, or `-1`
+  auto-zoom), `zoom_highres_only`, `save_probabilities` (tissue and selected
+  sub-regions), `save_highres` (tissue and matching-resolution sub-regions),
+  `slicer_scene=True` (3D Slicer `.mrml` scenes, `.ctbl` colormaps,
+  `segment_groups.json`, and `open_scene.py`), `continue_existing`, and opt-in
+  `precision="fast-fp16"`. `load_model()` prepares the plan and weights once for
+  cohorts and MedMLX warm sessions (keeping single-stage models resident).
 - **Weights:** downloads only the safetensors folds and metadata needed for the
   requested mode and regions from
   [RomainValabregue/siam-model-v04](https://huggingface.co/RomainValabregue/siam-model-v04)

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import gc
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, Self, cast
 
 from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import (
@@ -24,8 +25,15 @@ from nnunet_mlx.siam_v4.catalog import (
     TISSUE_LABELS,
     UPSTREAM_NNUNET_COMMIT,
     UPSTREAM_SIAM_COMMIT,
+    ModelPlan,
+    check_one_gm,
     resolve_model_plan,
 )
+
+if TYPE_CHECKING:
+    from nnunet_mlx.model.folder import ModelBundle
+    from nnunet_mlx.prediction.inference import ArrayPredictor
+    from nnunet_mlx.siam_v4.engine import PipelineResult
 
 MODEL: ModelDeclaration = {
     "id": "siam-v4",
@@ -33,6 +41,7 @@ MODEL: ModelDeclaration = {
     "task": "segmentation",
     "readiness": READINESS,
     "run": "nnunet_mlx.named_models.siam_v4:run",
+    "cohort": "nnunet_mlx.named_models.siam_v4:load_model",
     "input_requirements": [
         {"images": {"image_path": {"modality": "MRI"}}},
         {"images": {"image_path": {"modality": "CT"}}},
@@ -53,70 +62,51 @@ MODEL: ModelDeclaration = {
 }
 
 
-def run(
+def _validate_model_options(
+    *,
+    lowres: bool,
+    regions: str | Sequence[str],
+    nb_fold: int,
+    regroup_regions: bool,
+    precision: str,
+) -> ModelPlan:
+    from nnunet_mlx.medmlx import SOURCE_FLOAT32
+
+    try:
+        parse_boolean(lowres, name="lowres")
+        parse_boolean(regroup_regions, name="regroup_regions")
+        if precision not in {"fast-fp32", "fast-fp16", SOURCE_FLOAT32}:
+            raise ContractError(f"unsupported precision {precision!r}")
+        return resolve_model_plan(
+            lowres=lowres,
+            regions=regions,
+            nb_fold=nb_fold,
+            regroup_regions=regroup_regions,
+        )
+    except ContractError as error:
+        raise InvalidInputError(str(error)) from error
+
+
+def _validate_case_options(
     *,
     image_path: PathLike,
     output_dir: PathLike,
-    weights_path: PathLike | None = None,
-    overwrite: bool = False,
-    lowres: bool = False,
-    regions: str | Sequence[str] = "none",
-    nb_fold: int = 0,
-    zoom: float = 0.0,
-    zoom_highres_only: bool = False,
-    save_probabilities: bool = False,
-    save_highres: bool = False,
-    regroup_regions: bool = False,
-    slicer_scene: bool = False,
-    precision: str = "fast-fp32",
-    continue_existing: bool = False,
-) -> RunResult[dict[str, object]]:
-    """Segment head tissues and optional sub-regions of one MRI or CT volume as SIAM v4 does.
-
-    Reproduces ``siam-pred -m 4`` from upstream SIAM commit ``0d3e032`` natively
-    in MLX on Metal without Torch or TorchIO. Only the safetensors weights and
-    folds required by ``(lowres, regions, nb_fold)`` are downloaded and loaded.
-
-    Args:
-        image_path: One 3-D NIfTI head volume (.nii or .nii.gz) of any contrast.
-        output_dir: Output directory; created if missing.
-        weights_path: Local SIAM v4 weights root (containing ``Dataset782_*``
-            and ``regions/``). When omitted, required files download selectively
-            from ``RomainValabregue/siam-model-v04`` at pinned revision ``e8f482db``.
-        overwrite: Allow replacing existing outputs; input/output aliases are refused.
-        lowres: Skip the 0.5 mm cascade stage and run the 1 mm tissue model
-            (``siamV04_res1mm_*``) and 1 mm sub-region variants where available
-            (CSF, Head, deep_nuclei; Lesion still uses its 0.5 mm model).
-        regions: ``"none"`` (tissue only, default), ``"all"``, or comma-separated /
-            sequence of region names from ``CSF, GM_allen, GM_AssN, WM, Cereb,
-            deep_nuclei, Thal, Head, Skull, Lesion``.
-        nb_fold: Use only the first N folds of each selected model (0 uses all folds).
-        zoom: Header spacing multiplier (0 = unchanged header spacing, >0 = factor
-            per axis without reslicing, -1 = automatic zoom to final tissue spacing).
-        zoom_highres_only: Apply ``zoom`` only to models matching the final tissue
-            resolution (0.5 mm models in cascade mode); rejected with ``lowres=True``.
-        save_probabilities: Also write the 5-D NIfTI tissue probability volume
-            (``proba_*.nii.gz``) in the input orientation.
-        save_highres: Also write model-resolution canonical segmentations (``r05_*``).
-        regroup_regions: Merge tissue and requested sub-regions into ``All_lab_Allen_*``
-            or ``All_lab_AssN_*`` (plus GM lobe maps). Rejects selecting both
-            ``GM_allen`` and ``GM_AssN`` together.
-        slicer_scene: Unsupported in ``siam-v4``; kept separate from inference and
-            rejected until verified.
-        precision: ``"fast-fp32"`` (default), or opt-in ``"fast-fp16"`` / ``"source-fp32"``.
-        continue_existing: Reuse already-completed stage outputs in ``output_dir``
-            whose completion receipts match every input and option.
-    """
-    from nnunet_mlx.medmlx import NIFTI_ENDINGS, SOURCE_FLOAT32
-    from nnunet_mlx.runtime import runtime_info
-    from nnunet_mlx.siam_v4.engine import run_pipeline
-    from nnunet_mlx.siam_v4.regroup import load_label_table
-    from nnunet_mlx.siam_v4.weights import ensure_plan_weights
+    overwrite: bool,
+    zoom: float,
+    zoom_highres_only: bool,
+    save_probabilities: bool,
+    save_highres: bool,
+    regroup_regions: bool,
+    slicer_scene: bool,
+    continue_existing: bool,
+    plan: ModelPlan,
+) -> tuple[Path, Path]:
+    from nnunet_mlx.medmlx import NIFTI_ENDINGS
+    from nnunet_mlx.siam_v4.geometry import validate_zoom_options
 
     try:
         for flag_name, flag_val in (
             ("overwrite", overwrite),
-            ("lowres", lowres),
             ("zoom_highres_only", zoom_highres_only),
             ("save_probabilities", save_probabilities),
             ("save_highres", save_highres),
@@ -125,12 +115,15 @@ def run(
             ("continue_existing", continue_existing),
         ):
             parse_boolean(flag_val, name=flag_name)
-        if slicer_scene:
-            raise ContractError(
-                "slicer_scene export is unsupported in siam-v4 and kept separate from inference"
-            )
-        if precision not in {"fast-fp32", "fast-fp16", SOURCE_FLOAT32}:
-            raise ContractError(f"unsupported precision {precision!r}")
+        validate_zoom_options(
+            zoom, zoom_highres_only=zoom_highres_only, lowres=plan.lowres
+        )
+        if regroup_regions:
+            if not plan.region_models:
+                raise ContractError(
+                    "regroup_regions=True requires at least one sub-region in regions (not 'none')"
+                )
+            check_one_gm(plan.region_models)
         source = Path(image_path).expanduser()
         if not source.is_file():
             raise ContractError(f"Missing input image: {source}")
@@ -141,51 +134,26 @@ def run(
         out = Path(output_dir).expanduser()
         if out.exists() and not out.is_dir():
             raise ContractError(f"output_dir must be a directory: {out}")
-        plan = resolve_model_plan(
-            lowres=lowres,
-            regions=regions,
-            nb_fold=nb_fold,
-            regroup_regions=regroup_regions,
-        )
+        return source, out
     except ContractError as error:
         raise InvalidInputError(str(error)) from error
 
-    try:
-        backend = runtime_info().backend
-    except ContractError as error:
-        raise MissingDependencyError(str(error)) from error
 
-    weights_root, resolved_revision = ensure_plan_weights(plan, weights_path=weights_path)
-
-    try:
-        result = run_pipeline(
-            image_path=source,
-            output_dir=out,
-            weights_root=weights_root,
-            weights_revision=resolved_revision,
-            plan=plan,
-            zoom=zoom,
-            zoom_highres_only=zoom_highres_only,
-            save_probabilities=save_probabilities,
-            save_highres=save_highres,
-            regroup_regions=regroup_regions,
-            precision=precision,
-            overwrite=overwrite,
-            continue_existing=continue_existing,
-        )
-    except (AssetNotReadyError, InvalidInputError, MissingDependencyError):
-        raise
-    except ContractError as error:
-        msg = str(error)
-        if (
-            "already exist" in msg
-            or "must differ" in msg
-            or "zoom" in msg
-            or "3-D" in msg
-            or "regroup" in msg
-        ):
-            raise InvalidInputError(msg) from error
-        raise ModelExecutionError(msg) from error
+def _build_run_result(
+    result: PipelineResult,
+    *,
+    plan: ModelPlan,
+    resolved_revision: str | None,
+    zoom: float,
+    zoom_highres_only: bool,
+    save_probabilities: bool,
+    save_highres: bool,
+    regroup_regions: bool,
+    slicer_scene: bool,
+    precision: str,
+    backend: str,
+) -> RunResult[dict[str, object]]:
+    from nnunet_mlx.siam_v4.regroup import load_label_table
 
     tissue_label_items: list[dict[str, object]] = [
         {"value": value, "name": name} for value, name in sorted(TISSUE_LABELS.items())
@@ -247,8 +215,25 @@ def run(
         artifacts[role] = artifact(
             kind="label_map",
             coordinate_space="image_physical",
+            grid_of="image_path" if reg_name == "Lesion" else None,
             labels=reg_labels,
         )
+        if reg_name in result.region_probabilities_paths:
+            prob_role = f"{role}_probabilities"
+            outputs[prob_role] = result.region_probabilities_paths[reg_name].resolve().as_posix()
+            artifacts[prob_role] = artifact(
+                kind="scalar_field",
+                coordinate_space="image_physical",
+                grid_of="image_path" if reg_name == "Lesion" else None,
+            )
+        if reg_name in result.region_highres_paths:
+            hr_role = f"{role}_highres_mask"
+            outputs[hr_role] = result.region_highres_paths[reg_name].resolve().as_posix()
+            artifacts[hr_role] = artifact(
+                kind="label_map",
+                coordinate_space="image_physical",
+                labels=reg_labels,
+            )
     if result.regroup is not None:
         table = load_label_table(result.regroup.table_name)
         outputs["regrouped"] = result.regroup.merged_path.resolve().as_posix()
@@ -274,6 +259,27 @@ def run(
                     )
                 ],
             )
+    if result.slicer_scene is not None:
+        outputs["slicer_scene_all_region"] = (
+            result.slicer_scene.all_region_scene_path.resolve().as_posix()
+        )
+        artifacts["slicer_scene_all_region"] = artifact(
+            kind="preview",
+            coordinate_space="not_applicable",
+        )
+        if result.slicer_scene.regrouped_scene_path is not None:
+            outputs["slicer_scene_regrouped"] = (
+                result.slicer_scene.regrouped_scene_path.resolve().as_posix()
+            )
+            artifacts["slicer_scene_regrouped"] = artifact(
+                kind="preview",
+                coordinate_space="not_applicable",
+            )
+        outputs["slicer_open_script"] = result.slicer_scene.open_script_path.resolve().as_posix()
+        artifacts["slicer_open_script"] = artifact(
+            kind="report",
+            coordinate_space="not_applicable",
+        )
 
     details: dict[str, object] = {
         "upstream_siam_commit": UPSTREAM_SIAM_COMMIT,
@@ -289,6 +295,7 @@ def run(
         "save_probabilities": bool(save_probabilities),
         "save_highres": bool(save_highres),
         "regroup_regions": bool(regroup_regions),
+        "slicer_scene": bool(slicer_scene),
         "regroup_table": None if result.regroup is None else result.regroup.table_name,
         "regroup_fallback_tissues": (
             {} if result.regroup is None else dict(result.regroup.fallback_tissues)
@@ -307,3 +314,325 @@ def run(
         "artifacts": artifacts,
         "details": details,
     }
+
+
+def _execute_case(
+    *,
+    image_path: PathLike,
+    output_dir: PathLike,
+    weights_root: Path,
+    weights_revision: str | None,
+    plan: ModelPlan,
+    backend: str,
+    precision: str,
+    overwrite: bool,
+    zoom: float,
+    zoom_highres_only: bool,
+    save_probabilities: bool,
+    save_highres: bool,
+    regroup_regions: bool,
+    slicer_scene: bool,
+    continue_existing: bool,
+    resident_stages: Mapping[str, tuple[ModelBundle, ArrayPredictor]] | None = None,
+) -> RunResult[dict[str, object]]:
+    from nnunet_mlx.siam_v4.engine import run_pipeline
+
+    source, out = _validate_case_options(
+        image_path=image_path,
+        output_dir=output_dir,
+        overwrite=overwrite,
+        zoom=zoom,
+        zoom_highres_only=zoom_highres_only,
+        save_probabilities=save_probabilities,
+        save_highres=save_highres,
+        regroup_regions=regroup_regions,
+        slicer_scene=slicer_scene,
+        continue_existing=continue_existing,
+        plan=plan,
+    )
+    try:
+        result = run_pipeline(
+            image_path=source,
+            output_dir=out,
+            weights_root=weights_root,
+            weights_revision=weights_revision,
+            plan=plan,
+            zoom=zoom,
+            zoom_highres_only=zoom_highres_only,
+            save_probabilities=save_probabilities,
+            save_highres=save_highres,
+            regroup_regions=regroup_regions,
+            slicer_scene=slicer_scene,
+            precision=precision,
+            resident_stages=resident_stages,
+            overwrite=overwrite,
+            continue_existing=continue_existing,
+        )
+    except (AssetNotReadyError, InvalidInputError, MissingDependencyError):
+        raise
+    except ContractError as error:
+        msg = str(error)
+        if (
+            "already exist" in msg
+            or "must differ" in msg
+            or "zoom" in msg
+            or "3-D" in msg
+            or "regroup" in msg
+        ):
+            raise InvalidInputError(msg) from error
+        raise ModelExecutionError(msg) from error
+
+    return _build_run_result(
+        result,
+        plan=plan,
+        resolved_revision=weights_revision,
+        zoom=zoom,
+        zoom_highres_only=zoom_highres_only,
+        save_probabilities=save_probabilities,
+        save_highres=save_highres,
+        regroup_regions=regroup_regions,
+        slicer_scene=slicer_scene,
+        precision=precision,
+        backend=backend,
+    )
+
+
+def run(
+    *,
+    image_path: PathLike,
+    output_dir: PathLike,
+    weights_path: PathLike | None = None,
+    overwrite: bool = False,
+    lowres: bool = False,
+    regions: str | Sequence[str] = "none",
+    nb_fold: int = 0,
+    zoom: float = 0.0,
+    zoom_highres_only: bool = False,
+    save_probabilities: bool = False,
+    save_highres: bool = False,
+    regroup_regions: bool = False,
+    slicer_scene: bool = False,
+    precision: str = "fast-fp32",
+    continue_existing: bool = False,
+) -> RunResult[dict[str, object]]:
+    """Segment head tissues and optional sub-regions of one MRI or CT volume as SIAM v4 does.
+
+    Reproduces ``siam-pred -m 4`` from upstream SIAM tag ``v0.4`` (commit ``44c7264``)
+    natively in MLX on Metal without Torch or TorchIO. Only the safetensors weights
+    and folds required by ``(lowres, regions, nb_fold)`` are downloaded and loaded.
+
+    Args:
+        image_path: One 3-D NIfTI head volume (.nii or .nii.gz) of any contrast.
+        output_dir: Output directory; created if missing.
+        weights_path: Local SIAM v4 weights root (containing ``Dataset782_*``
+            and ``regions/``). When omitted, required files download selectively
+            from ``RomainValabregue/siam-model-v04`` at pinned revision ``e8f482db``.
+        overwrite: Allow replacing existing outputs; input/output aliases are refused.
+        lowres: Skip the 0.5 mm cascade stage and run the 1 mm tissue model
+            (``siamV04_res1mm_*``) and 1 mm sub-region variants where available
+            (CSF, Head, deep_nuclei; Lesion still uses its 0.5 mm model).
+        regions: ``"none"`` (tissue only, default), ``"all"``, or comma-separated /
+            sequence of region names from ``CSF, GM_allen, GM_AssN, WM, Cereb,
+            deep_nuclei, Thal, Head, Skull, Lesion``.
+        nb_fold: Use only the first N folds of each selected model (0 uses all folds).
+        zoom: Header spacing multiplier (0 = unchanged header spacing, >0 = factor
+            per axis without reslicing, -1 = automatic zoom to final tissue spacing).
+        zoom_highres_only: Apply ``zoom`` only to models matching the final tissue
+            resolution (0.5 mm models in cascade mode); rejected with ``lowres=True``.
+        save_probabilities: Also write 5-D NIfTI probability volumes
+            (``proba_*.nii.gz``) in the input orientation for the tissue stage
+            and each selected sub-region (masked to the tissue mask on the
+            cropped grid for tissue sub-regions; full grid for ``Lesion``).
+        save_highres: Also write model-resolution canonical segmentations
+            (``r05_*`` / ``r1_*``) for the final tissue stage and
+            matching-resolution sub-regions.
+        regroup_regions: Merge tissue and requested sub-regions into ``All_lab_Allen_*``
+            or ``All_lab_AssN_*`` (plus GM lobe maps). Rejects selecting both
+            ``GM_allen`` and ``GM_AssN`` together.
+        slicer_scene: Write 3D Slicer scenes (``.mrml``), color tables (``.ctbl``),
+            GM lobe groups (``segment_groups.json``), and ``open_scene.py`` in
+            ``<output_dir>/slicer_scene``.
+        precision: ``"fast-fp32"`` (default), or opt-in ``"fast-fp16"`` / ``"source-fp32"``.
+        continue_existing: Reuse already-completed stage outputs in ``output_dir``
+            whose completion receipts match every input and option.
+    """
+    from nnunet_mlx.runtime import runtime_info
+    from nnunet_mlx.siam_v4.weights import ensure_plan_weights
+
+    plan = _validate_model_options(
+        lowres=lowres,
+        regions=regions,
+        nb_fold=nb_fold,
+        regroup_regions=regroup_regions,
+        precision=precision,
+    )
+    _validate_case_options(
+        image_path=image_path,
+        output_dir=output_dir,
+        overwrite=overwrite,
+        zoom=zoom,
+        zoom_highres_only=zoom_highres_only,
+        save_probabilities=save_probabilities,
+        save_highres=save_highres,
+        regroup_regions=regroup_regions,
+        slicer_scene=slicer_scene,
+        continue_existing=continue_existing,
+        plan=plan,
+    )
+
+    try:
+        backend = runtime_info().backend
+    except ContractError as error:
+        raise MissingDependencyError(str(error)) from error
+
+    weights_root, resolved_revision = ensure_plan_weights(plan, weights_path=weights_path)
+    return _execute_case(
+        image_path=image_path,
+        output_dir=output_dir,
+        weights_root=weights_root,
+        weights_revision=resolved_revision,
+        plan=plan,
+        backend=backend,
+        precision=precision,
+        overwrite=overwrite,
+        zoom=zoom,
+        zoom_highres_only=zoom_highres_only,
+        save_probabilities=save_probabilities,
+        save_highres=save_highres,
+        regroup_regions=regroup_regions,
+        slicer_scene=slicer_scene,
+        continue_existing=continue_existing,
+    )
+
+
+class SiamV4Model:
+    """Prepared SIAM v4 runner for repeated head MRI/CT scans, MedMLX cohorts, and sessions."""
+
+    def __init__(
+        self,
+        *,
+        plan: ModelPlan,
+        weights_root: Path,
+        weights_revision: str | None,
+        precision: str,
+        regroup_regions: bool,
+        backend: str,
+        resident_stages: dict[str, tuple[ModelBundle, ArrayPredictor]],
+    ) -> None:
+        self._plan = plan
+        self._weights_root = weights_root
+        self._weights_revision = weights_revision
+        self._precision = precision
+        self._regroup_regions = regroup_regions
+        self._backend = backend
+        self._resident_stages = resident_stages
+        self._closed = False
+
+    def run(
+        self,
+        *,
+        image_path: PathLike,
+        output_dir: PathLike,
+        overwrite: bool = False,
+        zoom: float = 0.0,
+        zoom_highres_only: bool = False,
+        save_probabilities: bool = False,
+        save_highres: bool = False,
+        regroup_regions: bool | None = None,
+        slicer_scene: bool = False,
+        continue_existing: bool = False,
+    ) -> RunResult[dict[str, object]]:
+        """Segment one volume using the prepared SIAM v4 plan and cached weights."""
+        if self._closed:
+            raise RuntimeError("SIAM v4 model is closed")
+        effective_regroup = self._regroup_regions if regroup_regions is None else regroup_regions
+        return _execute_case(
+            image_path=image_path,
+            output_dir=output_dir,
+            weights_root=self._weights_root,
+            weights_revision=self._weights_revision,
+            plan=self._plan,
+            backend=self._backend,
+            precision=self._precision,
+            overwrite=overwrite,
+            zoom=zoom,
+            zoom_highres_only=zoom_highres_only,
+            save_probabilities=save_probabilities,
+            save_highres=save_highres,
+            regroup_regions=effective_regroup,
+            slicer_scene=slicer_scene,
+            continue_existing=continue_existing,
+            resident_stages=self._resident_stages,
+        )
+
+    def close(self) -> None:
+        """Release any resident Metal model bundles and clear MLX buffer caches."""
+        if self._closed:
+            return
+        had_resident = bool(self._resident_stages)
+        self._resident_stages.clear()
+        self._closed = True
+        if had_resident:
+            from nnunet_mlx.runtime import import_mlx
+
+            gc.collect()
+            mx, _ = import_mlx()
+            mx.clear_cache()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+
+def load_model(
+    *,
+    weights_path: PathLike | None = None,
+    lowres: bool = False,
+    regions: str | Sequence[str] = "none",
+    nb_fold: int = 0,
+    regroup_regions: bool = False,
+    precision: str = "fast-fp32",
+) -> SiamV4Model:
+    """Prepare SIAM v4 weights and plan once for cohort or warm-session inference.
+
+    Single-stage plans (such as ``lowres=True, regions="none"``) keep the loaded
+    model resident across cases; multi-stage plans load and release each stage
+    sequentially per case within the 9.9 GB memory budget.
+    """
+    from nnunet_mlx.runtime import runtime_info
+    from nnunet_mlx.siam_v4.engine import load_stage
+    from nnunet_mlx.siam_v4.weights import ensure_plan_weights
+
+    plan = _validate_model_options(
+        lowres=lowres,
+        regions=regions,
+        nb_fold=nb_fold,
+        regroup_regions=regroup_regions,
+        precision=precision,
+    )
+    try:
+        backend = runtime_info().backend
+    except ContractError as error:
+        raise MissingDependencyError(str(error)) from error
+
+    weights_root, resolved_revision = ensure_plan_weights(plan, weights_path=weights_path)
+    resident_stages: dict[str, tuple[ModelBundle, ArrayPredictor]] = {}
+    if len(plan.all_models) == 1:
+        spec = plan.all_models[0]
+        resident_stages[spec.key] = load_stage(
+            weights_root,
+            spec,
+            spec.selected_folds(plan.nb_fold),
+            precision=precision,
+        )
+    return SiamV4Model(
+        plan=plan,
+        weights_root=weights_root,
+        weights_revision=resolved_revision,
+        precision=precision,
+        regroup_regions=regroup_regions,
+        backend=backend,
+        resident_stages=resident_stages,
+    )

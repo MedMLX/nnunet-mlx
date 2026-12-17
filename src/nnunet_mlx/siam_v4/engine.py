@@ -14,6 +14,7 @@ from typing import cast
 
 import numpy as np
 import numpy.typing as npt
+from medmlx_core.errors import AssetNotReadyError
 from medmlx_core.files import write_atomic
 
 from nnunet_mlx.data.preprocessing import preprocess_raw_case
@@ -22,6 +23,7 @@ from nnunet_mlx.kernels.metal_restore import device_class_restore_supported
 from nnunet_mlx.model.folder import ModelBundle, load_model_bundle
 from nnunet_mlx.plans import read_json_object
 from nnunet_mlx.prediction.export import (
+    PREDICTION_CONTRACT_VERSION,
     ExportedFiles,
     RestoredPrediction,
     canonical_prediction_identity,
@@ -50,11 +52,13 @@ from nnunet_mlx.siam_v4.geometry import (
     effective_stage_spacing,
     load_label_nifti_xyz,
     load_nifti_xyz,
+    mask_region_probabilities,
     place_label_on_target_grid,
     save_nifti_array,
     validate_zoom,
 )
 from nnunet_mlx.siam_v4.regroup import RegroupResult, regroup_case
+from nnunet_mlx.siam_v4.slicer_scene import SlicerSceneResult, write_slicer_scenes
 
 ACCUMULATION = "nnunet-fp16"
 BG_LOGIT = -1e4
@@ -114,8 +118,11 @@ class PipelineResult:
     probabilities_path: Path | None
     highres_path: Path | None
     region_paths: dict[str, Path]
+    region_probabilities_paths: dict[str, Path]
+    region_highres_paths: dict[str, Path]
     skipped_small_regions: tuple[str, ...]
     regroup: RegroupResult | None
+    slicer_scene: SlicerSceneResult | None
     stages: tuple[StageMetrics, ...]
     total_wall_s: float
     peak_memory_bytes: int
@@ -158,7 +165,8 @@ def _receipt_matches(
         data = cast(dict[str, object], payload)
         expected_outputs = {path.name: file_signature(path) for path in expected_files}
         return (
-            data.get("identity") == canonical_prediction_identity(identity)
+            data.get("contract_version") == PREDICTION_CONTRACT_VERSION
+            and data.get("identity") == canonical_prediction_identity(identity)
             and data.get("outputs") == expected_outputs
         )
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, ContractError):
@@ -172,6 +180,7 @@ def _write_receipt(
 ) -> None:
     receipt_path = completion_receipt_path(output_prefix)
     payload = {
+        "contract_version": PREDICTION_CONTRACT_VERSION,
         "identity": canonical_prediction_identity(identity),
         "outputs": {path.name: file_signature(path) for path in written_files},
     }
@@ -195,15 +204,17 @@ def _check_destination_files(
     )
 
 
-def _write_highres_from_logits(
+def write_highres_from_logits(
     logits: LogitArray,
     properties: Mapping[str, object],
     bundle: ModelBundle,
     geom: CanonicalGeometry,
     output_path: Path,
     highres_mask_info: tuple[Path, tuple[int, ...]] | None,
-) -> None:
+) -> bool:
     """Export model-resolution canonical segmentation matching upstream ``_export_highres``."""
+    if highres_mask_info is not None and not highres_mask_info[0].is_file():
+        return False
     # Argmax slice-by-slice to avoid a full float32 copy of many-class logits.
     depth = int(logits.shape[1])
     seg = np.empty(logits.shape[1:], dtype=np.int16)
@@ -241,17 +252,17 @@ def _write_highres_from_logits(
 
     if highres_mask_info is not None:
         hr_tissue_path, labels = highres_mask_info
-        if hr_tissue_path.is_file():
-            hr_tissue_xyz, hr_tissue_affine = load_label_nifti_xyz(hr_tissue_path)
-            tissue_mask = np.isin(hr_tissue_xyz, labels).astype(np.int16)
-            aligned = place_label_on_target_grid(
-                tissue_mask, hr_tissue_affine,
-                (int(seg_xyz.shape[0]), int(seg_xyz.shape[1]), int(seg_xyz.shape[2])),
-                hr_affine,
-            )
-            seg_xyz = (seg_xyz * (aligned > 0)).astype(out_dtype)
+        hr_tissue_xyz, hr_tissue_affine = load_label_nifti_xyz(hr_tissue_path)
+        tissue_mask = np.isin(hr_tissue_xyz, labels).astype(np.int16)
+        aligned = place_label_on_target_grid(
+            tissue_mask, hr_tissue_affine,
+            (int(seg_xyz.shape[0]), int(seg_xyz.shape[1]), int(seg_xyz.shape[2])),
+            hr_affine,
+        )
+        seg_xyz = (seg_xyz * (aligned > 0)).astype(out_dtype)
 
     save_nifti_array(seg_xyz, hr_affine, output_path)
+    return True
 
 
 def _infer_stage_prediction(
@@ -350,7 +361,7 @@ def _infer_stage_prediction(
             raise ContractError("force_no_background is incompatible with region-based models")
         host_logits[0] = np.asarray(BG_LOGIT, dtype=host_logits.dtype)
     if save_highres_path is not None:
-        _write_highres_from_logits(
+        write_highres_from_logits(
             host_logits, properties, bundle, geom, save_highres_path, highres_mask_info
         )
     restored = restore_prediction(
@@ -361,6 +372,71 @@ def _infer_stage_prediction(
         return_probabilities=save_probabilities,
     )
     return restored, 0.0
+
+
+def _stage_weights_identity(
+    weights_root: Path,
+    spec: ModelSpec,
+    folds: tuple[int, ...],
+    weights_revision: str | None,
+) -> dict[str, object]:
+    if weights_revision is not None:
+        return {"weights_revision": weights_revision}
+    model_dir = weights_root / spec.rel_dir
+    rel_candidates: list[str] = ["plans.json", "dataset.json"]
+    for fold in folds:
+        fold_prefix = f"fold_{fold}"
+        rel_candidates.extend(
+            (
+                f"{fold_prefix}/checkpoint_final.safetensors",
+                f"{fold_prefix}/checkpoint_final/weights.safetensors",
+                f"{fold_prefix}/checkpoint_final/state.json",
+                f"{fold_prefix}/checkpoint_final.pth",
+            )
+        )
+    weights_files: dict[str, object] = {}
+    for rel_path in rel_candidates:
+        candidate = model_dir / rel_path
+        if candidate.is_file():
+            weights_files[rel_path] = file_signature(candidate)
+    return {
+        "weights_revision": None,
+        "weights_root": str(weights_root.resolve()),
+        "weights_files": weights_files,
+    }
+
+
+def load_stage(
+    weights_root: Path,
+    spec: ModelSpec,
+    folds: tuple[int, ...],
+    *,
+    precision: str = "fast-fp32",
+) -> tuple[ModelBundle, ArrayPredictor]:
+    """Load one SIAM v4 stage bundle and construct its sliding-window predictor."""
+    model_folder = weights_root / spec.rel_dir
+    try:
+        bundle = load_model_bundle(
+            model_folder,
+            configuration=spec.configuration,
+            folds=folds,
+            checkpoint_name="checkpoint_final",
+            source_profile=SIAM_V4_SOURCE_PROFILE,
+            precision=precision,
+        )
+    except (ContractError, OSError, ValueError, RuntimeError) as error:
+        raise AssetNotReadyError(f"Failed to load SIAM v4 stage {spec.key}: {error}") from error
+    bundle = replace(bundle, mirroring_axes=())
+    predictor = ArrayPredictor(
+        bundle.models,
+        patch_size=bundle.plans.configuration.patch_size,
+        num_outputs=bundle.semantics.output_channels,
+        mirroring_axes=(),
+        regions_class_order=bundle.semantics.regions_class_order,
+        step_fraction=0.5,
+        accumulation=ACCUMULATION,
+    )
+    return bundle, predictor
 
 
 def run_model_stage(
@@ -381,6 +457,8 @@ def run_model_stage(
     output_proba_path: Path | None = None,
     save_highres_path: Path | None = None,
     highres_mask_info: tuple[Path, tuple[int, ...]] | None = None,
+    loaded_stage: tuple[ModelBundle, ArrayPredictor] | None = None,
+    stale_optional_paths: Sequence[Path] = (),
     overwrite: bool = False,
     continue_existing: bool = False,
 ) -> StageResult:
@@ -405,8 +483,20 @@ def run_model_stage(
             shutil.copyfile(model_folder / "plans.json", dst_plans_json)
         return StageResult(
             seg_path=output_seg_path,
-            proba_path=output_proba_path if save_probabilities else None,
-            highres_path=save_highres_path,
+            proba_path=(
+                output_proba_path
+                if (
+                    save_probabilities
+                    and output_proba_path is not None
+                    and output_proba_path.is_file()
+                )
+                else None
+            ),
+            highres_path=(
+                save_highres_path
+                if (save_highres_path is not None and save_highres_path.is_file())
+                else None
+            ),
             dataset_json_path=dst_dataset_json,
             metrics=StageMetrics(
                 stage_key=spec.key,
@@ -431,26 +521,13 @@ def run_model_stage(
     mx.reset_peak_memory()
     started = perf_counter()
 
-    load_started = perf_counter()
-    bundle = load_model_bundle(
-        model_folder,
-        configuration=spec.configuration,
-        folds=folds,
-        checkpoint_name="checkpoint_final",
-        source_profile=SIAM_V4_SOURCE_PROFILE,
-        precision=precision,
-    )
-    bundle = replace(bundle, mirroring_axes=())
-    predictor = ArrayPredictor(
-        bundle.models,
-        patch_size=bundle.plans.configuration.patch_size,
-        num_outputs=bundle.semantics.output_channels,
-        mirroring_axes=(),
-        regions_class_order=bundle.semantics.regions_class_order,
-        step_fraction=0.5,
-        accumulation=ACCUMULATION,
-    )
-    model_load_s = perf_counter() - load_started
+    if loaded_stage is not None:
+        bundle, predictor = loaded_stage
+        model_load_s = 0.0
+    else:
+        load_started = perf_counter()
+        bundle, predictor = load_stage(weights_root, spec, folds, precision=precision)
+        model_load_s = perf_counter() - load_started
 
     prep_started = perf_counter()
     properties: dict[str, object] = {"spacing": [float(s) for s in input_spacing_zyx]}
@@ -520,17 +597,39 @@ def run_model_stage(
 
     proba_written: Path | None = None
     if save_probabilities and output_proba_path is not None and restored.probabilities is not None:
-        proba_orig = canonical_proba_czyx_to_original_xyz1c(restored.probabilities, geom)
+        proba_czyx = restored.probabilities
+        if tissue_mask_zyx is not None:
+            proba_czyx = mask_region_probabilities(
+                proba_czyx, tissue_mask_zyx, stage_key=spec.key
+            )
+        proba_orig = canonical_proba_czyx_to_original_xyz1c(proba_czyx, geom)
         save_nifti_array(proba_orig, geom.original_affine, output_proba_path)
         proba_written = output_proba_path
 
+    highres_written = (
+        save_highres_path
+        if (save_highres_path is not None and save_highres_path.is_file())
+        else None
+    )
+    written_outputs = [output_seg_path]
+    if proba_written is not None:
+        written_outputs.append(proba_written)
+    if highres_written is not None:
+        written_outputs.append(highres_written)
+
     shutil.copyfile(model_folder / "dataset.json", dst_dataset_json)
     shutil.copyfile(model_folder / "plans.json", dst_plans_json)
-    _write_receipt(output_prefix, expected_outputs, receipt_identity)
+    if overwrite:
+        for stale in stale_optional_paths:
+            if stale.exists() and not stale.is_symlink():
+                stale.unlink()
+    _write_receipt(output_prefix, written_outputs, receipt_identity)
     restoration_export_s = perf_counter() - export_started + device_restore_s
 
     peak_bytes = int(mx.get_peak_memory())
-    del restored, predictor, bundle
+    del restored
+    if loaded_stage is None:
+        del predictor, bundle
     gc.collect()
     mx.clear_cache()
 
@@ -538,7 +637,7 @@ def run_model_stage(
     return StageResult(
         seg_path=output_seg_path,
         proba_path=proba_written,
-        highres_path=save_highres_path,
+        highres_path=highres_written,
         dataset_json_path=dst_dataset_json,
         metrics=StageMetrics(
             stage_key=spec.key,
@@ -568,7 +667,9 @@ def run_pipeline(
     save_probabilities: bool = False,
     save_highres: bool = False,
     regroup_regions: bool = False,
+    slicer_scene: bool = False,
     precision: str = "fast-fp32",
+    resident_stages: Mapping[str, tuple[ModelBundle, ArrayPredictor]] | None = None,
     overwrite: bool = False,
     continue_existing: bool = False,
 ) -> PipelineResult:
@@ -597,9 +698,15 @@ def run_pipeline(
 
     tissue_filename = f"{out_prefix}{stem}.nii.gz"
     tissue_path = output_dir / tissue_filename
-    proba_path = output_dir / f"proba_{out_prefix}{stem}.nii.gz" if save_probabilities else None
-    highres_tissue_path = (
-        output_dir / f"{hr_prefix}{out_prefix}{stem}.nii.gz" if hr_prefix is not None else None
+    possible_tissue_proba = output_dir / f"proba_{out_prefix}{stem}.nii.gz"
+    proba_path = possible_tissue_proba if save_probabilities else None
+    possible_tissue_hr = (
+        output_dir / f"{_highres_prefix(final_spacing)}{out_prefix}{stem}.nii.gz"
+    )
+    highres_tissue_path = possible_tissue_hr if save_highres else None
+    stale_tissue_optionals = tuple(
+        path for path in (possible_tissue_proba, possible_tissue_hr)
+        if path not in (proba_path, highres_tissue_path)
     )
     first_stage_path: Path | None = None
 
@@ -627,7 +734,7 @@ def run_pipeline(
             "save_highres": bool(save_highres),
             "input": str(image_path.resolve()),
             "input_signature": input_sig,
-            "weights_revision": weights_revision,
+            **_stage_weights_identity(weights_root, lowres_spec, lowres_folds, weights_revision),
         }
         stage_res = run_model_stage(
             weights_root=weights_root,
@@ -643,6 +750,10 @@ def run_pipeline(
             save_probabilities=save_probabilities,
             output_proba_path=proba_path,
             save_highres_path=highres_tissue_path,
+            loaded_stage=(
+                None if resident_stages is None else resident_stages.get(lowres_spec.key)
+            ),
+            stale_optional_paths=stale_tissue_optionals,
             overwrite=overwrite,
             continue_existing=continue_existing,
         )
@@ -675,7 +786,7 @@ def run_pipeline(
             "zoom_highres_only": bool(zoom_highres_only),
             "input": str(image_path.resolve()),
             "input_signature": input_sig,
-            "weights_revision": weights_revision,
+            **_stage_weights_identity(weights_root, lowres_spec, lowres_folds, weights_revision),
         }
         stage1_res = run_model_stage(
             weights_root=weights_root,
@@ -688,6 +799,9 @@ def run_pipeline(
             input_files=(image_path,),
             receipt_identity=stage1_identity,
             precision=precision,
+            loaded_stage=(
+                None if resident_stages is None else resident_stages.get(lowres_spec.key)
+            ),
             overwrite=overwrite,
             continue_existing=continue_existing,
         )
@@ -723,7 +837,7 @@ def run_pipeline(
             "input_signature": input_sig,
             "previous_stage": str(first_stage_path.resolve()),
             "previous_stage_signature": file_signature(first_stage_path),
-            "weights_revision": weights_revision,
+            **_stage_weights_identity(weights_root, fullres_spec, fullres_folds, weights_revision),
         }
         stage2_res = run_model_stage(
             weights_root=weights_root,
@@ -740,6 +854,10 @@ def run_pipeline(
             save_probabilities=save_probabilities,
             output_proba_path=proba_path,
             save_highres_path=highres_tissue_path,
+            loaded_stage=(
+                None if resident_stages is None else resident_stages.get(fullres_spec.key)
+            ),
+            stale_optional_paths=stale_tissue_optionals,
             overwrite=overwrite,
             continue_existing=continue_existing,
         )
@@ -750,11 +868,13 @@ def run_pipeline(
 
     # Sub-region models.
     region_paths: dict[str, Path] = {}
+    region_probabilities_paths: dict[str, Path] = {}
+    region_highres_paths: dict[str, Path] = {}
     region_regroup_entries: dict[str, tuple[ModelSpec, Path, Path]] = {}
     skipped_small: list[str] = []
 
     if plan.region_models:
-        tissue_xyz, tissue_affine = load_label_nifti_xyz(tissue_path)
+        tissue_xyz, _ = load_label_nifti_xyz(tissue_path)
         tissue_sig = file_signature(tissue_path)
         tissue_labels_raw = read_json_object(tissue_dataset_json).get("labels")
         if not isinstance(tissue_labels_raw, dict):
@@ -794,7 +914,7 @@ def run_pipeline(
                     skipped_small.append(rspec.region_name)
                     continue
                 crop_img, crop_mask, crop_affine = crop_region_xyz(
-                    img_xyz, mask_bool, tissue_affine
+                    img_xyz, mask_bool, img_affine
                 )
                 reg_data_czyx, reg_geom = canonicalize_xyz([crop_img, crop_mask], crop_affine)
                 reg_tissue_mask_zyx = np.asarray(reg_data_czyx[1] > 0, dtype=bool)
@@ -812,12 +932,22 @@ def run_pipeline(
                 zoom_highres_only=zoom_highres_only,
                 case_name=image_path.name,
             )
+            possible_reg_proba = reg_out_dir / f"proba_{out_prefix}{stem}.nii.gz"
+            reg_proba_path = possible_reg_proba if save_probabilities else None
+            possible_reg_hr = (
+                reg_out_dir / f"{_highres_prefix(final_spacing)}{out_prefix}{stem}.nii.gz"
+            )
             reg_hr_path: Path | None = None
             if (
                 hr_prefix is not None
                 and np.allclose(rspec.spacing_mm, final_spacing, atol=1e-3)
+                and (hr_mask_info is None or hr_mask_info[0].is_file())
             ):
                 reg_hr_path = reg_out_dir / f"{hr_prefix}{out_prefix}{stem}.nii.gz"
+            stale_reg_optionals = tuple(
+                path for path in (possible_reg_proba, possible_reg_hr)
+                if path not in (reg_proba_path, reg_hr_path)
+            )
 
             reg_identity: dict[str, object] = {
                 "mode": "lowres_region" if plan.lowres else "cascade_region",
@@ -829,12 +959,13 @@ def run_pipeline(
                 "precision": precision,
                 "zoom": float(zoom),
                 "zoom_highres_only": bool(zoom_highres_only),
+                "save_probabilities": bool(save_probabilities),
                 "save_highres": bool(reg_hr_path is not None),
                 "input": str(image_path.resolve()),
                 "input_signature": input_sig,
                 "tissue": str(tissue_path.resolve()),
                 "tissue_signature": tissue_sig,
-                "weights_revision": weights_revision,
+                **_stage_weights_identity(weights_root, rspec, rfolds, weights_revision),
             }
             reg_res = run_model_stage(
                 weights_root=weights_root,
@@ -848,15 +979,24 @@ def run_pipeline(
                 receipt_identity=reg_identity,
                 precision=precision,
                 tissue_mask_zyx=reg_tissue_mask_zyx,
-                save_probabilities=False,
+                save_probabilities=save_probabilities,
+                output_proba_path=reg_proba_path,
                 save_highres_path=reg_hr_path,
                 highres_mask_info=hr_mask_info,
+                loaded_stage=(
+                    None if resident_stages is None else resident_stages.get(rspec.key)
+                ),
+                stale_optional_paths=stale_reg_optionals,
                 overwrite=overwrite,
                 continue_existing=continue_existing,
             )
             stages.append(reg_res.metrics)
             peak_bytes = max(peak_bytes, reg_res.metrics.peak_memory_bytes)
             region_paths[rspec.region_name] = reg_res.seg_path
+            if reg_res.proba_path is not None:
+                region_probabilities_paths[rspec.region_name] = reg_res.proba_path
+            if reg_res.highres_path is not None:
+                region_highres_paths[rspec.region_name] = reg_res.highres_path
             region_regroup_entries[rspec.key] = (rspec, reg_res.seg_path, reg_res.dataset_json_path)
 
     regroup_res: RegroupResult | None = None
@@ -871,14 +1011,30 @@ def run_pipeline(
             overwrite=overwrite or continue_existing,
         )
 
+    slicer_res: SlicerSceneResult | None = None
+    if slicer_scene:
+        slicer_res = write_slicer_scenes(
+            image_path=image_path,
+            tissue_seg_path=tissue_path,
+            output_dir=output_dir,
+            region_files=list(region_paths.values()),
+            regroup_merged_path=None if regroup_res is None else regroup_res.merged_path,
+            regroup_lobe_path=None if regroup_res is None else regroup_res.lobe_path,
+            regroup_table_name=None if regroup_res is None else regroup_res.table_name,
+            overwrite=overwrite or continue_existing,
+        )
+
     return PipelineResult(
         tissue_path=tissue_path,
         first_stage_path=first_stage_path,
         probabilities_path=proba_path,
         highres_path=highres_tissue_path,
         region_paths=region_paths,
+        region_probabilities_paths=region_probabilities_paths,
+        region_highres_paths=region_highres_paths,
         skipped_small_regions=tuple(skipped_small),
         regroup=regroup_res,
+        slicer_scene=slicer_res,
         stages=tuple(stages),
         total_wall_s=perf_counter() - started,
         peak_memory_bytes=peak_bytes,

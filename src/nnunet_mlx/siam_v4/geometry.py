@@ -8,6 +8,10 @@ Torch or TorchIO.
 
 from __future__ import annotations
 
+import io
+import os
+import tempfile
+import zlib
 from collections.abc import Sequence
 from dataclasses import dataclass
 from importlib import import_module
@@ -16,6 +20,7 @@ from typing import Protocol, cast
 
 import numpy as np
 import numpy.typing as npt
+from medmlx_core.errors import InvalidInputError
 from medmlx_core.postprocess import binary_mask_slices
 from medmlx_core.volumes import save_nifti
 
@@ -37,6 +42,9 @@ class _NiftiImage(Protocol):
     header: _NiftiHeader
 
     def get_fdata(self, dtype: object = ...) -> npt.NDArray[np.floating]: ...
+    def to_filename(self, filename: Path) -> None: ...
+    def to_stream(self, io_obj: io.IOBase) -> None: ...
+    def set_filename(self, filename: str) -> None: ...
 
 
 class _Nibabel(Protocol):
@@ -69,6 +77,11 @@ def _orientations() -> _Orientations:
     return cast(_Orientations, import_module("nibabel.orientations"))
 
 
+def _image_file_error() -> type[Exception]:
+    mod = import_module("nibabel.filebasedimages")
+    return cast(type[Exception], mod.ImageFileError)
+
+
 @dataclass(frozen=True, slots=True)
 class CanonicalGeometry:
     """Grid metadata linking an original-orientation volume to its RAS canonical view."""
@@ -88,8 +101,18 @@ def save_nifti_array(
     path: Path,
 ) -> None:
     """Write ``(data, affine)`` atomically through ``medmlx_core.volumes.save_nifti``."""
-    nib = import_module("nibabel")
-    save_nifti(nib.Nifti1Image(data, affine), path)
+    nib = _nib()
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    suffix = ".nii.gz" if target.name.lower().endswith(".nii.gz") else target.suffix
+    fd, staged_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=suffix, dir=target.parent)
+    os.close(fd)
+    staged = Path(staged_name)
+    try:
+        save_nifti(nib.Nifti1Image(data, affine), staged)
+        os.replace(staged, target)
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def canonicalize_xyz(
@@ -152,25 +175,39 @@ def canonicalize_xyz(
     return stacked, geom
 
 
+def _load_3d_nifti_image(path: Path, *, kind: str) -> _NiftiImage:
+    nib = _nib()
+    image_file_error = _image_file_error()
+    try:
+        img = nib.load(path)
+    except (OSError, EOFError, zlib.error, ValueError, image_file_error) as error:
+        raise InvalidInputError(f"Cannot read NIfTI image {path}: {error}") from error
+    if int(img.ndim) != 3:
+        raise ContractError(f"{kind}, got shape {img.shape}")
+    return img
+
+
 def load_nifti_xyz(path: Path) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float64]]:
     """Load one 3-D NIfTI volume as ``(X, Y, Z)`` float32 and ``(4, 4)`` float64 affine."""
-    nib = _nib()
-    img = nib.load(path)
-    if int(img.ndim) != 3:
-        raise ContractError(f"SIAM v4 takes one 3-D NIfTI volume, got shape {img.shape}")
-    data = np.asarray(img.get_fdata(dtype=np.float32), dtype=np.float32)
-    affine = np.asarray(img.affine, dtype=np.float64)
+    image_file_error = _image_file_error()
+    img = _load_3d_nifti_image(path, kind="SIAM v4 takes one 3-D NIfTI volume")
+    try:
+        data = np.asarray(img.get_fdata(dtype=np.float32), dtype=np.float32)
+        affine = np.asarray(img.affine, dtype=np.float64)
+    except (OSError, EOFError, zlib.error, ValueError, image_file_error) as error:
+        raise InvalidInputError(f"Cannot read NIfTI image {path}: {error}") from error
     return data, affine
 
 
 def load_label_nifti_xyz(path: Path) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float64]]:
     """Load one 3-D integer label NIfTI volume as ``(X, Y, Z)`` int32 and float64 affine."""
-    nib = _nib()
-    img = nib.load(path)
-    if int(img.ndim) != 3:
-        raise ContractError(f"expected 3-D label NIfTI volume, got shape {img.shape}")
-    data = np.asarray(img.dataobj, dtype=np.int32)
-    affine = np.asarray(img.affine, dtype=np.float64)
+    image_file_error = _image_file_error()
+    img = _load_3d_nifti_image(path, kind="expected 3-D label NIfTI volume")
+    try:
+        data = np.asarray(img.dataobj, dtype=np.int32)
+        affine = np.asarray(img.affine, dtype=np.float64)
+    except (OSError, EOFError, zlib.error, ValueError, image_file_error) as error:
+        raise InvalidInputError(f"Cannot read NIfTI image {path}: {error}") from error
     return data, affine
 
 
@@ -201,6 +238,31 @@ def canonical_seg_zyx_to_original_xyz(
     return np.ascontiguousarray(restored, dtype=np.int16)
 
 
+def mask_region_probabilities(
+    proba_czyx: npt.NDArray[np.float32],
+    tissue_mask_zyx: npt.NDArray[np.bool_],
+    *,
+    stage_key: str = "",
+) -> npt.NDArray[np.float32]:
+    """Zero foreground probabilities outside ``tissue_mask_zyx`` and set background to 1.0."""
+    if proba_czyx.ndim != 4 or int(proba_czyx.shape[0]) < 1:
+        label = f" for {stage_key}" if stage_key else ""
+        raise ContractError(
+            f"expected 4-D (C, Z, Y, X) probabilities{label}, got {proba_czyx.shape}"
+        )
+    if tissue_mask_zyx.shape != proba_czyx.shape[1:]:
+        label = f" for {stage_key}" if stage_key else ""
+        raise ContractError(
+            f"tissue mask shape {tissue_mask_zyx.shape} != probabilities shape "
+            f"{proba_czyx.shape[1:]}{label}"
+        )
+    # Modify in-place when writable to avoid doubling peak RSS on 133-class GM arrays.
+    masked = np.array(proba_czyx, dtype=np.float32, copy=not proba_czyx.flags.writeable)
+    masked *= tissue_mask_zyx[np.newaxis, ...]
+    masked[0] += (~tissue_mask_zyx).astype(np.float32)
+    return masked
+
+
 def canonical_proba_czyx_to_original_xyz1c(
     proba_czyx: npt.NDArray[np.float32],
     geom: CanonicalGeometry,
@@ -222,16 +284,13 @@ def canonical_proba_czyx_to_original_xyz1c(
     return np.ascontiguousarray(proba_xyzc[:, :, :, np.newaxis, :], dtype=np.float32)
 
 
-def validate_zoom(
+def validate_zoom_options(
     zoom: float,
     *,
     zoom_highres_only: bool,
     lowres: bool,
-    native_spacing_zyx: tuple[float, float, float],
-    final_tissue_spacing_zyx: tuple[float, float, float],
-    case_name: str = "",
-) -> None:
-    """Validate ``zoom`` and ``zoom_highres_only`` before running any stage."""
+) -> float:
+    """Validate ``zoom`` and ``zoom_highres_only`` without opening any image."""
     raw_zoom = cast(object, zoom)
     if (
         isinstance(raw_zoom, bool)
@@ -248,6 +307,20 @@ def validate_zoom(
         raise ContractError(
             "zoom_highres_only has no effect with single-resolution lowres mode; use zoom alone"
         )
+    return z
+
+
+def validate_zoom(
+    zoom: float,
+    *,
+    zoom_highres_only: bool,
+    lowres: bool,
+    native_spacing_zyx: tuple[float, float, float],
+    final_tissue_spacing_zyx: tuple[float, float, float],
+    case_name: str = "",
+) -> None:
+    """Validate ``zoom`` and ``zoom_highres_only`` before running any stage."""
+    z = validate_zoom_options(zoom, zoom_highres_only=zoom_highres_only, lowres=lowres)
     if z == -1.0:
         compute_auto_zoom_spacing(native_spacing_zyx, final_tissue_spacing_zyx, case_name=case_name)
 
@@ -413,7 +486,7 @@ def place_label_on_target_grid(
         offset=mapping[:3, 3],
         output_shape=dst_shape,
         order=0,
-        mode="constant",
+        mode="grid-constant",
         cval=0,
     )
     return np.ascontiguousarray(resampled, dtype=np.int16)

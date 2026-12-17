@@ -59,6 +59,7 @@ Profiles cover inference only.
 | --- | --- | --- | --- |
 | `nnunet-v2.8.1-default` ✓ | `PlainConvUNet`, residual `BasicBlockD` and `BottleneckD` | any | `nnUNetTrainer` and the trainer variants that build the network from the plans |
 | `siam-0.3` ✓ | Residual `BasicBlockD` | `3d_fullres` | SIAM v0.3 (`nnUNetTrainerNoDA`); 18 outputs; no mirroring |
+| `siam-0.4` ✓ | Residual `BasicBlockD` | `3d_lowres`, `3d_cascade_fullres`, `3d_fullres` | SIAM v0.4 (`nnUNetTrainerNoDA`); 15 tissue and sub-region models; up to 133 outputs; no mirroring |
 | `prostate158-2d-100epochs` ✓ | Residual `BasicBlockD` | `2d` | Prostate158; up to 3 outputs |
 | `chronoroot2-arabidopsis-2000epochs` ✓ | Residual `BasicBlockD` | `2d` | ChronoRoot2 plant roots; 7 outputs |
 | `cads-oar258-open` ✓ | Residual `BasicBlockD` | `3d_fullres` | CADS OAR258; 30 outputs; fold `all`, no mirroring |

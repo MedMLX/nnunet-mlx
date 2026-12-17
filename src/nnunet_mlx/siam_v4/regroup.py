@@ -2,7 +2,7 @@
 
 Reproduces upstream ``SIAMpred.nn_prediction.regroup_regions`` and
 ``SIAMpred.slicer_scene.{all_lab_table,all_lab_prefix,check_one_gm}`` using the
-pinned CSV tables from SIAM commit ``0d3e032a8bd74ceb56683d9defab696406284abd``
+pinned CSV tables from SIAM tag ``v0.4`` (``44c72643424f19cadc41885b7871830929d6bec9``)
 without importing pandas, Torch, or TorchIO.
 """
 
@@ -185,8 +185,8 @@ def regroup_case(
     Matches upstream ``SIAMpred.nn_prediction.regroup_regions``:
       - Rejects selecting both ``GM_AssN`` and ``GM_allen`` together.
       - Merges ONLY regions present in ``requested_regions`` (and excludes
-        ``Lesion``, whose directory ``pred_Lesion_P2`` does not match upstream's
-        ``^pred_reg`` filter and whose binary ``lesion`` label is separate).
+        ``Lesion``, whose directory ``reg_Lesion`` has no ``tissue_label`` and
+        whose binary ``lesion`` label is kept separate).
       - Remaps each region's local IDs through its ``dataset.json`` label names
         into the pinned CSV table (``All_lab_Allen_remaps.csv`` for ``GM_allen``,
         ``All_lab_AssN_remaps.csv`` otherwise).
@@ -195,11 +195,11 @@ def regroup_case(
         tiny regions) to the first final label of that tissue in the selected CSV.
     """
     check_one_gm(requested_regions)
-    # Upstream regroup_regions only matches ^pred_reg directories (not pred_Lesion_P2).
+    # Upstream regroup_regions excludes reg_Lesion (binary lesion stays separate).
     regroupable = [
         spec
         for spec in requested_regions
-        if spec.output_subdir is not None and spec.output_subdir.startswith("pred_reg_")
+        if spec.tissue_label is not None and spec.output_subdir != "reg_Lesion"
     ]
     table_name = all_lab_table_name(regroupable)
     prefix = all_lab_prefix(regroupable)
