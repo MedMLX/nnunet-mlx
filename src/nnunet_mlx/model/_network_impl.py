@@ -46,7 +46,11 @@ from nnunet_mlx.kernels.metal_conv3d_32 import (
     conv3d_to_16,
     wide_conv3d,
 )
-from nnunet_mlx.kernels.metal_native_norm import instance_norm, instance_norm_parameters
+from nnunet_mlx.kernels.metal_native_norm import (
+    instance_norm,
+    instance_norm_parameters,
+    projects_outputs,
+)
 from nnunet_mlx.kernels.metal_residual_ops import (
     avg_pool3d_2x2x2,
     project_2x2x2,
@@ -1223,7 +1227,7 @@ class StackedConvs(MlxModule):
     def projected(
         self, parts: tuple[array, array], head: MlxModule, *, precomputed: bool = False,
     ) -> array | None:
-        """Skip the final 256 MiB feature volume on the native three-class decoder."""
+        """Skip the final 256 MiB feature volume when the native head can be fused."""
         if self._count != 2 or self.training or type(head) is not _nn.Conv3d:
             return None
         first, last = self._block(0), self._block(1)
@@ -1235,8 +1239,9 @@ class StackedConvs(MlxModule):
             or parts[0].shape[1:] != (128, 128, 128, 32)
             or parts[0].shape[0] not in (1, 2, 4) or parts[1].shape != parts[0].shape
             or parts[0].dtype != mx.float32 or parts[1].dtype != mx.float32
-            or not _pointwise_head(head) or head.weight.shape != (3, 1, 1, 1, 32)
-            or "bias" not in head or head.bias.dtype != mx.float32 or head.bias.shape != (3,)
+            or not _pointwise_head(head) or not projects_outputs(outputs := head.weight.shape[0])
+            or head.weight.shape != (outputs, 1, 1, 1, 32)
+            or "bias" not in head or head.bias.dtype != mx.float32 or head.bias.shape != (outputs,)
             or tf32_active()
         ):
             return None

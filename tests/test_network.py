@@ -58,10 +58,11 @@ def test_decoder_normalization_reuses_ordered_sums(tiny_spec: PlainConvUNetSpec)
 
 
 @pytest.mark.metal
+@pytest.mark.parametrize("classes", [3, 25])
 def test_decoder_head_matches_separate_feature_projection(
-    tiny_spec: PlainConvUNetSpec, monkeypatch: pytest.MonkeyPatch,
+    tiny_spec: PlainConvUNetSpec, monkeypatch: pytest.MonkeyPatch, classes: int,
 ) -> None:
-    """Compare logits with all three output columns projected from materialized features."""
+    """Compare fused logits with every column projected from materialized features."""
     from medmlx_core.nax_conv import nax_available
     from medmlx_core.runtime import tf32_active
 
@@ -72,7 +73,7 @@ def test_decoder_head_matches_separate_feature_projection(
     if not nax_available(mx) or tf32_active():
         pytest.skip("M5 FP32 matrix products required")
     mx.random.seed(275)
-    model = PlainConvUNet(replace(tiny_spec, features=(32, 64)))
+    model = PlainConvUNet(replace(tiny_spec, num_classes=classes, features=(32, 64)))
     model.eval()
     data = mx.random.normal((1, 128, 128, 128, 1))
     head = model.segmentation_head()
@@ -98,7 +99,7 @@ def test_decoder_head_matches_separate_feature_projection(
     monkeypatch.setattr(network.ConvNormAct, "feed_next", record_feed)
     features = model.decoder_features(data, materialize=True)
     assert not calls and not normalized
-    expected = mx.matmul(features, mx.reshape(head.weight, (3, 32)).T) + head.bias
+    expected = mx.matmul(features, mx.reshape(head.weight, (classes, 32)).T) + head.bias
     reference = host_array(expected, copy=True)
     del features, expected
     np.testing.assert_array_equal(

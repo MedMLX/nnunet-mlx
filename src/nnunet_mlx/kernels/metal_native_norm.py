@@ -30,6 +30,16 @@ if TYPE_CHECKING:
 
 _ROWS = 256
 
+
+def projects_outputs(outputs: int) -> bool:
+    """Report whether the fused head matches the compiled matmul head bit for bit.
+
+    One output takes a different matmul kernel. Above 32 outputs the logits
+    outgrow the 32-channel feature volume that the fusion avoids.
+    """
+    return 2 <= outputs <= 32
+
+
 _SUMS_SOURCE = r"""
     uint index = thread_position_in_grid.x;
     if (ulong(index) >= ulong(B) * P * C) return;
@@ -295,7 +305,7 @@ def instance_norm(
             values.ndim != 5 or batch not in (1, 2, 4) or channels != 32 or spatial % 8
             or not 0 < batch * spatial < 2**27 or negative_slope is None or residual is not None
             or input_bias is None or input_bias.shape != (32,) or input_bias.dtype != mx.float32
-            or outputs not in (3, 9, 18) or head_bias.shape != (outputs,)
+            or not projects_outputs(outputs) or head_bias.shape != (outputs,)
             or head_weight.shape != (outputs, 1, 1, 1, 32)
             or head_weight.dtype != mx.float32 or head_bias.dtype != mx.float32
         ):

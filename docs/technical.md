@@ -524,7 +524,8 @@ convolution applies the bias, normalization and LeakyReLU in its input
 registers and supplies zero for padding. In an identity block, the second
 normalization adds the shortcut before LeakyReLU. The decoder rounds its
 two skip contributions independently and can project the final activation
-directly to 3, 9 or 18 logits.
+directly to the logits: 2 to 32 classes after an early skip, and 3, 9 or 18
+classes on the settled path.
 
 The new schedule applies to aligned, single-sample FP32 inference with
 32 or 64 channels. Stages with at least 512 MiB of input finish each
@@ -1100,6 +1101,48 @@ and probabilities bit for bit in a 35.20 s repeat. With level-3 export, one
 fresh process reproduced the same one-view outputs in 28.41 s, saving 129.15 s
 against the new eight-view median. Its peak process footprint was 6.439 GiB
 and peak MLX memory was 2,819.20 MiB. The default uses eight views.
+
+## TotalSegmentator standard parts on M5 Max
+
+Measured on the M5 Max with macOS 27.2.1, Python 3.13.17, MLX 0.32.5 and
+`MLX_ENABLE_TF32=0`. Each pair alternated two source trees in fresh processes
+under the shared GPU lock. A pair predicted the HCC_063 organs part (291) at
+fast FP32 six times after warmup, with ten rounds and the first discarded.
+Intervals give the candidate's median warm time divided by the baseline's at
+96% confidence.
+
+| Change | Warm part (ms), baseline → candidate | Paired ratio interval |
+| --- | ---: | ---: |
+| Score view instead of an indexed copy | 1,765.8 → 1,672.8 | 0.908–0.964 |
+| Fused head for 2 to 32 classes | 1,628.7 → 1,456.6 | 0.881–0.933 |
+
+In MLX 0.32.5, indexing a network output with `[0]` copies the whole tile, which
+is 200 MiB of FP32 scores for the 25-class organs head. `squeeze(0)` returns a
+view. The standard parts have 19, 24, 25 or 27 outputs, so their final decoder
+had written a 256 MiB feature volume before the separate head. The early-skip
+decoder now feeds its last convolution with the normalized activations and
+projects the result inside the normalization kernel. Cold time fell from 1,484
+to 1,332 ms (0.886–0.953). The peak process footprint interval included no
+change. In a separate tile probe across all five parts, the peak MLX allocation
+fell from 2,387 to 2,290 MiB.
+
+A Metal System Trace of three warm parts before and after both changes put GPU
+busy time at 78% and 93% of the active span. Gaps of at least 1 ms fell from
+19.8% to 5.0%.
+
+The fused head matched normalization followed by the compiled matrix product
+bit for bit for 2 to 64 outputs on a 128³ tile, and for batches of 2 and 4. One
+output selects a different matrix kernel and stays on the separate head. Above
+32 outputs the logits would exceed the feature volume they replace. Labels
+matched the previous build on all 14,165,085 resampled voxels for each standard
+part, the fast model (297) and the source FP32 route.
+
+Four other changes kept every mask identical but were not adopted. Full one-shot
+scans ran six pairs each. Median paired ratios were 1.022 for converting the
+resampled CT to the reader's memory order once, 0.995 for slicing tiles from a
+device copy of the padded input, 1.045 for deferring buffer-cache clearing to
+the end of the run and 1.004 for blending the projected logits directly into the
+FP16 window. The device copy also raised the peak MLX allocation by 46 MiB.
 
 ## MLX buffer-cache sweep
 
