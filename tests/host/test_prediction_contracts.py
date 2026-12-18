@@ -160,6 +160,31 @@ def test_host_export_without_mlx_distribution_records_absent_version(
     np.testing.assert_array_equal(nibabel.load(files.segmentation).dataobj, labels.T)
 
 
+@pytest.mark.parametrize(("identity", "invalid"), [
+    ({"labels": {"background": 0, "vessel": 1, "ignore": 2}}, 2),
+    ({"labels": {"background": 0, "organ": [1, 2, 3], "lesion": 3},
+      "regions_class_order": [1, 3]}, 2),
+])
+def test_unmapped_decoded_values_never_replace_a_mask(
+    tmp_path: Path, identity: dict[str, object], invalid: int,
+) -> None:
+    """Ignore IDs and region membership alone cannot authorize an exported voxel."""
+    prefix = tmp_path / "case"
+    mask = tmp_path / "case.nii.gz"
+    mask.write_bytes(b"previous")
+    labels = np.zeros((2, 3, 4), dtype=np.uint16)
+    labels[0, 0, 0] = invalid
+    with pytest.raises(ContractError, match=r"Unmapped output label.*2"):
+        export_prediction(
+            RestoredPrediction(labels, None),
+            {"spacing": (1, 1, 1), "nibabel_stuff": {"original_affine": np.eye(4)}},
+            prefix, file_ending=".nii.gz", image_reader_writer="NibabelIO", overwrite=True,
+            completion_identity=identity,
+        )
+    assert mask.read_bytes() == b"previous"
+    assert not prefix.with_suffix(".complete.json").exists()
+
+
 def test_completion_check_tolerates_output_removed_during_validation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from nnunet_mlx.errors import ContractError
+
+if TYPE_CHECKING:
+    from medmlx_core.outputs import OutputLabel
 
 
 @dataclass(frozen=True, slots=True)
@@ -16,7 +19,7 @@ class DatasetLabel:
     name: str
     value: int
 
-    def to_payload(self) -> dict[str, object]:
+    def to_payload(self) -> OutputLabel:
         """Serialize the label name and exported integer value."""
         return {"name": self.name, "value": self.value}
 

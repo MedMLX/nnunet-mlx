@@ -22,7 +22,7 @@ from medmlx_core.volume_workspace import VolumeWorkspace
 
 from nnunet_mlx import __version__
 from nnunet_mlx.contracts import parse_mapping, parse_number
-from nnunet_mlx.data.labels import LabelSemantics
+from nnunet_mlx.data.labels import LabelSemantics, parse_dataset_label_semantics
 from nnunet_mlx.data.resampling import resample_probabilities_or_data
 from nnunet_mlx.errors import ContractError
 from nnunet_mlx.kernels.metal_restore import (
@@ -585,6 +585,20 @@ def export_prediction(
     inputs = (*_identity_inputs(completion_identity), *input_files)
     require_prediction_destination(generation, overwrite=overwrite, input_files=inputs,
                                    extra_paths=(completion_receipt_path(prefix),))
+    if completion_identity is not None and "labels" in completion_identity:
+        # Validate decoded uint16 values in memory, before replacing any previous
+        # generation. An ignore label belongs to training data, never to the mask.
+        semantics = parse_dataset_label_semantics(completion_identity)
+        allowed = {label.value for label in semantics.label_table}
+        maximum = int(prediction.segmentation.max(initial=0))
+        if maximum > max(allowed):
+            raise ContractError(f"Unmapped output label {maximum}; expected {sorted(allowed)}")
+        if len(allowed) != max(allowed) + 1:
+            # Only sparse region exports need a membership check below the maximum.
+            for plane in prediction.segmentation:
+                unknown = set(np.unique(plane).tolist()) - allowed
+                if unknown:
+                    raise ContractError(f"Unmapped output labels {sorted(unknown)}")
     prefix.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=f".{prefix.name}.", dir=prefix.parent) as staging:
         staged = prediction_output_files(

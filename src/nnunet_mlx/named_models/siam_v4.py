@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import gc
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Self, TypedDict, cast
+from typing import TYPE_CHECKING, Self, cast
 
 from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import (
@@ -38,12 +39,6 @@ if TYPE_CHECKING:
     from nnunet_mlx.siam_v4.engine import PipelineResult
 
 
-class _CacheCheck(TypedDict):
-    """Declare the optional cache check independently for installations of core 0.3.8."""
-
-    missing_cached_files: str
-
-
 MODEL: ModelDeclaration = {
     "id": "siam-v4",
     "label": "SIAM v4 head tissue and sub-region segmentation",
@@ -51,7 +46,7 @@ MODEL: ModelDeclaration = {
     "readiness": READINESS,
     "run": "nnunet_mlx.named_models.siam_v4:run",
     "validate_arguments": "nnunet_mlx.named_models.siam_v4:validate_arguments",
-    **_CacheCheck(missing_cached_files="nnunet_mlx.named_models.siam_v4:missing_cached_files"),
+    "missing_cached_files": "nnunet_mlx.named_models.siam_v4:missing_cached_files",
     "estimate_peak_bytes": "nnunet_mlx.medmlx:estimate_peak_bytes",
     "cohort": "nnunet_mlx.named_models.siam_v4:load_model",
     "input_requirements": [
@@ -72,6 +67,18 @@ MODEL: ModelDeclaration = {
         "regions": "none",
     },
 }
+
+
+@contextmanager
+def observe_memory_resets(observe: Callable[[], object]) -> Generator[None]:
+    """Notify the current supervisor before discarding each stage's MLX peak."""
+    from nnunet_mlx.siam_v4.engine import before_peak_reset
+
+    token = before_peak_reset.set(observe)
+    try:
+        yield
+    finally:
+        before_peak_reset.reset(token)
 
 
 def _validate_model_options(

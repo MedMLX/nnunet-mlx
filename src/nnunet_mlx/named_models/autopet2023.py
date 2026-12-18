@@ -16,7 +16,7 @@ MODEL: ModelDeclaration = _model.declaration(
     summary="FDG-avid tumor segmentation on co-registered CT and SUV PET (ResEnc-L).",
     images={
         "ct": {"modality": "CT", "units": "HU"},
-        "pet": {"modality": "PET"},
+        "pet": {"modality": "PET", "tracer": "FDG", "units": "SUV"},
     },
     examples={"ct": "ct.nii.gz", "pet": "pet_suv.nii.gz"},
     peak_memory_gb=3.51,

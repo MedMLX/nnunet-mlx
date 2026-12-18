@@ -10,8 +10,8 @@ _model = HubModel(
     "CT",
     (
         ("kidney", "kidney"),
-        ("tumor", "tumor"),
-        ("cyst", "cyst"),
+        ("tumor", "kidney tumor"),
+        ("cyst", "kidney cyst"),
     ),
 )
 MODEL: ModelDeclaration = _model.declaration(

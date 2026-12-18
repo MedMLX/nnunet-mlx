@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Literal, cast
 
 from medmlx_core.declarations import EstimateImage
 from medmlx_core.files import PathLike
-from medmlx_core.outputs import Artifact, artifact
+from medmlx_core.outputs import Artifact, OutputLabel, artifact
 from medmlx_core.timing import record_seconds
 from medmlx_core.weights import weights_revision
 
@@ -36,6 +36,7 @@ from nnunet_mlx.medmlx_types import RunResult
 
 if TYPE_CHECKING:
     from nnunet_mlx.model.folder import ModelBundle
+    from nnunet_mlx.named_models._hub import NamedModel
     from nnunet_mlx.prediction.pipeline import ModelFolderPredictor
 
 Failure = Literal["input", "asset", "dependency", "execution"]
@@ -55,7 +56,7 @@ _WEIGHTS_HINT = (
 )
 
 
-def dataset_labels(dataset_json: Mapping[str, object]) -> list[dict[str, object]]:
+def dataset_labels(dataset_json: Mapping[str, object]) -> list[OutputLabel]:
     """Return the checkpoint's label table, including region-based label order."""
 
     from nnunet_mlx.data.labels import parse_dataset_label_semantics
@@ -338,6 +339,7 @@ def run(
 def segment_case(
     *,
     prepared: ModelFolderPredictor | None = None,
+    named_model: NamedModel | None = None,
     patch_size: tuple[int, ...] | None = None,
     grid_of: str = "image_paths",
     weights_path: PathLike | Callable[[], PathLike],
@@ -388,7 +390,6 @@ def segment_case(
             dataset_json = read_json_object(folder / "dataset.json")
         else:
             dataset_json = prepared.bundle.dataset_json
-        labels = dataset_labels(dataset_json)
         file_ending = _validate_nifti_file_ending(dataset_json)
     if configuration is None:
         from nnunet_mlx.model.folder import detect_configuration
@@ -432,7 +433,6 @@ def segment_case(
     try:
         if prepared is None:
             from nnunet_mlx.model.folder import load_model_bundle
-            from nnunet_mlx.prediction.pipeline import ModelFolderPredictor
 
             mx.reset_peak_memory()
             with _reported_as("asset"):
@@ -444,6 +444,22 @@ def segment_case(
                     source_profile=source_profile,
                     precision=precision,
                 )
+                if bundle.dataset_json != dataset_json:
+                    raise ContractError("Model dataset changed while loading; load the model again")
+        else:
+            bundle = prepared.bundle
+
+        with _reported_as("asset"):
+            # Bind labels to the loaded head order. Dictionary equality ignores order.
+            if named_model is None:
+                labels = dataset_labels(bundle.dataset_json)
+            else:
+                from nnunet_mlx.named_models._hub import exported_labels
+
+                labels = exported_labels(named_model, bundle.dataset_json)
+        if prepared is None:
+            from nnunet_mlx.prediction.pipeline import ModelFolderPredictor
+
             if not use_mirroring:
                 bundle = replace(bundle, mirroring_axes=())
             model_load_s = perf_counter() - started
@@ -454,7 +470,7 @@ def segment_case(
                     patch_size=patch_size,
                 )
         else:
-            bundle, case_predictor = prepared.bundle, prepared
+            case_predictor = prepared
             model_load_s = 0.0
         with _reported_as("execution"):
             result = case_predictor.predict_case(
@@ -480,10 +496,7 @@ def segment_case(
         artifacts: dict[str, Artifact] = {
             "mask": artifact(
                 kind=output_kind(labels), coordinate_space="image_physical", grid_of=grid_of,
-                labels=[
-                    {"value": cast(int, item["value"]), "name": cast(str, item["name"])}
-                    for item in labels
-                ],
+                labels=labels,
             ),
         }
         if save_probabilities:
@@ -512,6 +525,15 @@ def segment_case(
                 "metrics": metrics,
             },
         }
+        if named_model is not None:
+            from copy import deepcopy
+
+            # Do not let callers mutate the resident predictor's training metadata.
+            payload["details"]["training_labels"] = deepcopy(
+                cast(dict[str, object], bundle.dataset_json["labels"])
+            )
+            if named_model.regions_class_order is not None:
+                payload["details"]["regions_class_order"] = list(named_model.regions_class_order)
         return payload
     finally:
         if prepared is None:
@@ -675,6 +697,7 @@ class NnUNetModel:
     def segment_case(
         self, *, image_paths: Sequence[PathLike], output_dir: PathLike, overwrite: bool,
         save_probabilities: bool = False, grid_of: str = "image_paths",
+        named_model: NamedModel | None = None,
     ) -> RunResult:
         """Segment one case; ``grid_of`` names the caller's input argument for the mask grid.
 
@@ -692,7 +715,7 @@ class NnUNetModel:
             ):
                 raise ContractError("Model files changed after loading; load the model again")
         return segment_case(
-            prepared=state, grid_of=grid_of, weights_path=options.folder,
+            prepared=state, named_model=named_model, grid_of=grid_of, weights_path=options.folder,
             image_paths=image_paths,
             output_dir=output_dir, overwrite=overwrite, save_probabilities=save_probabilities,
             configuration=options.configuration, folds=options.folds,

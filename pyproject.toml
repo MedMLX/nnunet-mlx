@@ -42,7 +42,7 @@ dependencies = [
   "httpx>=0.23,<1",
   "huggingface-hub>=0.34,<2",
   "imagecodecs>=2025",
-  "medmlx-core>=0.3.8,<0.4",
+  "medmlx-core>=0.3.9,<0.4",
   "mlx>=0.32.5,<0.33; platform_system == 'Darwin' and platform_machine == 'arm64'",
   "nibabel>=5.3,<6",
   "numpy>=2.0,<3",

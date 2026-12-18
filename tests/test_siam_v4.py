@@ -715,15 +715,20 @@ def test_siam_v4_receipts_cache_hits_and_stale_optional_cleanup(
 
     out_dir = tmp_path / "run_out"
     plan = resolve_model_plan(lowres=True, regions="none", nb_fold=1)
-    first = run_pipeline(
-        image_path=img_path,
-        output_dir=out_dir,
-        weights_root=weights_a,
-        weights_revision=None,
-        plan=plan,
-        save_probabilities=True,
-        save_highres=True,
-    )
+    events: list[str] = []
+    stub_mx.reset_peak_memory = lambda: events.append("reset")
+    with siam_v4.observe_memory_resets(lambda: events.append("observe")):
+        first = run_pipeline(
+            image_path=img_path,
+            output_dir=out_dir,
+            weights_root=weights_a,
+            weights_revision=None,
+            plan=plan,
+            save_probabilities=True,
+            save_highres=True,
+        )
+    assert events == ["observe", "reset"]
+    assert first.peak_memory_bytes == 1024
     assert len(load_calls) == 1
     assert first.probabilities_path is not None and first.probabilities_path.is_file()
     assert first.highres_path is not None and first.highres_path.is_file()
@@ -757,6 +762,7 @@ def test_siam_v4_receipts_cache_hits_and_stale_optional_cleanup(
     )
     assert len(load_calls) == 2
     assert switched.stages[0].cached is False
+    assert events == ["observe", "reset", "reset"]
 
     # Stale contract_version in receipt must miss cache.
     receipt_path = completion_receipt_path(out_dir / "siamV04_res1mm_case")

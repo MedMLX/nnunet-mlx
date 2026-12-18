@@ -14,7 +14,15 @@ from medmlx_core.errors import InvalidInputError
 
 from nnunet_mlx import medmlx
 from nnunet_mlx.errors import ContractError
-from nnunet_mlx.named_models import autopet, brats, liver, mrsegmentator, pancreas, siam
+from nnunet_mlx.named_models import (
+    autopet,
+    autopet2023,
+    brats,
+    liver,
+    mrsegmentator,
+    pancreas,
+    siam,
+)
 
 pytestmark = pytest.mark.host
 
@@ -180,3 +188,12 @@ def test_missing_modality_fails_before_weight_resolution(
     with pytest.raises(InvalidInputError):
         run(**arguments)
     assert not (tmp_path / "output").exists()
+
+
+def test_autopet_models_require_quantitative_fdg_pet() -> None:
+    for declaration in (autopet.MODEL, autopet2023.MODEL):
+        inputs = declaration.get("input_requirements")
+        assert inputs and inputs[0]["images"] == {
+            "image_paths.ct": {"modality": "CT", "units": "HU"},
+            "image_paths.pet": {"modality": "PET", "tracer": "FDG", "units": "SUV"},
+        }

@@ -1,7 +1,8 @@
 """The JSON result contract of ``run``."""
 
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
+from medmlx_core.outputs import OutputLabel
 from medmlx_core.outputs import RunResult as _RunResult
 
 
@@ -9,7 +10,9 @@ class RunDetails(TypedDict):
     """Record the metadata returned alongside a completed MedMLX run."""
 
     weights_revision: str | None
-    labels: list[dict[str, object]]
+    labels: list[OutputLabel]
+    training_labels: NotRequired[dict[str, object]]
+    regions_class_order: NotRequired[list[int]]
     configuration: str
     source_profile: str
     precision: str

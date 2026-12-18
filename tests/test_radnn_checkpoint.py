@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from importlib import import_module
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Protocol, cast
 
 import numpy as np
@@ -127,9 +128,11 @@ def test_named_hub_model_selects_fold_all_and_preserves_labels(
         assert result["details"]["folds"] == ["all"]
         assert result["details"]["mirroring_axes"] == [0, 2]
         assert result["artifacts"]["mask"]["grid_of"] == "image_path"
-        assert {row["name"]: row["value"] for row in result["details"]["labels"]} == (
-            description["labels"]
-        )
+        assert result["details"].get("training_labels") == description["labels"]
+        assert result["artifacts"]["mask"].get("labels") == result["details"]["labels"]
+        names = {str(row["value"]): row["name"] for row in result["details"]["labels"]}
+        assert names.pop("0") == "background"
+        assert names == runner.MODEL.get("labels")
     mask = nib.load(single["outputs"]["mask"])
     np.testing.assert_array_equal(mask.affine, affine)
     np.testing.assert_array_equal(mask.dataobj, nib.load(batch["outputs"]["mask"]).dataobj)
@@ -220,6 +223,20 @@ def test_hub_special_contracts_unmirrored_region_ignore_and_multichannel(
         use_mirroring=False,
     )
     assert kits_res["details"]["decoding"] == "sigmoid-region-threshold"
+    with kits2023.load_model(weights_path=kits_dir, use_mirroring=False) as loaded:
+        warm = loaded.run(image_path=vol_a, output_dir=tmp_path / "kits_warm")
+    for result in (kits_res, warm):
+        assert result["details"].get("training_labels") == kits_labels
+        assert result["details"].get("regions_class_order") == [1, 3, 2]
+        assert result["artifacts"]["mask"].get("labels") == [
+            {"value": 0, "name": "background"},
+            {"value": 1, "name": "kidney"},
+            {"value": 2, "name": "kidney tumor"},
+            {"value": 3, "name": "kidney cyst"},
+        ]
+    np.testing.assert_array_equal(
+        nib.load(kits_res["outputs"]["mask"]).dataobj, nib.load(warm["outputs"]["mask"]).dataobj,
+    )
 
     # Ignore-label model (TopCoW24): 14 outputs (background + 13 vessels; ignore=14 excluded).
     topcow_dir = tmp_path / "topcow"
@@ -233,7 +250,8 @@ def test_hub_special_contracts_unmirrored_region_ignore_and_multichannel(
         image_path=vol_a, weights_path=topcow_dir, output_dir=tmp_path / "topcow_out",
         use_mirroring=False,
     )
-    assert len(topcow_res["details"]["labels"]) == 14
+    assert [row["value"] for row in topcow_res["details"]["labels"]] == list(range(14))
+    assert topcow_res["details"].get("training_labels", {}).get("ignore") == 14
 
     # Multi-channel model (ISLES 2022) single + cohort parity.
     isles_dir = tmp_path / "isles"
@@ -251,10 +269,56 @@ def test_hub_special_contracts_unmirrored_region_ignore_and_multichannel(
         )
     for result in (isles_single, isles_batch):
         assert result["artifacts"]["mask"].get("grid_of") == "image_paths.adc"
+        assert result["artifacts"]["mask"].get("labels") == [
+            {"value": 0, "name": "background"}, {"value": 1, "name": "ischemic stroke lesion"},
+        ]
+        assert result["details"].get("training_labels") == {"background": 0, "lesion": 1}
     np.testing.assert_array_equal(
         nib.load(isles_single["outputs"]["mask"]).dataobj,
         nib.load(isles_batch["outputs"]["mask"]).dataobj,
     )
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("swap", ["dataset", "checkpoint", "order", "loaded"])
+def test_kits_rejects_reordered_training_regions_before_prediction(
+    tmp_path: Path, swap: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Matching names and membership sets alone cannot establish output identities."""
+    name = "Dataset220_KiTS2023"
+    plans = {"dataset_name": name}
+    dataset = {
+        "name": name, "channel_names": {"0": "CT"}, "file_ending": ".nii.gz",
+        "labels": {"background": 0, "kidney": [1, 2, 3], "masses": [2, 3], "tumor": 2},
+        "regions_class_order": [1, 2, 3] if swap == "order" else [1, 3, 2],
+    }
+    reordered = {
+        **dataset, "labels": {"background": 0, "masses": [2, 3], "kidney": [1, 2, 3], "tumor": 2},
+    }
+    (tmp_path / "plans.json").write_text(json.dumps(plans))
+    (tmp_path / "dataset.json").write_text(json.dumps(reordered if swap == "dataset" else dataset))
+    _write_checkpoint(
+        tmp_path / "fold_all" / _CHECKPOINT, {}, fold="all",
+        metadata={"plans": plans, "dataset_json": reordered if swap == "checkpoint" else dataset},
+    )
+    with pytest.raises(AssetNotReadyError, match=r"nnunet-kits2023.*region order"):
+        if swap == "loaded":
+            monkeypatch.setattr(
+                "nnunet_mlx.runtime.runtime_info", lambda: SimpleNamespace(backend="test"),
+            )
+            monkeypatch.setattr("nnunet_mlx.runtime.import_mlx", lambda: (
+                SimpleNamespace(reset_peak_memory=lambda: None, clear_cache=lambda: None), None,
+            ))
+            def swapped(*args: object, **kwargs: object) -> SimpleNamespace:
+                return SimpleNamespace(dataset_json=reordered)
+
+            monkeypatch.setattr("nnunet_mlx.model.folder.load_model_bundle", swapped)
+            image = tmp_path / "image.nii.gz"
+            nib = import_module("nibabel")
+            nib.save(nib.Nifti1Image(np.zeros((4, 4, 4)), np.eye(4)), image)
+            kits2023.run(image_path=image, weights_path=tmp_path, output_dir=tmp_path / "out")
+        else:
+            kits2023.load_model(weights_path=tmp_path)
 
 
 def _no_legacy_reader(_source: Path) -> object:

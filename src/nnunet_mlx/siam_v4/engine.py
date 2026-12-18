@@ -6,7 +6,8 @@ import gc
 import json
 import shutil
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from math import prod
 from pathlib import Path
@@ -69,6 +70,10 @@ from nnunet_mlx.storage.filesystem import publish_files
 ACCUMULATION = "nnunet-fp16"
 BG_LOGIT = -1e4
 MIN_REGION_VOXELS = 1000
+
+
+# A supervised call can retain earlier stages even if a later stage raises.
+before_peak_reset = ContextVar[Callable[[], object] | None]("before_peak_reset", default=None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -535,6 +540,8 @@ def run_model_stage(
     )
 
     mx, _ = import_mlx()
+    if observe := before_peak_reset.get():
+        observe()
     mx.reset_peak_memory()
     started = perf_counter()
 
@@ -803,7 +810,6 @@ def run_pipeline(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     stages: list[StageMetrics] = []
-    peak_bytes = 0
 
     if plan.lowres:
         lowres_spec = plan.tissue_models[0]
@@ -853,7 +859,6 @@ def run_pipeline(
             continue_existing=continue_existing,
         )
         stages.append(stage_res.metrics)
-        peak_bytes = max(peak_bytes, stage_res.metrics.peak_memory_bytes)
         tissue_dataset_json = stage_res.dataset_json_path
     else:
         lowres_spec, fullres_spec = plan.tissue_models
@@ -902,7 +907,6 @@ def run_pipeline(
             continue_existing=continue_existing,
         )
         stages.append(stage1_res.metrics)
-        peak_bytes = max(peak_bytes, stage1_res.metrics.peak_memory_bytes)
 
         # Stage 2: 0.5 mm cascade fullres conditioned on stage-1 tissue mask.
         prev_xyz, prev_affine = load_label_nifti_xyz(first_stage_path)
@@ -959,7 +963,6 @@ def run_pipeline(
         )
         del prev_zyx
         stages.append(stage2_res.metrics)
-        peak_bytes = max(peak_bytes, stage2_res.metrics.peak_memory_bytes)
         tissue_dataset_json = stage2_res.dataset_json_path
 
     # Sub-region models.
@@ -1087,7 +1090,6 @@ def run_pipeline(
                 continue_existing=continue_existing,
             )
             stages.append(reg_res.metrics)
-            peak_bytes = max(peak_bytes, reg_res.metrics.peak_memory_bytes)
             region_paths[rspec.region_name] = reg_res.seg_path
             if reg_res.proba_path is not None:
                 region_probabilities_paths[rspec.region_name] = reg_res.proba_path
@@ -1138,5 +1140,5 @@ def run_pipeline(
         slicer_scene=slicer_res,
         stages=tuple(stages),
         total_wall_s=perf_counter() - started,
-        peak_memory_bytes=peak_bytes,
+        peak_memory_bytes=max((stage.peak_memory_bytes for stage in stages), default=0),
     )
