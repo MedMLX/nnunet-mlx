@@ -4,15 +4,32 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from importlib.metadata import distribution
 from pathlib import Path
+from typing import cast
 
 import pytest
+from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import MissingDependencyError
 
 from nnunet_mlx.cli import main
 from nnunet_mlx.commands import download as download_command
 
 pytestmark = pytest.mark.host
+
+
+def test_download_choices_match_installed_automatic_setup_declarations() -> None:
+    """Every installed declaration with its own automatic bundle is a download choice."""
+    expected: set[str] = set()
+    for entry in distribution("nnunet-mlx").entry_points.select(group="medmlx.models"):
+        declaration = cast(ModelDeclaration, entry.load())
+        if (
+            declaration.get("setup_supported", True)
+            and declaration.get("requires_weights", True)
+            and not declaration.get("weights_from")
+        ):
+            expected.add(declaration["id"])
+    assert [choice.value for choice in download_command.DownloadModel] == sorted(expected)
 
 
 @pytest.mark.parametrize("model_id", ["nnunet-liver", "siam", "siam-v4"])
