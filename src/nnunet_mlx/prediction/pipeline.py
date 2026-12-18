@@ -30,6 +30,7 @@ from nnunet_mlx.prediction.export import (
     infer_prediction,
     prediction_is_complete,
     prediction_output_files,
+    publish_prediction,
     require_prediction_destination,
     restore_inference,
 )
@@ -55,6 +56,7 @@ from nnunet_mlx.storage.imageio import (
 if TYPE_CHECKING:
     from nibabel.nifti1 import Nifti1Image
 
+    from nnunet_mlx.medmlx_types import CaseAdapter
     from nnunet_mlx.prediction.nifti import NiftiPrediction
 
 
@@ -379,6 +381,61 @@ class ModelFolderPredictor:
                 with staged.open("wb") as stream:
                     np.save(stream, inference)
                 publish_files(((staged, logits_path),), overwrite=overwrite, name="logits")
+        return self._case_result(
+            files, shape, preprocessing_s, tile_inference_s, restoration_export_s, started,
+            save_probabilities=save_probabilities,
+        )
+
+    def predict_checked_case(
+        self, source: Path, prefix: Path, generation: ExportedFiles, adapter: CaseAdapter, *,
+        overwrite: bool,
+    ) -> tuple[RawPredictionResult, tuple[int, ...], str]:
+        """Run a single NIfTI adapter before replacing any generation members."""
+        from nnunet_mlx.prediction.nifti import CaseTiming, predict_nifti
+
+        started = perf_counter()
+        identity = self._prediction_identity([source], None, False)
+        identity["tensor_adapter"] = adapter.__name__
+        files = ExportedFiles(generation.segmentation)
+        timing = CaseTiming()
+        attempts = 0
+        completed = False
+
+        def predict(image: Nifti1Image) -> Nifti1Image:
+            nonlocal attempts, completed
+            attempts += 1
+            if attempts > 1:
+                raise ContractError("A case adapter may predict only once")
+            labels = predict_nifti(self, image, timing=timing)
+            completed = True
+            return labels
+
+        prefix.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=f".{prefix.name}.", dir=prefix.parent) as folder:
+            staged = ExportedFiles(Path(folder) / files.segmentation.name)
+            shape, dtype = adapter.predict_case(source, staged.segmentation, predict)
+            if (
+                not completed or attempts > 1 or not timing.shape
+                or staged.segmentation.is_symlink()
+                or not staged.segmentation.is_file() or not staged.segmentation.stat().st_size
+            ):
+                raise ContractError("Case adapter did not produce a prediction")
+            publish_prediction(
+                staged, files, generation=generation, output_prefix=prefix, overwrite=overwrite,
+                input_files=[source], completion_identity=identity,
+            )
+        result = self._case_result(
+            files, timing.shape, timing.preprocessing_s, timing.inference_s,
+            perf_counter() - started - timing.preprocessing_s - timing.inference_s,
+            started, save_probabilities=False,
+        )
+        return result, shape, dtype
+
+    def _case_result(
+        self, files: ExportedFiles, shape: tuple[int, ...], preprocessing_s: float,
+        tile_inference_s: float, restoration_export_s: float, started: float, *,
+        save_probabilities: bool,
+    ) -> RawPredictionResult:
         patch = self.predictor.patch_size
         padded = tuple(
             max(size, tile)

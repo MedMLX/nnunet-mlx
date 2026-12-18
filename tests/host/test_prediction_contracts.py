@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import os
 import pickle
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from importlib import import_module
 from pathlib import Path
@@ -43,6 +44,7 @@ from nnunet_mlx.storage.filesystem import publish_files
 
 if TYPE_CHECKING:
     from mlx.core import array
+    from nibabel.nifti1 import Nifti1Image
 
     from nnunet_mlx.prediction.pipeline import ModelFolderPredictor
 
@@ -907,3 +909,87 @@ def test_pipeline_protects_tiff_sidecars_logits_dirs_and_previous_stage_casing(
         (both_endings / name).write_bytes(b"prev")
     with pytest.raises(ContractError, match="ambiguous previous-stage file"):
         predictor.predict_folder(in_folder, out_folder, previous_stage_folder=both_endings)
+
+
+def test_checked_case_publishes_only_after_validation(
+    tmp_path: Path, tiny_spec: PlainConvUNetSpec, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise the NIfTI path and generation receipt without a GPU."""
+    from nnunet_mlx.prediction import nifti
+    from nnunet_mlx.prediction.pipeline import ModelFolderPredictor
+
+    nib = import_module("nibabel")
+    plans, dataset = raw_inference_fixture()
+    bundle = ModelBundle(
+        folder=tmp_path, plans=PlansContract.from_payload(plans, configuration="3d_fullres"),
+        dataset_json=dataset, semantics=parse_dataset_label_semantics(dataset),
+        models=(_StubModel(tiny_spec),), folds=(0,), checkpoints=(), mirroring_axes=(),
+        file_ending=".nii.gz", image_channels=1, input_channels=1,
+        image_reader_writer="SimpleITKIO",
+    )
+    runner = ModelFolderPredictor(bundle)
+    source, prefix = tmp_path / "ct.nii.gz", tmp_path / "mask"
+    generation = ExportedFiles(tmp_path / "mask.nii.gz")
+    nib.save(nib.Nifti1Image(np.ones((3, 4, 5), dtype=np.float32), np.eye(4)), source)
+    calls = 0
+
+    def infer(*args: object, **kwargs: object) -> tuple[RestoredPrediction, float]:
+        nonlocal calls
+        calls += 1
+        return RestoredPrediction(np.ones((5, 4, 3), dtype=np.uint16), None), 0.0
+
+    monkeypatch.setattr(nifti, "infer_prediction", infer)
+
+    class Adapter:
+        __name__ = "checked_example"
+        TENSORS: Mapping[str, object] = {}
+        reject = False
+        repeat = False
+
+        def predict_case(
+            self, path: Path, staged: Path, predict: Callable[[Nifti1Image], Nifti1Image],
+        ) -> tuple[tuple[int, ...], str]:
+            labels = predict(nib.load(path))
+            if self.repeat:
+                predict(nib.load(path))
+            nib.save(labels, staged)
+            if self.reject:
+                raise ContractError("invalid labels")
+            return tuple(labels.shape), np.dtype(labels.get_data_dtype()).name
+
+    adapter = Adapter()
+    result, shape, dtype = runner.predict_checked_case(
+        source, prefix, generation, adapter, overwrite=False,
+    )
+    assert calls == 1 and shape == (3, 4, 5) and dtype == "uint8"
+    assert result.metrics is not None and result.metrics.tile_count == 1
+    paths = (generation.segmentation, tmp_path / "mask.complete.json")
+    before = [path.read_bytes() for path in paths]
+
+    adapter.reject = True
+    with pytest.raises(ContractError, match="invalid labels"):
+        runner.predict_checked_case(source, prefix, generation, adapter, overwrite=True)
+    assert [path.read_bytes() for path in paths] == before
+    assert not list(tmp_path.glob(".mask.*"))
+    adapter.repeat = True
+    with pytest.raises(ContractError, match="only once"):
+        runner.predict_checked_case(source, prefix, generation, adapter, overwrite=True)
+    assert calls == 3 and [path.read_bytes() for path in paths] == before
+
+    def fail_restoration(*args: object, **kwargs: object) -> None:
+        raise ValueError("restoration failed")
+
+    class FallbackAdapter(Adapter):
+        def predict_case(
+            self, path: Path, staged: Path, predict: Callable[[Nifti1Image], Nifti1Image],
+        ) -> tuple[tuple[int, ...], str]:
+            with pytest.raises(ValueError, match="restoration failed"):
+                predict(nib.load(path))
+            nib.save(nib.Nifti1Image(np.zeros((3, 4, 5), dtype=np.uint8), np.eye(4)), staged)
+            return (3, 4, 5), "uint8"
+
+    monkeypatch.setattr(nifti, "restore_inference", fail_restoration)
+    with pytest.raises(ContractError, match="did not produce a prediction"):
+        runner.predict_checked_case(source, prefix, generation, FallbackAdapter(), overwrite=True)
+    assert calls == 4 and [path.read_bytes() for path in paths] == before
+    assert not list(tmp_path.glob(".mask.*"))

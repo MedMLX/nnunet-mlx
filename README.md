@@ -68,6 +68,18 @@ MedMLX cache on first use; later runs work offline. `medmlx setup nnunet-liver`
 downloads it ahead of time, and a model folder passed as `weights_path` uses your own
 copy.
 
+### Optional liver validation
+
+You can register one trusted module as the `nnunet-liver` entry point in
+`nnunet_mlx.case_adapters`. The module declares `TENSORS` and implements
+`predict_case(source, staged_mask, predict)`. Keep the module lightweight
+because model discovery imports it.
+
+The adapter calls `predict` once with a NIfTI-1 image, checks the labels and
+geometry, saves the staged mask and returns its shape and dtype. Both `run`
+and a loaded model publish the mask only after validation succeeds. Without
+an adapter, both use the standard file predictor.
+
 ### Named models
 
 Each model in `nnunet_mlx.named_models` provides its own `run` function. The

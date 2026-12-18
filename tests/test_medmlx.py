@@ -157,7 +157,11 @@ def case(
     folder = _converted_folder(tmp_path, tiny_model_plans, tiny_model_dataset)
     data = real_image_input((10, 9, 7), 1)[0]
     source = tmp_path / "case_0000.nii.gz"
-    nib.save(nib.Nifti1Image(data, INPUT_AFFINE), source)
+    image = nib.Nifti1Image(data, INPUT_AFFINE)
+    image.set_qform(INPUT_AFFINE, code=1)
+    image.set_sform(INPUT_AFFINE, code=2)
+    image.header.set_xyzt_units("mm")
+    nib.save(image, source)
     return folder, source
 
 
@@ -235,6 +239,27 @@ def test_named_cohort_matches_individual_segmentation(
 
 
 @pytest.mark.host
+def test_liver_rejects_incomplete_adapter_at_discovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from importlib import metadata
+    from types import SimpleNamespace
+
+    monkeypatch.setitem(sys.modules, "incomplete_adapter", SimpleNamespace(TENSORS={}))
+    entry = metadata.EntryPoint(
+        name="nnunet-liver", group="nnunet_mlx.case_adapters", value="incomplete_adapter",
+    )
+
+    def installed(*, group: str, name: str) -> metadata.EntryPoints:
+        return metadata.EntryPoints([entry]).select(group=group, name=name)
+
+    monkeypatch.setattr(metadata, "entry_points", installed)
+    monkeypatch.delitem(sys.modules, liver.__name__)
+    with pytest.raises(TypeError, match="predict_case"):
+        import_module(liver.__name__)
+
+
+@pytest.mark.host
 def test_liver_memory_estimate_depends_on_tile_precision_and_image_extent() -> None:
     arguments: dict[str, object] = {"patch_size": 64, "precision": "fast-fp32",
                                     "weights_path": None, "use_mirroring": False}
@@ -282,6 +307,13 @@ def test_liver_runner_writes_label_map_on_the_input_grid(
     assert artifacts["mask"]["kind"] in {"binary_mask", "label_map"}
     assert sorted(path.name for path in output.iterdir()) == ["mask.complete.json", "mask.nii.gz"]
     mask = nib.load(mask_path)
+    if "tensor_contract" in liver.MODEL:
+        assert result["details"].get("tensor_adapter")
+        assert artifacts["mask"].get("shape") == [10, 9, 7]
+        assert artifacts["mask"].get("dtype") == "uint8"
+        assert mask.get_qform(coded=True)[1] == 1
+        assert mask.get_sform(coded=True)[1] == 2
+        assert mask.header.get_xyzt_units()[0] == "mm"
     labels = np.asarray(mask.dataobj)
     assert labels.shape == (10, 9, 7)
     assert set(np.unique(labels).tolist()) <= {0, 1}
@@ -552,6 +584,9 @@ def test_loaded_liver_model_matches_isolated_cases_and_bounds_model_memory(
                 image_path=str(source), output_dir=str(tmp_path / f"case{index}")
             )
             actual = nib.load(result["outputs"]["mask"])
+            if "tensor_contract" in liver.MODEL:
+                adapter = result["details"].get("tensor_adapter")
+                assert adapter and adapter == isolated["details"].get("tensor_adapter")
             np.testing.assert_array_equal(np.asarray(actual.dataobj), np.asarray(expected.dataobj))
             np.testing.assert_array_equal(actual.affine, expected.affine)
             mx.synchronize()

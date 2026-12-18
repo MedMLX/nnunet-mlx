@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Literal
+from importlib.metadata import entry_points
+from typing import TYPE_CHECKING, Literal, cast
 
 from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import InvalidInputError
@@ -12,7 +13,7 @@ from medmlx_core.files import PathLike
 from medmlx_core.weights import model_folder
 
 from nnunet_mlx import medmlx
-from nnunet_mlx.medmlx_types import RunResult
+from nnunet_mlx.medmlx_types import CaseAdapter, RunResult
 from nnunet_mlx.named_models import READINESS
 from nnunet_mlx.named_models._cohort import SingleImageModel
 
@@ -39,6 +40,27 @@ MODEL: ModelDeclaration = {
         "output_dir": "liver_out",
     },
 }
+
+
+def _case_adapter() -> CaseAdapter | None:
+    entries = entry_points(group="nnunet_mlx.case_adapters", name=MODEL["id"])
+    if not entries:
+        return None
+    if len(entries) != 1:
+        raise ValueError("Multiple case adapters registered for nnunet-liver")
+    (entry,) = entries
+    adapter: object = entry.load()
+    if not isinstance(getattr(adapter, "TENSORS", None), Mapping) or not callable(
+        getattr(adapter, "predict_case", None)
+    ):
+        raise TypeError("Expected a tensor declaration and a predict_case callback")
+    return cast(CaseAdapter, adapter)
+
+
+_ADAPTER = _case_adapter()
+if _ADAPTER is not None:
+    # Core 0.3.9's published type predates this optional declaration field.
+    cast(dict[str, object], MODEL)["tensor_contract"] = _ADAPTER.TENSORS
 
 
 def _patch(edge: object, precision: object) -> tuple[int, int, int] | None:
@@ -127,12 +149,22 @@ def run(
         image_paths=[image_path], output_dir=output_dir,
         configuration=_CONFIGURATION, overwrite=overwrite,
         patch_size=tile, precision=precision,
-        grid_of="image_path", use_mirroring=use_mirroring, step_fraction=step_fraction,
+        grid_of="image_path", case_adapter=_ADAPTER,
+        use_mirroring=use_mirroring, step_fraction=step_fraction,
     )
 
 
 class LiverModel(SingleImageModel):
     """The liver model loaded once for a series of CTs."""
+
+    def run(
+        self, *, image_path: PathLike, output_dir: PathLike, overwrite: bool = False,
+    ) -> RunResult:
+        """Apply the same optional checks as a one-shot run."""
+        return self._model.segment_case(
+            image_paths=[image_path], output_dir=output_dir, overwrite=overwrite,
+            grid_of="image_path", case_adapter=_ADAPTER,
+        )
 
 
 def load_model(

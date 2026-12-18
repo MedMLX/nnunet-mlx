@@ -1,9 +1,29 @@
 """The JSON result contract of ``run``."""
 
-from typing import NotRequired, TypedDict
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import TYPE_CHECKING, NotRequired, Protocol, TypedDict
 
 from medmlx_core.outputs import OutputLabel
 from medmlx_core.outputs import RunResult as _RunResult
+
+if TYPE_CHECKING:
+    from nibabel.nifti1 import Nifti1Image
+
+
+class CaseAdapter(Protocol):
+    """A declaration module with one label-only NIfTI check, loaded by model ID."""
+
+    __name__: str
+    TENSORS: Mapping[str, object]
+
+    def predict_case(
+        self, source: Path, staged_mask: Path, predict: Callable[[Nifti1Image], Nifti1Image], /
+    ) -> tuple[tuple[int, ...], str]:
+        """Call predict once and return the verified staged mask's shape and dtype."""
+        ...
 
 
 class RunDetails(TypedDict):
@@ -26,6 +46,7 @@ class RunDetails(TypedDict):
     backend: str
     preprocessed_shape: list[int]
     metrics: dict[str, object]
+    tensor_adapter: NotRequired[str]
 
 
 # Return value of ``nnunet_mlx.run``: ``mask`` (a label_map, or a binary_mask for

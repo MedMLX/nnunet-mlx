@@ -32,7 +32,7 @@ from medmlx_core.weights import weights_revision
 
 from nnunet_mlx.contracts import parse_boolean, parse_number, parse_sequence
 from nnunet_mlx.errors import ContractError
-from nnunet_mlx.medmlx_types import RunResult
+from nnunet_mlx.medmlx_types import CaseAdapter, RunResult
 
 if TYPE_CHECKING:
     from nnunet_mlx.model.folder import ModelBundle
@@ -339,6 +339,7 @@ def run(
 def segment_case(
     *,
     prepared: ModelFolderPredictor | None = None,
+    case_adapter: CaseAdapter | None = None,
     named_model: NamedModel | None = None,
     patch_size: tuple[int, ...] | None = None,
     grid_of: str = "image_paths",
@@ -376,6 +377,8 @@ def segment_case(
     )
     with _reported_as("input"):
         _validate_checkpoint_name(checkpoint_name)
+        if case_adapter is not None and (len(images) != 1 or save_probabilities):
+            raise ContractError("Case adapters require one image and label-only output")
     if not isinstance(weights_path, str | os.PathLike):
         weights_path = weights_path()
     folder = Path(cast(PathLike, weights_path)).expanduser()
@@ -472,14 +475,21 @@ def segment_case(
         else:
             case_predictor = prepared
             model_load_s = 0.0
+        mask_metadata: dict[str, object] = {}
         with _reported_as("execution"):
-            result = case_predictor.predict_case(
-                images,
-                prefix,
-                save_probabilities=save_probabilities,
-                overwrite=overwrite,
-                probability_stem=_PROBABILITY_STEM,
-            )
+            if case_adapter is None:
+                result = case_predictor.predict_case(
+                    images,
+                    prefix,
+                    save_probabilities=save_probabilities,
+                    overwrite=overwrite,
+                    probability_stem=_PROBABILITY_STEM,
+                )
+            else:
+                result, mask_shape, mask_dtype = case_predictor.predict_checked_case(
+                    images[0], prefix, generation, case_adapter, overwrite=overwrite,
+                )
+                mask_metadata.update(shape=list(mask_shape), dtype=mask_dtype)
         metrics: dict[str, object] = {}
         if result.metrics is not None:
             record_seconds("preprocessing", result.metrics.preprocessing_s)
@@ -525,6 +535,9 @@ def segment_case(
                 "metrics": metrics,
             },
         }
+        if case_adapter is not None:
+            cast(dict[str, object], artifacts["mask"]).update(mask_metadata)
+            payload["details"]["tensor_adapter"] = case_adapter.__name__
         if named_model is not None:
             from copy import deepcopy
 
@@ -697,6 +710,7 @@ class NnUNetModel:
     def segment_case(
         self, *, image_paths: Sequence[PathLike], output_dir: PathLike, overwrite: bool,
         save_probabilities: bool = False, grid_of: str = "image_paths",
+        case_adapter: CaseAdapter | None = None,
         named_model: NamedModel | None = None,
     ) -> RunResult:
         """Segment one case; ``grid_of`` names the caller's input argument for the mask grid.
@@ -716,6 +730,7 @@ class NnUNetModel:
                 raise ContractError("Model files changed after loading; load the model again")
         return segment_case(
             prepared=state, named_model=named_model, grid_of=grid_of, weights_path=options.folder,
+            case_adapter=case_adapter,
             image_paths=image_paths,
             output_dir=output_dir, overwrite=overwrite, save_probabilities=save_probabilities,
             configuration=options.configuration, folds=options.folds,
