@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import stat
 from collections.abc import Callable
 from importlib import import_module
 from pathlib import Path
@@ -12,7 +11,12 @@ from typing import Protocol, cast
 from httpx import HTTPError
 from medmlx_core.errors import AssetNotReadyError, MissingDependencyError
 from medmlx_core.files import PathLike
-from medmlx_core.weights import pinned_revision, weights_repo, weights_revision
+from medmlx_core.weights import (
+    managed_tree_is_private,
+    pinned_revision,
+    weights_repo,
+    weights_revision,
+)
 
 from nnunet_mlx.siam_v4.catalog import HF_CONFIG_FILE, HF_REPO, HF_REVISION, ModelPlan
 
@@ -40,102 +44,16 @@ def _hf_offline() -> bool:
     return os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in _HF_TRUTHY
 
 
-def _unsafe_cache(cache: Path) -> AssetNotReadyError:
-    return AssetNotReadyError(
-        f"Managed SIAM v4 weight cache is not private: {cache}",
-        reason="unsafe managed cache",
-        hint="Use a cache owned by the current user without group or other write access.",
-    )
-
-
-def _owned_directory(path: Path, uid: int) -> bool:
-    metadata = path.lstat()
-    return (
-        stat.S_ISDIR(metadata.st_mode)
-        and metadata.st_uid == uid
-        and not (metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH))
-    )
-
-
-def _protected_ancestors(path: Path, uid: int) -> bool:
-    for directory in (path, *path.parents):
-        metadata = directory.lstat()
-        if stat.S_ISLNK(metadata.st_mode):
-            if metadata.st_uid not in (0, uid):
-                return False
-            continue
-        if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid not in (0, uid):
-            return False
-        writable = metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
-        if writable and not (metadata.st_mode & stat.S_ISVTX):
-            return False
-    return True
-
-
-def _owned_tree(path: Path, uid: int, *, lock_folder: Path, directory: bool = False) -> bool:
-    metadata = path.lstat()
-    if metadata.st_uid != uid:
-        return False
-    if metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-        return (
-            not directory
-            and stat.S_ISREG(metadata.st_mode)
-            and metadata.st_nlink == 1
-            and path.suffix == ".lock"
-            and path.is_relative_to(lock_folder)
-            and not (metadata.st_mode & stat.S_IWOTH)
-        )
-    if stat.S_ISREG(metadata.st_mode):
-        return not directory
-    if not stat.S_ISDIR(metadata.st_mode):
-        return False
-    return all(_owned_tree(child, uid, lock_folder=lock_folder) for child in path.iterdir())
-
-
-def _require_private_managed_tree(cache_root: Path, root: Path) -> None:
+def _require_private_managed_tree(
+    cache_root: Path, root: Path, *, allow_missing: bool = False,
+) -> None:
     """Reject managed SIAM v4 cache directories writable or redirectable by other users."""
-    try:
-        uid = os.geteuid()
-        abs_cache = Path(os.path.abspath(cache_root))
-        abs_root = Path(os.path.abspath(root))
-        relative = abs_root.relative_to(abs_cache)
-        if abs_cache.exists() or abs_cache.is_symlink():
-            parent = abs_cache.parent
-            resolved_parent = parent.resolve(strict=True)
-            if not (
-                _protected_ancestors(parent, uid)
-                and _protected_ancestors(resolved_parent, uid)
-                and _owned_directory(abs_cache, uid)
-            ):
-                raise _unsafe_cache(cache_root)
-        else:
-            ancestor = abs_cache.parent
-            while not (ancestor.exists() or ancestor.is_symlink()):
-                if ancestor == ancestor.parent:
-                    break
-                ancestor = ancestor.parent
-            resolved_ancestor = ancestor.resolve(strict=True)
-            if not (
-                _protected_ancestors(ancestor, uid)
-                and _protected_ancestors(resolved_ancestor, uid)
-            ):
-                raise _unsafe_cache(cache_root)
-        current = abs_cache
-        for part in relative.parts[:-1]:
-            current /= part
-            if (current.exists() or current.is_symlink()) and not _owned_directory(current, uid):
-                raise _unsafe_cache(cache_root)
-        if (abs_root.exists() or abs_root.is_symlink()) and not _owned_tree(
-            abs_root,
-            uid,
-            lock_folder=abs_root / ".cache/huggingface/download",
-            directory=True,
-        ):
-            raise _unsafe_cache(cache_root)
-    except AssetNotReadyError:
-        raise
-    except (AttributeError, OSError, RuntimeError, ValueError) as error:
-        raise _unsafe_cache(cache_root) from error
+    if not managed_tree_is_private(cache_root, root, allow_missing=allow_missing):
+        raise AssetNotReadyError(
+            f"Managed SIAM v4 weight cache is not private: {cache_root}",
+            reason="unsafe managed cache",
+            hint="Use a cache owned by the current user without group or other write access.",
+        )
 
 
 def _download_error_types() -> tuple[type[BaseException], ...]:
@@ -215,7 +133,7 @@ def missing_cached_plan_files(
     repo = weights_repo("siam-v4") or HF_REPO
     revision = pinned_revision("siam-v4") or HF_REVISION
     root = default_cache_root(repo)
-    _require_private_managed_tree(root.parent.parent, root)
+    _require_private_managed_tree(root.parent.parent, root, allow_missing=True)
     return tuple(
         rel_path
         for rel_path in _outdated_plan_files(root, plan, revision)
@@ -266,7 +184,7 @@ def ensure_plan_weights(
     revision = pinned_revision("siam-v4") or HF_REVISION
     root = default_cache_root(repo)
     cache_root = root.parent.parent
-    _require_private_managed_tree(cache_root, root)
+    _require_private_managed_tree(cache_root, root, allow_missing=True)
     outdated = _outdated_plan_files(root, plan, revision)
     if not set(outdated) - {HF_CONFIG_FILE}:
         notify(f"Using cached SIAM v4 weights in {root}.")

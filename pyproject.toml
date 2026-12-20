@@ -42,7 +42,7 @@ dependencies = [
   "httpx>=0.23,<1",
   "huggingface-hub>=0.34,<2",
   "imagecodecs>=2025",
-  "medmlx-core>=0.3.9,<0.4",
+  "medmlx-core>=0.3.10,<0.4",
   "mlx>=0.32.5,<0.33; platform_system == 'Darwin' and platform_machine == 'arm64'",
   "nibabel>=5.3,<6",
   "numpy>=2.0,<3",
@@ -182,6 +182,10 @@ constraint-dependencies = [
 ]
 environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
 required-environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
+
+# Use the shared cache checks until medmlx-core 0.3.10 is on PyPI.
+[tool.uv.sources]
+medmlx-core = { git = "https://github.com/MedMLX/medmlx.git", rev = "9d4981fd39cd5319559e1d7a99e40e88bc091f36", subdirectory = "packages/core" }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/nnunet_mlx"]
