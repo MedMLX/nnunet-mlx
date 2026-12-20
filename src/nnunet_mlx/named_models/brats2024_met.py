@@ -12,6 +12,11 @@ _model = MultiChannelHubModel(
         ("edema", "peritumoral edema"),
         ("enhancing tumor", "enhancing tumor"),
     ),
+    asset_note=(
+        "Brain metastasis subregions on four co-registered MRI sequences. Weights use CC "
+        "BY-NC 4.0 (research/educational only; cite UCSF-BMSR)."
+    ),
+    checkpoint_label="BraTS 2024 brain metastases MRI",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net BraTS 2024 brain metastases",

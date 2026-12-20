@@ -20,6 +20,14 @@ _model = MultiChannelHubModel(
         ("infarction", "infarction"),
         ("other", "other"),
     ),
+    asset_note=(
+        "10 brain tissue, white matter lesion and infarction classes on MRI. Weights use CC "
+        "BY-NC 4.0."
+    ),
+    channel_labels={
+        "ir": "IR",
+        "t1": "T1",
+    },
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__,

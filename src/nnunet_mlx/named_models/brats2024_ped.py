@@ -14,6 +14,11 @@ _model = MultiChannelHubModel(
         ("cystic component", "cystic component"),
         ("edema", "edema"),
     ),
+    asset_note=(
+        "Pediatric brain tumor enhancing, non-enhancing, cystic and edema regions on MRI. "
+        "Weights use CC BY-NC 4.0."
+    ),
+    checkpoint_label="BraTS 2024 pediatric brain tumors MRI",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__,

@@ -87,6 +87,11 @@ _model = HubModel(
         ("Lower Right Second Molar Pulp", "lower right second molar pulp"),
         ("Lower Right Third Molar (Wisdom Tooth) Pulp", "lower right third molar pulp"),
     ),
+    asset_note=(
+        "77 maxillofacial, tooth and dental pulp structures on CBCT. Weights use CC "
+        "BY-NC-SA 4.0."
+    ),
+    channel_label="Dental cone-beam CT (HU)",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__,

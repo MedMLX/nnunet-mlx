@@ -7,6 +7,8 @@ from nnunet_mlx.named_models._hub import HubModel
 _model = HubModel(
     "nnunet-hepaticvessel", "Dataset008_HepaticVessel", "CT",
     (("Vessel", "hepatic vessel"), ("Tumour", "liver tumor")),
+    asset_note="Hepatic vessels share one label. Weights use CC BY-SA 4.0.",
+    channel_label="Portal venous CT (HU)",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net MSD HepaticVessel",

@@ -9,6 +9,11 @@ _model = HubModel(
     "Dataset024_Promise",
     "MRI",
     (("prostate", "prostate"),),
+    asset_note=(
+        "Prostate gland segmentation on T2-weighted pelvic MRI. Weights use CC BY-NC 4.0."
+    ),
+    checkpoint_label="PROMISE12 prostate T2 MRI",
+    channel_label="T2-weighted prostate MRI",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__,

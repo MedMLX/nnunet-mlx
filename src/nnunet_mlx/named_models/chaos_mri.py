@@ -14,6 +14,9 @@ _model = HubModel(
         ("left kidney", "left kidney"),
         ("spleen", "spleen"),
     ),
+    asset_note="Liver, kidneys and spleen on abdominal MRI. Weights use CC BY-NC-SA 4.0.",
+    checkpoint_label="CHAOS abdominal organs MRI",
+    channel_label="Abdominal MRI",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__,

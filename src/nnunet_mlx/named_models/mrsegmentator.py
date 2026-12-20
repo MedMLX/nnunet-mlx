@@ -11,11 +11,23 @@ from medmlx_core.weights import model_folder
 
 from nnunet_mlx import medmlx
 from nnunet_mlx.medmlx_types import RunResult
-from nnunet_mlx.named_models import READINESS
+from nnunet_mlx.named_models import READINESS, CheckpointSource
 from nnunet_mlx.named_models._cohort import SingleImageModel
 from nnunet_mlx.prediction.source import MRSEGMENTATOR_SOURCE_PROFILE
 
 _CONFIGURATION = "3d_fullres_bs8"
+
+SOURCE = CheckpointSource(
+    id="mrsegmentator-1.2-base",
+    label="MRSegmentator 1.2 base",
+    dataset="Dataset050_ukbb_inhouse_nako",
+    source_url="https://github.com/hhaentze/MRSegmentator/releases/tag/v1.2.0",
+    input_channels=("MR",),
+    asset_hint=(
+        "Optional local 1.2 base folder with 3d_fullres_bs8 plans. The named adapter "
+        "selects mrsegmentator-1.2-base, source-fp32 and no mirroring. Verify weight terms."
+    ),
+)
 
 MODEL: ModelDeclaration = {
     "id": "mrsegmentator", "label": "MRSegmentator", "task": "segmentation",

@@ -27,6 +27,8 @@ _model = HubModel(
         ("disc_8", "intervertebral disc 8"),
         ("disc_9", "intervertebral disc 9"),
     ),
+    asset_note="Lumbar vertebrae, spinal canal and intervertebral discs. Weights use CC BY 4.0.",
+    channel_label="Sagittal lumbar spine MRI",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net SPIDER lumbar spine MRI",

@@ -7,6 +7,9 @@ from nnunet_mlx.named_models._hub import HubModel
 _model = HubModel(
     "nnunet-nci-isbi2013", "Dataset083_NCI-ISBI_prostate", "T2",
     (("peripheral zone", "prostate peripheral zone"), ("central gland", "prostate central gland")),
+    asset_note="Peripheral zone and central gland on T2 MRI. Weights use CC BY 3.0.",
+    checkpoint_label="NCI-ISBI 2013 prostate zones T2 MRI",
+    channel_label="T2-weighted prostate MRI",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net NCI-ISBI prostate MRI",

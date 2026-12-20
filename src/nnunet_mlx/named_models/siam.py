@@ -16,9 +16,21 @@ from medmlx_core.weights import model_folder
 from nnunet_mlx import medmlx
 from nnunet_mlx.errors import ContractError
 from nnunet_mlx.medmlx_types import RunResult
-from nnunet_mlx.named_models import READINESS
+from nnunet_mlx.named_models import READINESS, CheckpointSource
 from nnunet_mlx.named_models._cohort import SingleImageModel
 from nnunet_mlx.prediction.source import SIAM_SOURCE_PROFILE
+
+SOURCE = CheckpointSource(
+    id="siam-hf",
+    label="SIAM v0.3 head tissue segmentation",
+    dataset="SIAM v0.3 (model 3, 17 head tissue and anomaly classes)",
+    input_channels=("Head MRI or CT",),
+    asset_hint=(
+        "Omit weights_path to download the pinned five-fold SIAM v0.3 safetensors "
+        "checkpoint (revision {revision}); medmlx setup siam pre-downloads it. Verify "
+        "upstream weight terms before redistribution."
+    ),
+)
 
 MODEL: ModelDeclaration = {
     "id": "siam", "label": "SIAM head tissue segmentation", "task": "segmentation",

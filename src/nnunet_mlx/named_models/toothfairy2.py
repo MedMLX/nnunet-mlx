@@ -50,6 +50,8 @@ _model = HubModel(
         ("Lower Right Second Molar", "lower right second molar"),
         ("Lower Right Third Molar (Wisdom Tooth)", "lower right third molar"),
     ),
+    asset_note="42 dental and maxillofacial structures on CBCT. Weights use CC BY-SA 4.0.",
+    channel_label="Dental cone-beam CT (HU)",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net ToothFairy2 dental CBCT",

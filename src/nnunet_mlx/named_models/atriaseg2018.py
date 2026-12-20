@@ -12,6 +12,8 @@ _model = HubModel(
         ("LA endo", "left atrium cavity"),
         ("LA wall", "left atrium wall"),
     ),
+    asset_note="Left atrial endocardium and wall on cardiac LGE MRI. Weights use CC BY-NC 4.0.",
+    channel_label="Cardiac LGE MRI",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__,

@@ -10,7 +10,7 @@ from medmlx_core.weights import model_folder
 
 from nnunet_mlx import medmlx
 from nnunet_mlx.medmlx_types import RunResult
-from nnunet_mlx.named_models import READINESS
+from nnunet_mlx.named_models import READINESS, CheckpointSource
 from nnunet_mlx.named_models._cohort import MultiImageModel
 
 _CONFIGURATION = "3d_fullres_resenc_bs80"
@@ -41,6 +41,20 @@ MODEL: ModelDeclaration = {
 
 # Network channel order; dataset.json names both channels "CT".
 CHANNELS = ("ct", "pet")
+
+# Research source from gc_autopet_fpr at 55db0359be8295ca6b88a5031568e669eba0b9dd.
+SOURCE = CheckpointSource(
+    id="autopet-ii-zenodo-8362371",
+    label="AutoPET II PET/CT tumor",
+    dataset="Dataset221_AutoPETII_2023",
+    source_url="https://zenodo.org/records/8362371",
+    input_channels=tuple({"ct": "CT (HU)", "pet": "FDG PET (SUV)"}[key] for key in CHANNELS),
+    asset_hint=(
+        "Omit weights_path to download the named AutoPET model automatically. Supply "
+        "co-registered image_paths as ct and pet. The model selects bs80 plans; no "
+        "checkpoint qualification is implied."
+    ),
+)
 
 
 def run(

@@ -7,6 +7,9 @@ from nnunet_mlx.named_models._hub import HubModel
 _model = HubModel(
     "nnunet-brats2024-men-rt", "Dataset086_BraTS2024_Task03_Meningioma", "T1ce",
     (("gtv", "meningioma gross tumor volume"),),
+    asset_note="Meningioma gross tumor volume on T1ce MRI. Weights use CC BY-NC 4.0.",
+    checkpoint_label="BraTS 2024 meningioma radiotherapy MRI",
+    channel_label="T1ce brain MRI",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net BraTS 2024 meningioma RT",

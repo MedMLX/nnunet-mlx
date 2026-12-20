@@ -9,6 +9,11 @@ _model = HubModel(
     "Dataset168_AIIB23",
     "CT",
     (("airway", "airway"),),
+    asset_note=(
+        "Pulmonary airway tree in fibrotic lung disease on chest CT. Weights use CC "
+        "BY-NC-ND 4.0."
+    ),
+    channel_label="Chest CT (HU)",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__,

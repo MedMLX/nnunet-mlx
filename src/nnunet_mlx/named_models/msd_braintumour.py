@@ -13,6 +13,15 @@ _model = MultiChannelHubModel(
         ("non-enhancing tumor", "non-enhancing tumor"),
         ("enhancing tumour", "enhancing tumor"),
     ),
+    asset_note=(
+        "Edema, non-enhancing and enhancing brain tumor on four-sequence MRI. Weights use "
+        "CC BY-SA 4.0."
+    ),
+    channel_labels={
+        "t1": "T1",
+        "t1ce": "T1ce",
+        "t2": "T2",
+    },
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__,

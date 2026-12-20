@@ -9,6 +9,9 @@ _model = HubModel(
     "Dataset025_DukeLiverDatasetv2",
     "MRI",
     (("liver", "liver"),),
+    asset_note="Liver segmentation across abdominal MRI contrasts. Weights use CC BY-NC 4.0.",
+    checkpoint_label="Duke Liver abdominal MRI",
+    channel_label="Abdominal MRI",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__,

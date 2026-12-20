@@ -23,6 +23,9 @@ _model = HubModel(
         ("right adrenal gland", "right adrenal gland"),
         ("left adrenal gland", "left adrenal gland"),
     ),
+    asset_note="13 abdominal organs and vessels on CT. Weights use CC BY-NC 4.0.",
+    checkpoint_label="BTCV abdominal organs CT",
+    channel_label="Abdominal CT (HU)",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__,

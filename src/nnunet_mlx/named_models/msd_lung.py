@@ -7,6 +7,9 @@ from nnunet_mlx.named_models._hub import HubModel
 _model = HubModel(
     "nnunet-msd-lung", "Dataset006_Lung", "CT",
     (("cancer", "lung tumor"),),
+    asset_note="Non-small cell lung cancer tumor. Weights use CC BY-SA 4.0.",
+    checkpoint_label="MSD Lung NSCLC tumor",
+    channel_label="Chest CT (HU)",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net MSD Lung",

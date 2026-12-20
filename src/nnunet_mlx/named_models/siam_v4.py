@@ -21,7 +21,7 @@ from medmlx_core.outputs import Artifact, OutputLabel, RunResult, artifact
 
 from nnunet_mlx.contracts import parse_boolean
 from nnunet_mlx.errors import ContractError
-from nnunet_mlx.named_models import READINESS
+from nnunet_mlx.named_models import READINESS, CheckpointSource
 from nnunet_mlx.plans import read_json_object
 from nnunet_mlx.siam_v4.catalog import (
     TISSUE_LABELS,
@@ -38,6 +38,19 @@ if TYPE_CHECKING:
     from nnunet_mlx.prediction.inference import ArrayPredictor
     from nnunet_mlx.siam_v4.engine import PipelineResult
 
+
+SOURCE = CheckpointSource(
+    id="siam-v4-hf",
+    label="SIAM v4 head tissue cascade and sub-regions",
+    dataset="Dataset782_Ano4DS_vAllen_nolesP2",
+    input_channels=("Head MRI or CT",),
+    asset_hint=(
+        "Omit weights_path to download only the checkpoints required for the selected "
+        "resolution, folds, and regions at pinned revision {revision}; medmlx setup siam-v4 "
+        "pre-downloads the 1 mm and 0.5 mm tissue models. Verify upstream weight terms "
+        "before redistribution."
+    ),
+)
 
 MODEL: ModelDeclaration = {
     "id": "siam-v4",

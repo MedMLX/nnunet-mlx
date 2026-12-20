@@ -36,6 +36,12 @@ _model = HubModel(
         ("Zone_11_R_(Right_External_Iliac_Artery)", "right external iliac artery"),
         ("Zone_11_L_(Left_External_Iliac_Artery)", "left external iliac artery"),
     ),
+    asset_note=(
+        "23 SVS/STS aortic zones and branch arteries; no mirroring. Weights use CC BY-NC "
+        "4.0."
+    ),
+    checkpoint_label="AortaSeg24 aortic zones and branches",
+    channel_label="CT angiography (HU)",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net AortaSeg24",

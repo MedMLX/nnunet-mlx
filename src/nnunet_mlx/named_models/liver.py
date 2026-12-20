@@ -14,7 +14,7 @@ from medmlx_core.weights import model_folder
 
 from nnunet_mlx import medmlx
 from nnunet_mlx.medmlx_types import CaseAdapter, RunResult
-from nnunet_mlx.named_models import READINESS
+from nnunet_mlx.named_models import READINESS, CheckpointSource
 from nnunet_mlx.named_models._cohort import SingleImageModel
 
 if TYPE_CHECKING:
@@ -22,6 +22,19 @@ if TYPE_CHECKING:
 
 
 _CONFIGURATION = "3d_fullres"
+
+# Research source from nnunet_liver at 55db0359be8295ca6b88a5031568e669eba0b9dd.
+SOURCE = CheckpointSource(
+    id="liver-zenodo-18807203",
+    label="CT liver and liver tumor",
+    dataset="Dataset003_Liver",
+    source_url="https://zenodo.org/records/18807203",
+    input_channels=("CT (HU)",),
+    asset_hint=(
+        "Omit weights_path to download the named liver model automatically; a local model "
+        "folder can override it. No checkpoint qualification is implied."
+    ),
+)
 
 MODEL: ModelDeclaration = {
     "id": "nnunet-liver", "label": "nnU-Net liver CT", "task": "segmentation",

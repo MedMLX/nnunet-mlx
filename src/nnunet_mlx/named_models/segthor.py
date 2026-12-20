@@ -14,6 +14,11 @@ _model = HubModel(
         ("trachea", "trachea"),
         ("aorta", "aorta"),
     ),
+    asset_note=(
+        "Esophagus, heart, trachea and aorta organs at risk on chest CT. Weights use CC "
+        "BY-NC 4.0."
+    ),
+    channel_label="Chest CT (HU)",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__,

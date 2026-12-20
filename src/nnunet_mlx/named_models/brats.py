@@ -11,12 +11,26 @@ from medmlx_core.weights import model_folder
 
 from nnunet_mlx import medmlx
 from nnunet_mlx.medmlx_types import RunResult
-from nnunet_mlx.named_models import READINESS
+from nnunet_mlx.named_models import READINESS, CheckpointSource
 from nnunet_mlx.named_models._cohort import MultiImageModel
 
 _CONFIGURATION = "3d_fullres"
 # Network channel order, as named in the checkpoint's dataset.json.
 CHANNELS = ("t1", "t1ce", "t2", "flair")
+
+SOURCE = CheckpointSource(
+    id="brats19-zenodo-11582627",
+    label="BraTS19 released BAMF checkpoint",
+    dataset="Dataset002_BRATS19",
+    source_url="https://zenodo.org/records/11582627",
+    input_channels=tuple(
+        {"t1": "T1", "t1ce": "T1ce", "t2": "T2", "flair": "FLAIR"}[key] for key in CHANNELS
+    ),
+    asset_hint=(
+        "Optional local folder: 3d_fullres plans and the released BAMF labels, plus four "
+        "co-registered NIfTI inputs."
+    ),
+)
 
 MODEL: ModelDeclaration = {
     "id": "nnunet-brats2021", "label": "nnU-Net BraTS 2021", "task": "segmentation",

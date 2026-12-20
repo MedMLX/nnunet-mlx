@@ -9,6 +9,8 @@ _model = HubModel(
     "Dataset009_Spleen",
     "CT",
     (("spleen", "spleen"),),
+    asset_note="Spleen segmentation on abdominal CT. Weights use CC BY-SA 4.0.",
+    channel_label="Abdominal CT (HU)",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__,

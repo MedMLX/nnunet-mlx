@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from medmlx_core.declarations import ImageInput, InputOption, ModelDeclaration
@@ -120,6 +120,9 @@ class HubModel:
     model_id: str
     dataset: str
     channel: str
+    asset_note: str = field(kw_only=True)
+    checkpoint_label: str | None = field(default=None, kw_only=True)
+    channel_label: str | None = field(default=None, kw_only=True)
     # Publisher keys and searchable anatomical names, in voxel-value order.
     foreground: tuple[tuple[str, str], ...] = ()
     dataset_labels: Mapping[str, DatasetLabelValue] | None = None
@@ -184,6 +187,9 @@ class MultiChannelHubModel:
     dataset: str
     # (caller argument key, dataset.json channel name) in network channel order.
     channels: tuple[tuple[str, str], ...]
+    asset_note: str = field(kw_only=True)
+    checkpoint_label: str | None = field(default=None, kw_only=True)
+    channel_labels: Mapping[str, str] = field(default_factory=dict[str, str], kw_only=True)
     foreground: tuple[tuple[str, str], ...] = ()
     dataset_labels: Mapping[str, DatasetLabelValue] | None = None
     regions_class_order: tuple[int, ...] | None = None

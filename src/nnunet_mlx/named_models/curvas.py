@@ -13,6 +13,9 @@ _model = HubModel(
         ("kidney", "kidney"),
         ("liver", "liver"),
     ),
+    asset_note="Pancreas, kidneys and liver on abdominal CT. Weights use CC BY-NC 4.0.",
+    checkpoint_label="CURVAS pancreas, kidneys and liver CT",
+    channel_label="Abdominal CT (HU)",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__,

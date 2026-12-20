@@ -9,6 +9,12 @@ _model = HubModel(
     dataset_labels={"background": 0, "kidney": [1, 2, 3], "masses": [2, 3], "tumor": 2},
     regions_class_order=(1, 3, 2),
     declared_labels=((1, "kidney"), (2, "kidney tumor"), (3, "kidney cyst")),
+    asset_note=(
+        "Region-based model separating kidney (1), tumor (2) and cyst (3). Weights use CC "
+        "BY-NC-SA 4.0."
+    ),
+    checkpoint_label="KiTS23 kidney, tumor and cyst",
+    channel_label="Contrast-enhanced abdominal CT (HU)",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net KiTS23",

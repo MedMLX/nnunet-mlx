@@ -8,10 +8,22 @@ from medmlx_core.weights import model_folder
 
 from nnunet_mlx import medmlx
 from nnunet_mlx.medmlx_types import RunResult
-from nnunet_mlx.named_models import READINESS
+from nnunet_mlx.named_models import READINESS, CheckpointSource
 from nnunet_mlx.named_models._cohort import SingleImageModel
 
 _CONFIGURATION = "3d_fullres_bs4"
+
+SOURCE = CheckpointSource(
+    id="pancct-multitalent-v2",
+    label="PancCTMultiTalentV2",
+    dataset="Dataset999_PancCTPretrain",
+    source_url="https://zenodo.org/records/17212158",
+    input_channels=("CT (HU)",),
+    asset_hint=(
+        "Optional local folder: 3d_fullres_bs4 inference-staged plans; retain "
+        "background/pancreas/cancer labels. Upstream fold_all needs inference staging."
+    ),
+)
 
 MODEL: ModelDeclaration = {
     "id": "nnunet-pancreas", "label": "Pancreas segmentation", "task": "segmentation",

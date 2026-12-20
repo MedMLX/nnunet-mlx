@@ -7,6 +7,8 @@ from nnunet_mlx.named_models._hub import HubModel
 _model = HubModel(
     "nnunet-ribfrac", "Dataset015_RibFrac", "CT",
     (("rib fracture", "rib fracture"),),
+    asset_note="Rib fracture segmentation. Weights use CC BY-NC 4.0.",
+    channel_label="Chest CT (HU)",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net RibFrac rib fractures",

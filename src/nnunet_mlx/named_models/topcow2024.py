@@ -22,6 +22,9 @@ _model = HubModel(
         ("3rd-A2", "third A2 segment"),
     ),
     ignore_label=14,
+    asset_note="13 Circle of Willis vessel labels. Weights use CC BY-NC 4.0.",
+    checkpoint_label="TopCoW24 Circle of Willis vessels",
+    channel_label="Brain CTA or MRA",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net TopCoW24",

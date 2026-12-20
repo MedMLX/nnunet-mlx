@@ -11,6 +11,11 @@ _model = MultiChannelHubModel(
         ("white matter hyperintensities", "white matter hyperintensities"),
         ("other pathologies", "other pathologies"),
     ),
+    asset_note=(
+        "White matter hyperintensities on co-registered T1 and FLAIR brain MRI. Weights use "
+        "CC BY-NC 4.0."
+    ),
+    checkpoint_label="WMH 2017 white matter hyperintensities MRI",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net WMH 2017 white matter hyperintensities",

@@ -12,6 +12,12 @@ _model = HubModel(
         ("renal artery", "renal artery"),
         ("tumor", "kidney tumor"),
     ),
+    asset_note=(
+        "Single-phase CTA renal vein, kidney, renal artery and tumor. Weights use CC BY-NC "
+        "4.0."
+    ),
+    checkpoint_label="KiPA22 renal vessels, kidney and tumor",
+    channel_label="Renal CT angiography (HU)",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net KiPA22",

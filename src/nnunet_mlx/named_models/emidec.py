@@ -20,6 +20,12 @@ _model = HubModel(
         (3, "myocardial infarction"),
         (4, "no-reflow"),
     ),
+    asset_note=(
+        "Region-based cavity (1), myocardium (2), myocardial infarction (3) and no-reflow "
+        "(4). Weights use CC BY-NC-SA 4.0."
+    ),
+    checkpoint_label="EMIDEC myocardial infarction LGE MRI",
+    channel_label="Late gadolinium enhancement cardiac MRI",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net EMIDEC cardiac LGE MRI",

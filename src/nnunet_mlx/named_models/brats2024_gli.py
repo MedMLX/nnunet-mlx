@@ -13,6 +13,11 @@ _model = MultiChannelHubModel(
         ("ET", "enhancing tumor"),
         ("RC", "resection cavity"),
     ),
+    asset_note=(
+        "Post-treatment glioma NETC, SNFH, ET and resection cavity on four co-registered "
+        "MRI sequences. Weights use CC BY-NC 4.0."
+    ),
+    checkpoint_label="BraTS 2024 post-treatment glioma MRI",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net BraTS 2024 post-treatment glioma",

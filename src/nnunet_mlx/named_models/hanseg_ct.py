@@ -40,6 +40,8 @@ _model = HubModel(
         ("Pituitary", "pituitary gland"),
         ("SpinalCord", "spinal cord"),
     ),
+    asset_note="30 head and neck organs at risk on CT. Weights use CC BY-NC 4.0.",
+    channel_label="Head and neck CT (HU)",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__,

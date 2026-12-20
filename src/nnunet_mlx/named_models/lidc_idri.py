@@ -8,6 +8,8 @@ _model = HubModel(
     "nnunet-lidc-idri", "Dataset237_LIDC", "CT",
     (("nodule", "lung nodule"),),
     ignore_label=2,
+    asset_note="Lung nodules (>= 3 mm). Weights use CC BY 3.0.",
+    channel_label="Chest CT (HU)",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net LIDC-IDRI lung nodules",

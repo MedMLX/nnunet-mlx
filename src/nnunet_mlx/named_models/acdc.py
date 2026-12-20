@@ -13,6 +13,12 @@ _model = HubModel(
         ("MLV", "left ventricle myocardium"),
         ("LVC", "left ventricle cavity"),
     ),
+    asset_note=(
+        "Right ventricle, left ventricle myocardium and cavity on cine MRI. Weights use CC "
+        "BY-NC-SA 4.0."
+    ),
+    checkpoint_label="ACDC cine cardiac MRI",
+    channel_label="Short-axis cine cardiac MRI",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__,

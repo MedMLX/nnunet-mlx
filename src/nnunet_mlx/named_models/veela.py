@@ -7,6 +7,9 @@ from nnunet_mlx.named_models._hub import HubModel
 _model = HubModel(
     "nnunet-veela", "Dataset164_VEELA2025", "CT",
     (("liver", "liver"), ("hepatic vessels", "hepatic vein"), ("portal vessels", "portal vein")),
+    asset_note="Separate hepatic and portal veins. Weights use CC BY-NC-SA 4.0.",
+    checkpoint_label="VEELA 2025",
+    channel_label="Portal venous CT (HU)",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net VEELA",

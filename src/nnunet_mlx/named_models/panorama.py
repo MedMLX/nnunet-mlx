@@ -14,6 +14,12 @@ _model = HubModel(
         ("Pancreatic duct", "pancreatic duct"),
         ("Common bile duct", "common bile duct"),
     ),
+    asset_note=(
+        "PDAC, veins, arteries, pancreas parenchyma, pancreatic duct and common bile duct. "
+        "Weights use CC BY-NC-SA 4.0."
+    ),
+    checkpoint_label="PANORAMA pancreatic cancer, ducts and vessels",
+    channel_label="Contrast-enhanced abdominal CT (HU)",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net PANORAMA",

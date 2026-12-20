@@ -9,6 +9,9 @@ _model = HubModel(
     "Dataset081_MouseTumorCT",
     "CT",
     (("tumor", "mouse tumor"),),
+    asset_note="Preclinical mouse tumor segmentation on micro-CT. Weights use CC BY 4.0.",
+    checkpoint_label="MouseTumorCT preclinical micro-CT",
+    channel_label="Preclinical micro-CT (HU)",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__,

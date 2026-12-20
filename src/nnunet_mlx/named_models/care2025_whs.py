@@ -17,6 +17,11 @@ _model = HubModel(
         ("Ascending Aorta (AO)", "ascending aorta"),
         ("Pulmonary Artery (PA)", "pulmonary artery"),
     ),
+    asset_note=(
+        "Seven whole-heart structures (LV, RV, LA, RA, myocardium, aorta, PA) on CT or MRI. "
+        "Weights use CC BY-NC-ND 4.0."
+    ),
+    channel_label="Cardiac CT (HU) or MRI",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__,

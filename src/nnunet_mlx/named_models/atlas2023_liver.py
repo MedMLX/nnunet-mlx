@@ -7,6 +7,9 @@ from nnunet_mlx.named_models._hub import HubModel
 _model = HubModel(
     "nnunet-atlas2023-liver", "Dataset097_atlas_bourgogne", "T1w",
     (("liver", "liver"), ("tumour", "liver tumor")),
+    asset_note="Weights use CC BY-NC-SA 4.0.",
+    checkpoint_label="ATLAS 2023 liver and tumor",
+    channel_label="Contrast-enhanced T1-weighted liver MRI",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net ATLAS 2023 liver MRI",
