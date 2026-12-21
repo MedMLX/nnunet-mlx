@@ -16,7 +16,7 @@ Train and run nnU-Net models for 3D medical image segmentation.
 
 <sub>Liver CT from [AMOS22](https://zenodo.org/records/7262581) and brain MRI from the [Medical Segmentation Decathlon](http://medicaldecathlon.com/). Image shared under CC BY-SA 4.0.</sub>
 
-[Model guide](https://medmlx.org/models/nnunet-mlx/) · [Liver model weights](https://huggingface.co/MedMLX/nnunet-liver-mlx) · [Original model](https://github.com/MIC-DKFZ/nnUNet)
+[Model guide](https://medmlx.org/models/nnunet-mlx/) · [Get started with MedMLX](https://medmlx.org/get-started/) · [Liver model weights](https://huggingface.co/MedMLX/nnunet-liver-mlx) · [Original model](https://github.com/MIC-DKFZ/nnUNet)
 
 </div>
 
