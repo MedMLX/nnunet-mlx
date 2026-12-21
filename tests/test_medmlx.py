@@ -499,6 +499,37 @@ def test_host_restoration_policy_avoids_full_device_logits(
 
 
 @pytest.mark.metal
+def test_inline_folder_run_ignores_the_payload_budget_and_defaults_to_host_memory(
+    case: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A case that fits in memory is never rejected for exceeding the budget."""
+    import shutil
+
+    from nnunet_mlx.errors import ContractError
+    from nnunet_mlx.prediction import pipeline
+
+    folder, source = case
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    shutil.copyfile(source, inputs / "a_0000.nii.gz")
+    predictor = ModelFolderPredictor(
+        load_model_bundle(folder, configuration="3d_fullres", folds=(0,))
+    )
+    budgets: list[int] = []
+    default = pipeline.default_inflight_bytes
+    monkeypatch.setattr(pipeline, "default_inflight_bytes",
+                        lambda: budgets.append(default()) or budgets[-1])
+    predictor.predict_folder(inputs, tmp_path / "default", overwrite=False)
+    assert budgets == [default()]
+    tiny = predictor.predict_folder(inputs, tmp_path / "tiny", overwrite=False,
+                                    max_inflight_bytes=1)
+    assert [item.identifier for item in tiny.predictions] == ["a"]
+    with pytest.raises(ContractError, match="exceeds max-inflight-bytes"):
+        predictor.predict_folder(inputs, tmp_path / "workers", overwrite=False,
+                                 preprocessing_processes=1, max_inflight_bytes=4)
+
+
+@pytest.mark.metal
 @pytest.mark.parametrize("save_probabilities", [False, True])
 @pytest.mark.parametrize("preprocessing_processes", [0, 2])
 def test_folder_workers_allow_cases_that_fit_the_total_budget(

@@ -436,7 +436,7 @@ The full-case label maps of 0.6.4 and this change are identical in all
 ## Host resampling
 
 SciPy resamples large float16 and float32 volumes one channel at a time. For linear
-and cubic interpolation, up to eight threads write disjoint slabs on the half-pixel
+and cubic interpolation, one thread per CPU writes disjoint slabs on the half-pixel
 grid. Linear interpolation reads only the source planes that bracket each slab.
 Cubic interpolation computes spline coefficients once across the full channel so slab
 boundaries do not affect the result. Float16 logits retain their original rounding
@@ -857,8 +857,11 @@ HF_HUB_OFFLINE=1 medmlx run siam-v4 image_path=head_t1.nii.gz output_dir=out_all
 Label-only inference checks restoration geometry and resampling policy before
 allocating complete device logits. Unsupported policies take the host path with
 bounded device slabs. Host restoration uses one level of resize parallelism, with
-concurrency limited by estimated working sets. `--max-inflight-bytes` controls
-prepared and queued payloads; oversized preparations drain the queue and run alone,
+concurrency limited by estimated working sets against a quarter of physical
+memory; thread counts follow the CPU count (`NNUNET_MLX_RESIZE_THREADS` overrides). `--max-inflight-bytes` controls
+prepared and queued payloads (default: a quarter of physical memory; an
+explicit value is rejected only for a case above the whole budget when
+preprocessing workers run, and inline runs never reject on size); oversized preparations drain the queue and run alone,
 and oversized exports write inline. Active preprocessing/restoration scratch is
 additional to that payload budget.
 

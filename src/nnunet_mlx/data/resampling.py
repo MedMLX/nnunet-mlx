@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
@@ -16,6 +15,7 @@ import numpy.typing as npt
 
 from nnunet_mlx.contracts import parse_number
 from nnunet_mlx.errors import ContractError
+from nnunet_mlx.host import resize_memory_bytes, resize_thread_limit
 from nnunet_mlx.plans import ResamplingContract, SegmentationTieBreak
 
 if TYPE_CHECKING:
@@ -29,10 +29,11 @@ type HostArray = npt.NDArray[np.generic]
 ANISOTROPY_THRESHOLD = 3.0
 # SciPy's spline zoom releases the GIL, so independent channels and slices resize
 # in parallel threads with unchanged results. Whole-volume channels run
-# concurrently only while their float64 working sets fit this budget; larger
-# volumes stay sequential so peak memory matches one channel at a time.
-_PARALLEL_RESIZE_BYTES = 4 << 30
-_RESIZE_THREADS = min(8, os.cpu_count() or 1)
+# concurrently only while their float64 working sets fit the host-derived
+# resize budget (a quarter of RAM); thread counts follow the CPU count or
+# NNUNET_MLX_RESIZE_THREADS (all CPUs: 18 threads resampled 512x512x800 1.5x faster
+# than 8 on an 18-core M5 Max, bit-identical, perfkit);
+# larger volumes stay sequential so peak memory matches one channel at a time.
 # Three float64 coordinate arrays take 6 MiB per worker at this slab size.
 _SPLINE_SLAB_VOXELS = 1 << 18
 _SPLINE_PREFILTER_PAD = 12
@@ -46,8 +47,8 @@ def resize_worker_count(count: int, working_set_bytes: int, *, retained_bytes: i
     remaining resize budget per job. One job still runs when a single resize is
     larger than the budget; the budget limits concurrency rather than case size.
     """
-    available = max(0, _PARALLEL_RESIZE_BYTES - retained_bytes)
-    return max(1, min(count, _RESIZE_THREADS, available // max(1, working_set_bytes)))
+    available = max(0, resize_memory_bytes() - retained_bytes)
+    return max(1, min(count, resize_thread_limit(), available // max(1, working_set_bytes)))
 
 
 def compute_new_shape(
@@ -155,7 +156,7 @@ def resample_probabilities_or_data(
         result = _resample_separate_z(values, target_shape, axis=axis, contract=contract,
                                       dtype=output_dtype, label_data=False)
     elif (contract.order in (1, 3) and values.dtype == np.dtype(output_dtype)
-          and target_shape[0] > slab_depth and _RESIZE_THREADS > 1):
+          and target_shape[0] > slab_depth and resize_thread_limit() > 1):
         result = np.empty((len(values), *target_shape), dtype=np.float32)
         channels = values.astype(output_dtype, copy=False)
         for channel, destination in zip(channels, result, strict=True):
@@ -227,13 +228,13 @@ def _resize_volume_slabs(
             dest[:] = sampled.astype(np.float16)
 
     count = (output.shape[0] + slab_depth - 1) // slab_depth
-    workers = _RESIZE_THREADS
+    workers = resize_thread_limit()
     if order == 3 and count >= 16:
         # Cubic sampling scales beyond the filter pool on large scans. Bound
         # the extra coordinate grids and optional float64 output per worker.
         slab_bytes = slab_depth * prod(output.shape[1:]) * (32 if half else 24)
-        available = _PARALLEL_RESIZE_BYTES - source.nbytes - output.nbytes
-        workers = max(1, min(16, os.cpu_count() or 1, available // slab_bytes))
+        available = resize_memory_bytes() - source.nbytes - output.nbytes
+        workers = max(1, min(resize_thread_limit(), available // slab_bytes))
     _run_indexed(resize_slab, count, workers)
 
 
@@ -276,7 +277,7 @@ def _sample_cubic_strips(
     magnitude = max(abs(float(source.min())), abs(float(source.max())))
     radius = 128 * np.finfo(np.float64).eps * magnitude
 
-    threads = min(12, os.cpu_count() or 1)
+    threads = resize_thread_limit()
     rows = (len(y) + threads - 1) // threads
     depth = min(len(z), 32)
 
@@ -296,7 +297,7 @@ def _sample_cubic_strips(
         else:
             depth //= 2
     # Reserve copies for transposes and for a direct check of every output voxel.
-    available = _PARALLEL_RESIZE_BYTES - source.nbytes - output.nbytes
+    available = resize_memory_bytes() - source.nbytes - output.nbytes
     workers = max(1, min(threads, available // (128 * block_size())))
 
     def project(

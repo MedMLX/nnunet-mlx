@@ -21,6 +21,7 @@ import numpy as np
 from nnunet_mlx.contracts import parse_integer, parse_string
 from nnunet_mlx.data.cases import RawInputCase, discover_input_cases, matches_file_ending
 from nnunet_mlx.errors import ContractError
+from nnunet_mlx.host import default_inflight_bytes
 from nnunet_mlx.model.folder import ModelBundle
 from nnunet_mlx.prediction.export import (
     ExportedFiles,
@@ -486,7 +487,7 @@ class ModelFolderPredictor:
         part_id: int = 0,
         preprocessing_processes: int = 0,
         export_processes: int = 0,
-        max_inflight_bytes: int = 2 * 1024**3,
+        max_inflight_bytes: int | None = None,
     ) -> FolderPredictionResult:
         """Discover and predict one deterministic partition of a raw-data folder.
 
@@ -497,7 +498,11 @@ class ModelFolderPredictor:
         exclusive with ``overwrite``. File matching uses size and modification time,
         not contents. ``preprocessing_processes`` and
         ``export_processes`` set spawned CPU workers (0 runs inline), and
-        ``max_inflight_bytes`` bounds the prepared and queued payloads shared by them.
+        ``max_inflight_bytes`` bounds the prepared and queued payloads shared by them;
+        the default is a quarter of physical memory. A case larger than a worker's share
+        runs alone after the queues drain, and is rejected only when it exceeds the
+        whole budget while workers are enabled. Inline runs (no preprocessing workers)
+        never reject a case on size.
         """
 
         if overwrite and continue_existing:
@@ -505,7 +510,9 @@ class ModelFolderPredictor:
         _validate_prediction_partition(part_id=part_id, num_parts=num_parts)
         _validate_process_count(preprocessing_processes, name="preprocessing processes")
         _validate_process_count(export_processes, name="export processes")
-        if parse_integer(max_inflight_bytes, name="max-inflight-bytes") < 1:
+        if max_inflight_bytes is None:
+            max_inflight_bytes = default_inflight_bytes()
+        elif parse_integer(max_inflight_bytes, name="max-inflight-bytes") < 1:
             raise ContractError("max-inflight-bytes must be positive")
         cases = discover_input_cases(input_folder, self.bundle.file_ending)
         selected = cases[part_id::num_parts]
@@ -628,6 +635,9 @@ class ModelFolderPredictor:
         allowance = max_inflight_bytes // (preparation_slots + export_slots)
         if allowance < 1:
             raise ContractError("max-inflight-bytes is too small for the requested workers")
+        # Inline preparation is resident regardless of the budget, so only worker
+        # runs have a whole-budget limit to enforce.
+        case_limit = max_inflight_bytes if preprocessing_processes > 0 else None
         predictions: list[CasePredictionResult] = []
         pending_exports: deque[
             tuple[_PredictionCasePlan, tuple[int, ...], Future[ExportedFiles]]
@@ -675,7 +685,7 @@ class ModelFolderPredictor:
                 inference, properties, shape, _ = self._predict_per_fold_logits(
                     plan.case.image_files,
                     plan.previous_stage_file,
-                    max_output_bytes=max_inflight_bytes,
+                    max_output_bytes=case_limit,
                 )
                 restore_and_export(plan, inference, properties, shape)
                 del inference
@@ -688,14 +698,14 @@ class ModelFolderPredictor:
                 if size > allowance:
                     # Inline input is already resident. Worker notices carry no input data.
                     finish_exports()
-                    if size > max_inflight_bytes:
+                    if case_limit is not None and size > case_limit:
                         raise ContractError(
                             "preprocessed case exceeds max-inflight-bytes; "
                             "increase the total budget"
                         )
                 if isinstance(prepared, _DeferredPreparation):
                     prepared = self._prepare_input(plan.case.image_files, plan.previous_stage_file,
-                                                   max_output_bytes=max_inflight_bytes)
+                                                   max_output_bytes=case_limit)
                 inference, _ = infer_prediction(
                     self.predictor, prepared.data, prepared.properties, self.bundle.plans,
                     self.bundle.semantics, host_logits=save_probabilities,

@@ -127,9 +127,10 @@ def predict_command(
     num_parts: Annotated[int, typer.Option("-num_parts", min=1)] = 1,
     part_id: Annotated[int, typer.Option("-part_id", min=0)] = 0,
     max_inflight_bytes: Annotated[
-        int, typer.Option("--max-inflight-bytes", min=1,
-                          help="Memory budget for prepared and queued case payloads, in bytes.")
-    ] = 2 * 1024**3,
+        int | None, typer.Option("--max-inflight-bytes", min=1,
+                          help=("Memory budget for prepared and queued case payloads, in bytes; "
+                          "default a quarter of physical memory."))
+    ] = None,
     json_output: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
     """Predict a folder from a trained nnU-Net model, taking nnUNetv2_predict's options.
