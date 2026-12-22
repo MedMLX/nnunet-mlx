@@ -9,7 +9,7 @@ if TYPE_CHECKING:
     from torch.nn import Module as TorchModule
 
 import itertools
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from importlib import import_module
 from pathlib import Path
 
@@ -29,7 +29,6 @@ from nnunet_reference.oracle.metrics import (
     FloatArray,
     ForwardParityResult,
     array_metrics,
-    exact_array_parity,
     measure_forward_parity,
     nested_tuple,
 )
@@ -38,136 +37,6 @@ from nnunet_reference.oracle.network import (
     converted_candidate,
     real_image_input,
 )
-
-
-def run_prediction_restoration_parity(
-    plans_payload: Mapping[str, object],
-    dataset_json: Mapping[str, object],
-) -> ContractParityResult:
-    """Compare restoration on one fixed synthetic 3-D two-class logit array.
-
-    Probabilities use a 1e-6 allclose gate; labels and dtype are checked exactly.
-    Plans and dataset metadata are supplied by the caller.
-    """
-
-    from nnunet_mlx.plans import PlansContract
-    from nnunet_mlx.prediction.export import restore_prediction
-
-    export_module = import_module("nnunetv2.inference.export_prediction")
-    plans_module = import_module("nnunetv2.utilities.plans_handling.plans_handler")
-    source_plans = plans_module.PlansManager(dict(plans_payload))
-    source_configuration = source_plans.get_configuration("3d_fullres")
-    source_labels = source_plans.get_label_manager(dict(dataset_json))
-    properties = restoration_properties()
-    logits = np.random.default_rng(103).normal(size=(2, 3, 4, 5)).astype(np.float32)
-    expected_segmentation, expected_probabilities = (
-        export_module.convert_predicted_logits_to_segmentation_with_correct_shape(
-            logits,
-            source_plans,
-            source_configuration,
-            source_labels,
-            dict(properties),
-            return_probabilities=True,
-        )
-    )
-    candidate_plans = PlansContract.from_payload(plans_payload, configuration="3d_fullres")
-    semantics = parse_dataset_label_semantics(dataset_json)
-    actual = restore_prediction(
-        logits,
-        properties,
-        candidate_plans,
-        semantics,
-        return_probabilities=True,
-    )
-    if actual.probabilities is None:
-        raise AssertionError("candidate probability restoration returned no probabilities")
-    return ContractParityResult(
-        arrays=(
-            array_metrics(
-                np.asarray(expected_probabilities, dtype=np.float32),
-                actual.probabilities,
-                name="restored_probabilities",
-                rtol=1e-6,
-                atol=1e-6,
-            ),
-        ),
-        exact=(
-            exact_array_parity(
-                name="restored_segmentation",
-                expected=np.asarray(expected_segmentation, dtype=np.uint16),
-                actual=actual.segmentation,
-            ),
-        ),
-    )
-
-
-def run_head_conversion_parity(*, seed: int = 25) -> ContractParityResult:
-    """Compare head activation and label conversion with the pinned LabelManager."""
-
-    torch = import_module("torch")
-    label_handling = import_module("nnunetv2.utilities.label_handling.label_handling")
-    from nnunet_mlx.prediction.inference import (
-        logits_to_probabilities,
-        probabilities_to_segmentation,
-    )
-
-    rng = np.random.default_rng(seed)
-    class_logits = rng.normal(size=(3, 5, 6, 7)).astype(np.float32)
-    region_logits = rng.normal(size=(2, 5, 6, 7)).astype(np.float32)
-    class_manager = label_handling.LabelManager({"background": 0, "class_1": 1, "class_2": 2}, None)
-    region_manager = label_handling.LabelManager(
-        {"background": 0, "region_1": (0, 1), "region_2": (0, 2)}, [1, 2]
-    )
-    expected_class_probabilities = np.asarray(
-        class_manager.apply_inference_nonlin(torch.from_numpy(class_logits))
-    )
-    expected_region_probabilities = np.asarray(
-        region_manager.apply_inference_nonlin(torch.from_numpy(region_logits))
-    )
-    expected_class_segmentation = np.asarray(
-        class_manager.convert_logits_to_segmentation(torch.from_numpy(class_logits))
-    )
-    expected_region_segmentation = np.asarray(
-        region_manager.convert_logits_to_segmentation(torch.from_numpy(region_logits))
-    )
-    actual_class_probabilities = logits_to_probabilities(class_logits, has_regions=False)
-    actual_region_probabilities = logits_to_probabilities(region_logits, has_regions=True)
-    actual_class_segmentation = probabilities_to_segmentation(
-        actual_class_probabilities, regions_class_order=None
-    )
-    actual_region_segmentation = probabilities_to_segmentation(
-        actual_region_probabilities, regions_class_order=(1, 2)
-    )
-    return ContractParityResult(
-        arrays=(
-            array_metrics(
-                expected_class_probabilities.astype(np.float32),
-                actual_class_probabilities,
-                name="class_head_probabilities",
-                rtol=1e-6,
-                atol=1e-6,
-            ),
-            array_metrics(
-                expected_region_probabilities.astype(np.float32),
-                actual_region_probabilities,
-                name="region_head_probabilities",
-                rtol=1e-6,
-                atol=1e-6,
-            ),
-        ),
-        exact=(
-            ExactParityResult(
-                name="class_head_segmentation",
-                expected=nested_tuple(expected_class_segmentation),
-                actual=nested_tuple(actual_class_segmentation),
-            ),
-            ExactParityResult(
-                name="region_head_segmentation",
-                expected=nested_tuple(expected_region_segmentation),
-                actual=nested_tuple(actual_region_segmentation),
-            ),
-        ),
-    )
 
 
 def run_sliding_window_parity(

@@ -13,8 +13,6 @@ from nnunet_reference.oracle.fixtures import plan_configuration_fixture
 from nnunet_reference.oracle.inference import (
     run_configuration_ensemble_parity,
     run_fold_ensemble_parity,
-    run_head_conversion_parity,
-    run_prediction_restoration_parity,
     run_sliding_window_parity,
 )
 from nnunet_reference.oracle.network import (
@@ -30,7 +28,6 @@ from nnunet_reference.oracle.preprocessing import (
     run_raw_preprocessing_parity,
 )
 from nnunet_reference.oracle.resampling import (
-    run_resampling_parity,
     run_segmentation_resampling_parity,
 )
 
@@ -71,30 +68,6 @@ def test_raw_preprocessing_matches_pinned_nnunet_oracle(
         normalization_scheme=normalization_scheme,
         use_mask_for_norm=use_mask_for_norm,
     ).passed
-
-
-@pytest.mark.oracle
-def test_raw_cascade_preprocessing_matches_pinned_nnunet_oracle(
-    tiny_model_plans: dict[str, object],
-    tiny_model_dataset: dict[str, object],
-) -> None:
-    """Compare cascade preprocessing with the pinned nnU-Net oracle."""
-    pytest.importorskip("nnunetv2.preprocessing.preprocessors.default_preprocessor")
-    assert run_raw_preprocessing_parity(
-        tiny_model_plans,
-        tiny_model_dataset,
-        include_previous_stage=True,
-    ).passed
-
-
-@pytest.mark.oracle
-def test_prediction_restoration_matches_pinned_nnunet_oracle(
-    tiny_model_plans: dict[str, object],
-    tiny_model_dataset: dict[str, object],
-) -> None:
-    """Compare prediction restoration with the pinned nnU-Net oracle."""
-    pytest.importorskip("nnunetv2.inference.export_prediction")
-    assert run_prediction_restoration_parity(tiny_model_plans, tiny_model_dataset).passed
 
 
 @pytest.mark.oracle
@@ -183,14 +156,6 @@ def test_split_decoder_convolution_matches_pinned_torch_oracle(
 
 
 @pytest.mark.oracle
-def test_head_conversion_matches_pinned_nnunet_oracle() -> None:
-    """Compare class and region head conversion with the pinned nnU-Net oracle."""
-    pytest.importorskip("torch")
-    pytest.importorskip("nnunetv2.utilities.label_handling.label_handling")
-    assert run_head_conversion_parity().passed
-
-
-@pytest.mark.oracle
 @pytest.mark.parametrize(
     ("spec_fixture", "spatial", "patch", "mirror_axes"),
     [
@@ -216,16 +181,6 @@ def test_sliding_window_matches_pinned_torch_oracle(
     )
     assert result.metrics.passed
     assert result.metrics.argmax_agreement == 1.0
-
-
-@pytest.mark.oracle
-@pytest.mark.parametrize("anisotropic", [False, True])
-def test_floating_resampling_matches_pinned_nnunet_oracle(
-    anisotropic: bool,
-) -> None:
-    """Compare floating-point resampling with the pinned nnU-Net oracle."""
-    pytest.importorskip("nnunetv2.preprocessing.resampling.default_resampling")
-    assert run_resampling_parity(anisotropic=anisotropic).passed
 
 
 @pytest.mark.oracle

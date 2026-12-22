@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -20,6 +21,7 @@ def test_preflight_reports_missing_packages_without_site_packages(tmp_path: Path
     shutil.copyfile(Path(__file__).resolve().parents[2] / "scripts/preflight.py", script)
     completed = subprocess.run(
         [sys.executable, "-S", str(script)], capture_output=True, text=True, timeout=10,
+        env={**os.environ, "MEDMLX_TEST_DATA_DIR": str(tmp_path / "empty")},
     )
     assert completed.returncode == 1, completed.stderr
     assert completed.stdout, completed.stderr

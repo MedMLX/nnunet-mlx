@@ -272,7 +272,6 @@ def main() -> None:
     if dataset.get("file_ending") not in (".nii", ".nii.gz"):
         raise ContractError("reference recording supports NIfTI models")
     identity: dict[str, object] = {
-        "schema_version": "nnunet-mlx.cpu-reference.v1",
         "model": str(model),
         "plans": read_json_object(model / "plans.json"),
         "dataset": dataset,

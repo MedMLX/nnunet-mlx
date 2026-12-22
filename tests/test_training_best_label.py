@@ -109,10 +109,7 @@ def test_cli_best_label_selects_class_without_changing_mean_default(
     assert _selected_epoch(run, "checkpoint_final") == 5
     settings = parse_mapping(read_json_object(run / "training.json")["settings"], name="settings")
     assert settings["focus_label"] == 1
-    if choice is None:
-        assert "best_label" not in settings
-    else:
-        assert settings["best_label"] == choice
+    assert settings["best_label"] == choice
 
 
 @pytest.mark.metal

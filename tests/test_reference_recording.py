@@ -74,16 +74,18 @@ def test_reference_resume_matches_uncached_upstream(
                 stopped.wait()
     assert list(resumed.glob("fold_0-tile_*.npy")), "".join(initial_output)
     assert not (resumed / "fold_0.npy").exists()
-    recovered = subprocess.run(
-        [*command, "--work", str(resumed)], capture_output=True, text=True, timeout=120,
-    )
+    # The resumed and uncached runs share only read-only inputs.
+    with subprocess.Popen(
+        [*command, "--work", str(fresh), "--cache-folds-only"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+    ) as uncached:
+        recovered = subprocess.run(
+            [*command, "--work", str(resumed)], capture_output=True, text=True, timeout=120,
+        )
+        _, uncached_errors = uncached.communicate(timeout=120)
     assert recovered.returncode == 0, recovered.stdout + recovered.stderr
     assert '"cache_hit": true' in recovered.stdout
-    uncached = subprocess.run(
-        [*command, "--work", str(fresh), "--cache-folds-only"],
-        capture_output=True, text=True, timeout=120,
-    )
-    assert uncached.returncode == 0, uncached.stdout + uncached.stderr
+    assert uncached.returncode == 0, uncached_errors
     for name in ("logits.npy", "fold_0.npy", "fold_1.npy"):
         np.testing.assert_array_equal(np.load(resumed / name), np.load(fresh / name))
     for name in ("label-mask.nii.gz", "probability-mask.nii.gz"):

@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 if TYPE_CHECKING:
     from torch.nn import Module as TorchModule
 
+from functools import cache
 from importlib import import_module
 
 import numpy as np
@@ -34,6 +35,12 @@ from nnunet_reference.real_cases import resolve_test_asset
 
 def real_image_input(shape: tuple[int, ...], channels: int) -> FloatArray:
     """Read a normalized CT or X-ray crop in channel-first network order."""
+    return np.broadcast_to(_real_image(shape), (channels, *shape)).copy()
+
+
+@cache
+def _real_image(shape: tuple[int, ...]) -> FloatArray:
+    """Decompress the source image once per crop."""
     if len(shape) == 3:
         path = resolve_test_asset("MEDMLX_TEST_CT", "hcc_063_ct.nii.gz")
         nibabel = import_module("nibabel")
@@ -53,7 +60,7 @@ def real_image_input(shape: tuple[int, ...], channels: int) -> FloatArray:
         raise ValueError(f"Expected 2D or 3D image shape, got {shape}")
     if image.shape != shape:
         raise ValueError(f"real-image crop {image.shape} does not match {shape}")
-    return np.broadcast_to(image, (channels, *shape)).copy()
+    return np.asarray(image, dtype=np.float32)
 
 
 def build_torch_plain_conv_unet(spec: PlainConvUNetSpec, *, seed: int) -> TorchModule:

@@ -4,11 +4,9 @@ from __future__ import annotations
 
 import json
 import pickle
-import platform
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from importlib.metadata import PackageNotFoundError, version
 from itertools import product
 from math import prod
 from pathlib import Path
@@ -20,7 +18,6 @@ import numpy.typing as npt
 from medmlx_core.timing import measure_stage
 from medmlx_core.volume_workspace import VolumeWorkspace
 
-from nnunet_mlx import __version__
 from nnunet_mlx.contracts import parse_mapping, parse_number
 from nnunet_mlx.data.labels import LabelSemantics, parse_dataset_label_semantics
 from nnunet_mlx.data.resampling import resample_probabilities_or_data
@@ -62,7 +59,6 @@ type FloatArray = npt.NDArray[np.float32]
 
 # Bump only when prediction, export, or continuation equivalence changes.
 PREDICTION_CONTRACT_VERSION = 6
-COMPLETION_RECEIPT_SCHEMA_VERSION = 3
 _PROBABILITY_CHUNK_BYTES = 16 * 1024 * 1024
 _ENSEMBLE_SLAB_BYTES = 256 << 20
 
@@ -697,9 +693,7 @@ def publish_prediction(
         with staged.properties.open("wb") as handle:
             pickle.dump(properties, handle)
     receipt = {
-        "schema_version": COMPLETION_RECEIPT_SCHEMA_VERSION,
         "prediction_contract_version": PREDICTION_CONTRACT_VERSION,
-        "execution_provenance": _execution_provenance(),
         "identity": canonical_prediction_identity(completion_identity or {}),
         "outputs": {target.name: file_signature(source) for source, target in pairs},
     }
@@ -772,11 +766,8 @@ def prediction_is_complete(
             return False
         receipt = cast(dict[str, object], receipt)
         return (
-            type(receipt.get("schema_version")) is int
-            and receipt.get("schema_version") == COMPLETION_RECEIPT_SCHEMA_VERSION
-            and type(receipt.get("prediction_contract_version")) is int
+            type(receipt.get("prediction_contract_version")) is int
             and receipt.get("prediction_contract_version") == PREDICTION_CONTRACT_VERSION
-            and isinstance(receipt.get("execution_provenance"), dict)
             and receipt.get("identity") == canonical_prediction_identity(identity)
             and receipt.get("outputs") == {path.name: file_signature(path) for path in files.paths}
         )
@@ -788,22 +779,6 @@ def file_signature(path: Path) -> list[int]:
     """Return ``[size_bytes, mtime_ns]``; a change detector, not a content digest."""
     metadata = path.stat()
     return [metadata.st_size, metadata.st_mtime_ns]
-
-
-def _execution_provenance() -> dict[str, str | None]:
-    """Record versions, with null MLX metadata for host-only export environments.
-
-    This descriptive metadata does not invalidate semantically equivalent predictions.
-    """
-    try:
-        mlx_version = version("mlx")
-    except PackageNotFoundError:
-        mlx_version = None
-    return {
-        "package_version": __version__,
-        "mlx_distribution_version": mlx_version,
-        "python_version": platform.python_version(),
-    }
 
 
 def _validate_staged_prediction(

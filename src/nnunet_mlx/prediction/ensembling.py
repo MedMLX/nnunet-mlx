@@ -19,7 +19,6 @@ from nnunet_mlx.contracts import parse_mapping
 from nnunet_mlx.data.labels import LabelSemantics, parse_dataset_label_semantics
 from nnunet_mlx.errors import ContractError
 from nnunet_mlx.prediction.export import (
-    COMPLETION_RECEIPT_SCHEMA_VERSION,
     PREDICTION_CONTRACT_VERSION,
     ExportedFiles,
     RestoredPrediction,
@@ -389,10 +388,7 @@ def _validate_probability_receipt(
     if not isinstance(receipt, dict):
         raise ContractError(f"probability receipt is not an object: {receipt_path}")
     verified = cast(dict[str, object], receipt)
-    if (
-        verified.get("schema_version") != COMPLETION_RECEIPT_SCHEMA_VERSION
-        or verified.get("prediction_contract_version") != PREDICTION_CONTRACT_VERSION
-    ):
+    if verified.get("prediction_contract_version") != PREDICTION_CONTRACT_VERSION:
         raise ContractError(
             f"probability receipt was written by a different contract version; "
             f"re-run prediction: {receipt_path}"

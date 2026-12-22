@@ -27,8 +27,6 @@ from nnunet_mlx.storage.filesystem import write_new_directory
 if TYPE_CHECKING:
     from mlx.nn import Module
 
-SCHEMA_VERSION = "nnunet-mlx.checkpoint.v2"
-INFERENCE_SCHEMA_VERSION = "nnunet-mlx.inference-checkpoint.v2"
 SOURCE_NNUNET_VERSION = "v2.8.1"
 _PAYLOAD_FILES = ("weights.safetensors", "optimizer.safetensors", "rng.safetensors")
 _INFERENCE_PAYLOAD_FILES = ("weights.safetensors",)
@@ -80,7 +78,6 @@ class InferenceCheckpointState:
     def to_payload(self) -> dict[str, object]:
         """Serialize inference identity, source version and inference metadata."""
         return {
-            "schema_version": INFERENCE_SCHEMA_VERSION,
             "source_nnunet_version": _source_version(self.identity),
             "identity": asdict(self.identity),
             "current_epoch": self.current_epoch,
@@ -91,12 +88,8 @@ class InferenceCheckpointState:
 
     @classmethod
     def from_payload(cls, payload: object) -> InferenceCheckpointState:
-        """Parse a JSON payload, rejecting other schema versions or source nnU-Net versions."""
+        """Parse a JSON payload, rejecting other source nnU-Net versions."""
         root = _mapping(payload, name="inference checkpoint state")
-        if root.get("schema_version") != INFERENCE_SCHEMA_VERSION:
-            raise ContractError(
-                f"unsupported inference checkpoint schema {root.get('schema_version')!r}"
-            )
         identity = _checkpoint_identity(root.get("identity"))
         if root.get("source_nnunet_version") != _source_version(identity):
             raise ContractError("inference checkpoint source nnU-Net version does not match")
@@ -139,7 +132,7 @@ def load_inference_checkpoint(
 ) -> InferenceCheckpointState:
     """Validate checkpoint structure and metadata, then load its weights strictly.
 
-    The file set and schema are checked before calling ``validate_state``, if supplied.
+    The file set and metadata are checked before calling ``validate_state``, if supplied.
     Weights are loaded only after that validator succeeds and must be finite.
     This does not authenticate files or compare their contents to a digest.
     """
@@ -156,11 +149,10 @@ def read_inference_checkpoint_state(directory: str | Path) -> InferenceCheckpoin
     """Check the checkpoint metadata and file set without loading model weights."""
     source = Path(directory)
     payload = _read_checkpoint_payload(source)
-    schema = payload.get("schema_version")
-    if schema == SCHEMA_VERSION:
+    if "optimizer_config" in payload:
+        # Full checkpoints also hold optimizer and RNG state. Only pretrained
+        # identity, epoch and mirroring metadata are consumed.
         _verify_file_set(source, _PAYLOAD_FILES)
-        # Existing native checkpoints retain their original file-set contract.
-        # Only pretrained identity, epoch and mirroring metadata are consumed.
         if payload.get("source_nnunet_version") != SOURCE_NNUNET_VERSION:
             raise ContractError("checkpoint source nnU-Net version does not match")
         return InferenceCheckpointState(
@@ -172,10 +164,8 @@ def read_inference_checkpoint_state(directory: str | Path) -> InferenceCheckpoin
             ),
             dropped_source_keys=("best_ema", "optimizer_config", "schedule_config"),
         )
-    if schema == INFERENCE_SCHEMA_VERSION:
-        _verify_file_set(source, _INFERENCE_PAYLOAD_FILES)
-        return InferenceCheckpointState.from_payload(payload)
-    raise ContractError(f"unsupported inference checkpoint schema {schema!r}")
+    _verify_file_set(source, _INFERENCE_PAYLOAD_FILES)
+    return InferenceCheckpointState.from_payload(payload)
 
 
 def _write_inference_checkpoint(

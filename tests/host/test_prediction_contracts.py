@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import pickle
 from collections.abc import Callable, Mapping
@@ -131,37 +132,6 @@ def test_siam_rejects_output_aliases_without_changing_input(
         assert source.read_bytes() == before
 
 
-def test_host_export_without_mlx_distribution_records_absent_version(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Host-only publication records ``None`` for MLX version when MLX is not installed."""
-    import json
-    from importlib import metadata
-
-    from nnunet_mlx.prediction.export import prediction_is_complete
-
-    installed = metadata.distribution
-
-    def without_mlx(package: str) -> metadata.Distribution:
-        if package == "mlx":
-            raise metadata.PackageNotFoundError(package)
-        return installed(package)
-
-    monkeypatch.setattr(metadata, "distribution", without_mlx)
-    labels = np.arange(24, dtype=np.uint16).reshape(2, 3, 4) % 3
-    output = tmp_path / "case"
-    files = export_prediction(
-        RestoredPrediction(labels, None),
-        {"spacing": (1, 1, 1), "nibabel_stuff": {"original_affine": np.eye(4)}},
-        output, file_ending=".nii.gz", image_reader_writer="NibabelIO", overwrite=False,
-    )
-    assert prediction_is_complete(output, files, {})
-    receipt = json.loads(output.with_suffix(".complete.json").read_text())
-    assert receipt["execution_provenance"]["mlx_distribution_version"] is None
-    nibabel = import_module("nibabel")
-    np.testing.assert_array_equal(nibabel.load(files.segmentation).dataobj, labels.T)
-
-
 @pytest.mark.parametrize(("identity", "invalid"), [
     ({"labels": {"background": 0, "vessel": 1, "ignore": 2}}, 2),
     ({"labels": {"background": 0, "organ": [1, 2, 3], "lesion": 3},
@@ -210,18 +180,16 @@ def test_completion_check_tolerates_output_removed_during_validation(
     assert not export.prediction_is_complete(prefix, files, {})
 
 
-@pytest.mark.parametrize(("size", "column"), [(3, 1), (4, 2), (6, 5), (9, 8)])
-def test_cascade_normalization_preserves_foreground_and_caller_array(
-    size: int, column: int,
-) -> None:
+def test_cascade_normalization_preserves_foreground_and_caller_array() -> None:
     """Normalize over crop labels >= 0, including foreground outside image support."""
+    size, column = 4, 2
     plans = PlansContract.from_payload(raw_inference_fixture()[0], configuration="3d_fullres")
     plans = replace(plans, transpose_forward=(0, 1, 2), transpose_backward=(0, 1, 2),
                     configuration=replace(
         plans.configuration, normalization_schemes=("ZScoreNormalization",),
         use_mask_for_norm=(True,),
     ))
-    outside = (0, 0, 0, min(column, size - 1))
+    outside = (0, 0, 0, column)
     image = np.arange(size**3, dtype=np.float32).reshape(1, size, size, size)
     image[outside] = 0
     previous = np.ones(image.shape, dtype=np.int32)
@@ -241,16 +209,14 @@ def test_cascade_normalization_preserves_foreground_and_caller_array(
 
 
 @pytest.mark.parametrize(
-    ("padded", "masked", "strided", "connected"),
+    ("shape", "order", "padded", "masked", "strided", "connected"),
     [
-        (False, False, False, False),
-        (True, True, True, True),
-        (True, False, True, False),
-        (False, True, False, True),
+        ((3, 4, 5), (0, 1, 2), False, False, False, False),
+        ((5, 3, 6), (1, 2, 0), True, True, True, True),
+        ((3, 4, 5), (2, 0, 1), True, False, True, False),
+        ((5, 3, 6), (2, 1, 0), False, True, False, True),
     ],
 )
-@pytest.mark.parametrize("shape", [(3, 4, 5), (5, 3, 6)])
-@pytest.mark.parametrize("order", [(0, 1, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0)])
 def test_raw_normalization_preserves_crop_and_input_ownership(
     shape: tuple[int, int, int], order: tuple[int, int, int], padded: bool, masked: bool,
     strided: bool, connected: bool,
@@ -334,18 +300,17 @@ def test_cascade_admits_uint64_labels_only_within_int32_range(
 
 
 @pytest.mark.parametrize("spec_name", ["plain", "residual"])
-@pytest.mark.parametrize("kernel", (2, 4, 8))
-@given(slope=st.one_of(st.floats(-2.0, -0.01), st.floats(1.01, 3.0)))
 def test_unqualified_topologies_are_rejected(
     tiny_spec: PlainConvUNetSpec, tiny_residual_spec: ResidualEncoderUNetSpec,
-    spec_name: str, kernel: int, slope: float,
+    spec_name: str,
 ) -> None:
     """Reject settings whose fused/padded implementation differs from upstream."""
     spec = tiny_spec if spec_name == "plain" else tiny_residual_spec
     with pytest.raises(ContractError, match="positive odd convolution kernels"):
-        replace(spec, kernel_sizes=((kernel, 3, 3), *spec.kernel_sizes[1:]))
-    with pytest.raises(ContractError, match="negative_slope"):
-        replace(spec, leaky_slope=slope)
+        replace(spec, kernel_sizes=((2, 3, 3), *spec.kernel_sizes[1:]))
+    for slope in (-0.01, 1.01):
+        with pytest.raises(ContractError, match="negative_slope"):
+            replace(spec, leaky_slope=slope)
 
 
 def test_unknown_spline_option_is_rejected() -> None:
@@ -360,11 +325,10 @@ def test_unknown_spline_option_is_rejected() -> None:
 
 
 @pytest.mark.parametrize("axis", (0, 1, 2))
-@pytest.mark.parametrize("spacing", (0.5, 1.0, 2.0))
-def test_ensemble_rejects_different_probability_orientations(axis: int, spacing: float) -> None:
+def test_ensemble_rejects_different_probability_orientations(axis: int) -> None:
     """Reject different reader grids even when the contributing images have one affine."""
     with TemporaryDirectory() as directory:
-        _check_ensemble_reader_geometry(Path(directory), axis, spacing)
+        _check_ensemble_reader_geometry(Path(directory), axis, 2.0)
 
 
 def _check_ensemble_reader_geometry(tmp_path: Path, axis: int, spacing: float) -> None:
@@ -993,3 +957,36 @@ def test_checked_case_publishes_only_after_validation(
         runner.predict_checked_case(source, prefix, generation, FallbackAdapter(), overwrite=True)
     assert calls == 4 and [path.read_bytes() for path in paths] == before
     assert not list(tmp_path.glob(".mask.*"))
+
+
+def test_checkpoint_metadata_loads_with_and_without_older_fields(tmp_path: Path) -> None:
+    """Published checkpoints carry a schema tag; older full ones also hold optimizer state."""
+    from nnunet_mlx.storage.checkpoint import (
+        CheckpointIdentity,
+        InferenceCheckpointState,
+        read_inference_checkpoint_state,
+    )
+
+    state = InferenceCheckpointState(
+        CheckpointIdentity("nnUNetTrainer", "3d_fullres", 0), 7, 3, (0, 2), ("source_key",),
+    )
+    payload = state.to_payload()
+    for name in ("weights.safetensors", "state.json"):
+        (tmp_path / name).write_text(json.dumps(payload), encoding="utf-8")
+    assert read_inference_checkpoint_state(tmp_path) == state
+    payload["schema_version"] = "nnunet-mlx.inference-checkpoint.v2"
+    (tmp_path / "state.json").write_text(json.dumps(payload), encoding="utf-8")
+    assert read_inference_checkpoint_state(tmp_path) == state
+
+    for name in ("optimizer.safetensors", "rng.safetensors"):
+        (tmp_path / name).touch()
+    with pytest.raises(ContractError, match="file set mismatch"):
+        read_inference_checkpoint_state(tmp_path)
+
+    del payload["dropped_source_keys"]
+    payload |= {"schema_version": "nnunet-mlx.checkpoint.v2", "optimizer_config": {}}
+    (tmp_path / "state.json").write_text(json.dumps(payload), encoding="utf-8")
+    full = read_inference_checkpoint_state(tmp_path)
+    assert full.identity == state.identity
+    assert full.current_epoch == 7
+    assert full.inference_allowed_mirroring_axes == (0, 2)

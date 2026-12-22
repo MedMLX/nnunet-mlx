@@ -265,7 +265,7 @@ def test_model_apply_postprocessing_subprocess_matches_pinned_nnunet_oracle(
 
 
 @pytest.mark.host
-@pytest.mark.parametrize("args", [(), ("model",), ("runtime",)])
+@pytest.mark.parametrize("args", [(), ("model",)])
 def test_cli_no_args_help_emits_no_json_error(args: tuple[str, ...]) -> None:
     """Invoking the CLI or a command group with no args shows usage without JSON errors."""
     result = _run_cli(*args)

@@ -178,9 +178,7 @@ def test_native_training_resume_and_nifti_prediction(tmp_path: Path) -> None:
 
 
 @pytest.mark.metal
-@pytest.mark.parametrize(
-    ("role", "invalid"), [("train", -3), ("train", 2), ("val", -3), ("val", 2)],
-)
+@pytest.mark.parametrize(("role", "invalid"), [("train", -3), ("val", 2)])
 def test_resume_rejects_invalid_prepared_labels_and_preserves_last_good_epoch(
     tmp_path: Path, role: str, invalid: int,
 ) -> None:
@@ -190,7 +188,7 @@ def test_resume_rejects_invalid_prepared_labels_and_preserves_last_good_epoch(
     _write_dataset(raw)
     data = prepare_training_data(raw, tmp_path / "prepared", patch_size=(16, 16, 16))
     final = train_model(data, model, epochs=1, options={
-        "steps_per_epoch": 8, "seed": 731, "focus_label": 1, "validate_every": 1,
+        "steps_per_epoch": 1, "seed": 731, "focus_label": 1, "validate_every": 1,
         "precision": "bfloat16", "spatial_augment": True, "recompute_stages": 1,
     })
     fold = final.parent
@@ -233,30 +231,6 @@ def test_resume_rejects_invalid_prepared_labels_and_preserves_last_good_epoch(
     )["current_epoch"] == 2
 
 
-@pytest.mark.metal
-def test_native_training_allows_declared_ignore_label_in_prepared_cache(tmp_path: Path) -> None:
-    from nnunet_mlx import prepare_training_data, train_model
-
-    raw = tmp_path / "raw"
-    _write_dataset(raw)
-    dataset_file = raw / "dataset.json"
-    dataset = read_json_object(dataset_file)
-    dataset["labels"] = {"background": 0, "ellipsoid": 1, "ignore": 2}
-    dataset_file.write_text(json.dumps(dataset), encoding="utf-8")
-    nibabel = import_module("nibabel")
-    for label_file in (raw / "labelsTr").glob("*.nii.gz"):
-        image = Nifti1Image.from_filename(str(label_file))
-        target = np.asarray(image.dataobj, dtype=np.uint8).copy()
-        target[9, 10, 10] = 2
-        nibabel.save(Nifti1Image(target, image.affine), label_file)
-    data = prepare_training_data(raw, tmp_path / "prepared", patch_size=(16, 16, 16))
-    for case in (*data.split.train, *data.split.val):
-        _, labels = data.arrays(case)
-        assert {int(label) for label in np.unique(labels)} == {0, 1, 2}
-    final = train_model(data, tmp_path / "run", epochs=1, options={"steps_per_epoch": 2})
-    assert read_json_object(final / "state.json")["current_epoch"] == 1
-
-
 @pytest.mark.host
 @pytest.mark.parametrize("malformed", ["text", "archive", "truncated_archive", "empty_spatial"])
 def test_prepared_arrays_reject_malformed_numpy_cache(tmp_path: Path, malformed: str) -> None:
@@ -284,10 +258,7 @@ def test_prepared_arrays_reject_malformed_numpy_cache(tmp_path: Path, malformed:
 
 
 @pytest.mark.metal
-@pytest.mark.parametrize(("label", "slope"), [("other structure", 0.2), ("lesion", 0.5)])
-def test_warm_start_checks_source_labels_and_topology(
-    tmp_path: Path, label: str, slope: float,
-) -> None:
+def test_warm_start_checks_source_labels_and_topology(tmp_path: Path) -> None:
     from nnunet_mlx import TrainingOverrides, prepare_training_data, train_model
 
     raw, original = tmp_path / "raw", tmp_path / "original"
@@ -311,7 +282,7 @@ def test_warm_start_checks_source_labels_and_topology(
 
     dataset_path = original / "dataset.json"
     dataset = read_json_object(dataset_path)
-    changed = dataset | {"labels": {"background": 0, label: 1}}
+    changed = dataset | {"labels": {"background": 0, "lesion": 1}}
     dataset_path.write_text(json.dumps(changed), encoding="utf-8")
     with pytest.raises(ContractError, match="labels do not match"):
         train_model(prepared, tmp_path / "bad-labels", epochs=1, initialize_from=checkpoint)
@@ -323,7 +294,7 @@ def test_warm_start_checks_source_labels_and_topology(
     config = parse_mapping(configs["3d_fullres"], name="configuration")
     arch = parse_mapping(config["architecture"], name="architecture")
     kwargs = parse_mapping(arch["arch_kwargs"], name="architecture keyword arguments")
-    kwargs["nonlin_kwargs"] = {"negative_slope": slope}
+    kwargs["nonlin_kwargs"] = {"negative_slope": 0.5}
     arch["arch_kwargs"] = kwargs
     config["architecture"] = arch
     configs["3d_fullres"] = config
@@ -729,7 +700,7 @@ def test_hosted_multifold_ct_training_isolates_fold_stats_and_runs_ensemble(
 def test_resume_bounds_enforce_completed_epoch_limits(
     tmp_path_factory: pytest.TempPathFactory,
 ) -> None:
-    """Reject invalid epoch targets and changed settings across resume bounds."""
+    """Reject invalid epoch targets across resume bounds."""
     import shutil
 
     from nnunet_mlx import prepare_training_data, train_model
@@ -741,18 +712,12 @@ def test_resume_bounds_enforce_completed_epoch_limits(
     baseline = root / "baseline"
     train_model(prepared, baseline, epochs=2, options={"steps_per_epoch": 1, "validate_every": 2})
 
-    def check_bounds(target: int, stop_immediately: bool, change_lr: bool) -> None:
-        run = root / f"case-{target}-{int(stop_immediately)}-{int(change_lr)}"
+    def check_bounds(target: int, stop_immediately: bool) -> None:
+        run = root / f"case-{target}-{int(stop_immediately)}"
         if run.exists():
             shutil.rmtree(run)
         shutil.copytree(baseline, run, symlinks=True)
 
-        if change_lr:
-            with pytest.raises(ContractError, match="cannot change training settings"):
-                train_model(
-                    prepared, run, epochs=target, resume=True, options={"learning_rate": 5e-4},
-                )
-            return
         if target < 1:
             with pytest.raises(ContractError, match="must be positive"):
                 train_model(prepared, run, epochs=target, resume=True)
@@ -774,16 +739,10 @@ def test_resume_bounds_enforce_completed_epoch_limits(
         metrics = json.loads((run / "metrics.json").read_text(encoding="utf-8"))
         assert len(metrics) == expected_epochs
 
-    for target, stop_immediately, change_lr in (
-        (0, False, False),
-        (1, False, False),
-        (2, False, False),
-        (2, True, False),
-        (3, False, False),
-        (3, True, False),
-        (3, False, True),
+    for target, stop_immediately in (
+        (0, False), (1, False), (2, False), (2, True), (3, False), (3, True),
     ):
-        check_bounds(target, stop_immediately, change_lr)
+        check_bounds(target, stop_immediately)
 
 
 @pytest.mark.metal

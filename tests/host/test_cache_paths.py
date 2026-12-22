@@ -118,7 +118,7 @@ def test_cache_refuses_source_overlap_before_writing(
 @pytest.mark.parametrize(
     "ownership",
     ["absent", "wrong_source", "marker_link", "marker_only", "manifest_invalid", "manifest_link",
-     "manifest_schema"],
+     "other_manifest"],
 )
 def test_conversion_leaves_unowned_target_untouched(
     tmp_path: Path, ownership: str, monkeypatch: pytest.MonkeyPatch,
@@ -134,9 +134,15 @@ def test_conversion_leaves_unowned_target_untouched(
     payload.write_bytes(b"user not a conversion")
     marker = existing / ".source"
     manifest = existing / "conversion.json"
-    schema = json.dumps({"schema_version": "nnunet-mlx.conversion.v1"})
+    fields = dict.fromkeys(
+        ("engine_version", "configuration", "source_profile", "architecture", "spatial_dims",
+         "folds"),
+    )
+    conversion = json.dumps(
+        fields | {"folds": [{"fold": 0, "source_checkpoint": checkpoint.name}]}
+    )
     if ownership in ("absent", "wrong_source", "marker_link"):
-        manifest.write_text(schema, encoding="utf-8")
+        manifest.write_text(conversion, encoding="utf-8")
     if ownership == "marker_link":
         external_marker = tmp_path / "source-marker.txt"
         external_marker.write_text(str(source) + "\n", encoding="utf-8")
@@ -147,11 +153,12 @@ def test_conversion_leaves_unowned_target_untouched(
         marker.write_text(str(source) + "\n", encoding="utf-8")
     if ownership == "manifest_invalid":
         manifest.write_text("{", encoding="utf-8")
-    if ownership == "manifest_schema":
-        manifest.write_text('{"schema_version":"unrelated-or-future-schema"}', encoding="utf-8")
+    if ownership == "other_manifest":
+        # Another tool's conversion.json may share every field name.
+        manifest.write_text(json.dumps(fields), encoding="utf-8")
     if ownership == "manifest_link":
         external_manifest = tmp_path / "conversion-manifest.json"
-        external_manifest.write_text(schema, encoding="utf-8")
+        external_manifest.write_text(conversion, encoding="utf-8")
         manifest.symlink_to(external_manifest)
 
     def no_delete(_path: Path) -> None:
@@ -197,7 +204,6 @@ def test_conversion_refresh_never_loses_old_cache(
         (destination / "dataset.json").write_text(json.dumps(tiny_model_dataset), encoding="utf-8")
         st = checkpoint.stat()
         (destination / "conversion.json").write_text(json.dumps({
-            "schema_version": "nnunet-mlx.conversion.v1",
             "conversion_contract_version": upstream.CONVERSION_CONTRACT_VERSION,
             "source_plans": tiny_model_plans, "source_dataset": tiny_model_dataset,
             "engine_version": "0.10.1", "configuration": "3d_fullres",
@@ -318,7 +324,6 @@ def _write_fake_conversion(
     (destination / "dataset.json").write_text(json.dumps(dataset), encoding="utf-8")
     st = source_checkpoint.stat()
     (destination / "conversion.json").write_text(json.dumps({
-        "schema_version": "nnunet-mlx.conversion.v1",
         "conversion_contract_version": upstream.CONVERSION_CONTRACT_VERSION,
         "source_plans": plans, "source_dataset": dataset,
         "engine_version": "0.12.0", "configuration": "3d_fullres",
@@ -478,7 +483,6 @@ def test_storage_filesystem_cases_and_labels_contracts(
     (conv_dir / "fold_0" / "checkpoint_final" / "state.json").write_text("{}", encoding="utf-8")
     (conv_dir / "plans.json").write_text(json.dumps(tiny_model_plans), encoding="utf-8")
     (conv_dir / "conversion.json").write_text(json.dumps({
-        "schema_version": "nnunet-mlx.conversion.v1",
         "engine_version": "0.12.0",
         "configuration": "3d_fullres",
         "source_profile": "nnunet-v2.8.1-default",

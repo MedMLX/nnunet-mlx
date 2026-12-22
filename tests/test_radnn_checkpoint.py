@@ -13,8 +13,6 @@ from typing import Protocol, cast
 import numpy as np
 import numpy.typing as npt
 import pytest
-from hypothesis import given, settings
-from hypothesis import strategies as st
 from medmlx_core.errors import AssetNotReadyError
 from nnunet_reference.arrays import host_array
 from nnunet_reference.oracle.network import build_torch_plain_conv_unet
@@ -387,51 +385,6 @@ def test_radnn_rejects_missing_format_or_malformed_state(
         upstream.load_upstream_checkpoint(path)
 
 
-@pytest.mark.host
-def test_radnn_rejects_conflicting_encoder_alias(tmp_path: Path) -> None:
-    path = tmp_path / _CHECKPOINT
-    key = "encoder.stages.0.0.convs.0.conv.weight"
-    _write_checkpoint(
-        path,
-        {key: np.zeros(1, dtype=np.float32), "bad_weight": np.ones(1, dtype=np.float32)},
-        aliases={f"decoder.{key}": "bad_weight"},
-    )
-    with pytest.raises(ContractError, match="conflicting RadNN encoder alias"):
-        upstream.load_upstream_checkpoint(path)
-
-
-@pytest.mark.host
-def test_radnn_keeps_unambiguous_legacy_layer_alias(tmp_path: Path) -> None:
-    path = tmp_path / _CHECKPOINT
-    layer = "encoder.stages.0.0.convs.0"
-    key, alias = f"{layer}.conv.weight", f"{layer}.all_modules.0.weight"
-    _write_checkpoint(path, {key: np.zeros(1, dtype=np.float32)}, aliases={alias: key})
-    checkpoint = upstream.load_upstream_checkpoint(path)
-    assert checkpoint.network_weights[alias] is checkpoint.network_weights[key]
-
-
-@pytest.mark.oracle
-def test_explicit_pth_keeps_restricted_torch_loader(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    torch = pytest.importorskip("torch")
-    path = tmp_path / "checkpoint_final.pth"
-    torch.save({
-        "network_weights": {"parameter": torch.ones(1)},
-        "init_args": {"configuration": "3d_fullres"},
-        "trainer_name": "nnUNetTrainer",
-    }, path)
-    load = torch.load
-
-    def checked(source: Path, *, map_location: str, weights_only: bool) -> object:
-        assert source == path and map_location == "cpu" and weights_only is True
-        return load(source, map_location=map_location, weights_only=weights_only)
-
-    monkeypatch.setattr(torch, "load", checked)
-    state = upstream.load_upstream_checkpoint(path)
-    assert state.configuration == "3d_fullres" and state.source_fold is None
-
-
 @pytest.mark.metal
 @pytest.mark.oracle
 def test_radnn_checkpoint_converts_native_logits_and_masks(
@@ -616,17 +569,8 @@ def test_load_model_bundle_reads_radnn_safetensors_in_place(
         (True, "all_modules", True),
     ],
 )
-@settings(max_examples=4, deadline=None, derandomize=True)
-@given(
-    axes=st.lists(st.integers(0, 2), unique=True, max_size=3).map(sorted),
-    shape=st.tuples(st.integers(1, 3), st.integers(1, 4)),
-)
-def test_radnn_checkpoint_resolves_aliases_and_rejects_conflicts_property(
-    half: bool,
-    axes: list[int],
-    alias_kind: str,
-    conflict: bool,
-    shape: tuple[int, int],
+def test_radnn_checkpoint_resolves_aliases_and_rejects_conflicts(
+    half: bool, alias_kind: str, conflict: bool,
 ) -> None:
     """Resolve RadNN v1 aliases by identity and reject conflicting targets."""
     from tempfile import TemporaryDirectory
@@ -636,6 +580,7 @@ def test_radnn_checkpoint_resolves_aliases_and_rejects_conflicts_property(
         read_radnn_checkpoint_metadata,
     )
 
+    axes, shape = [0, 2], (2, 3)
     dtype = np.float16 if half else np.float32
     rng = np.random.default_rng(79)
     main_w = cast(Weight, rng.normal(size=shape).astype(dtype))

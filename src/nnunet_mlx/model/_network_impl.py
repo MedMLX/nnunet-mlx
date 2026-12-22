@@ -108,7 +108,6 @@ class SpatialInstanceNorm(MlxModule):
             raise ValueError("instance-normalization epsilon must be positive")
         self.dims = dims
         self.eps = eps
-        self.use_differentiable_ops = False
         if affine:
             mx = _mx()
             self.weight = mx.ones((dims,))
@@ -156,7 +155,7 @@ class SpatialInstanceNorm(MlxModule):
     @property
     def differentiable(self) -> bool:
         """Select native operations with backward support during training."""
-        return self.use_differentiable_ops or self.training
+        return self.training
 
     def _differentiable_normalize(self, values: array) -> array:
         """Compute per-instance spatial statistics and the affine transform in float32."""

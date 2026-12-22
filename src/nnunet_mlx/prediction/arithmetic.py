@@ -232,7 +232,6 @@ class FusedOrderedConvNormAct(ConvNormAct):
             raise ContractError("ordered normalization input dtype or channels do not match")
         return instance_norm_activation(
             values, norm.weight, norm.bias, norm.eps, self._leaky_slope,
-            output_fma=norm.output_fma,
         )
 
 
@@ -316,13 +315,12 @@ class AffinePaddedPair(StackedConvs):
         packed = affine_activation_padded_from_statistics(
             values, average, inverse, first_norm.weight, first_norm.bias,
             first.negative_slope, second_conv.padding,
-            output_fma=first_norm.output_fma,
         )
         values = second_conv.from_packed(packed)
         second_norm = cast(OrderedInstanceNorm, second.norm)
         return instance_norm_activation(
             values, second_norm.weight, second_norm.bias, second_norm.eps,
-            second.negative_slope, output_fma=second_norm.output_fma,
+            second.negative_slope,
         )
 
 

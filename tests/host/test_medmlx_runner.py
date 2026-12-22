@@ -21,7 +21,6 @@ from nnunet_mlx.named_models import (
     liver,
     mrsegmentator,
     pancreas,
-    siam,
 )
 
 pytestmark = pytest.mark.host
@@ -51,9 +50,10 @@ CASES = [
     (runner, category, changes)
     for runner, specific in REJECTIONS.items()
     for category, changes in {
-        "bad-suffix": {"image": "case_0000.png"},
         **specific,
-        "existing-output": {"existing": True},
+        # Shared code checks these for one image path and for a channel mapping.
+        **({"bad-suffix": {"image": "case_0000.png"}, "existing-output": {"existing": True}}
+           if runner in {"liver", "brats"} else {}),
     }.items()
 ]
 
@@ -123,7 +123,6 @@ def test_runner_rejects_bad_requests(
     (pancreas.load_model, {"fold": -1}),
     (brats.load_model, {"fold": 5}),
     (mrsegmentator.load_model, {"fast": "false"}),
-    (siam.load_model, {"precision": "bf16"}),
 ])
 def test_cohort_checks_options_before_resolving_weights(
     load: Callable[..., object], options: dict[str, object], monkeypatch: pytest.MonkeyPatch,
@@ -132,7 +131,6 @@ def test_cohort_checks_options_before_resolving_weights(
         raise AssertionError("resolved weights before validating model options")
 
     module = import_module(load.__module__)
-    assert module.MODEL["cohort"] == f"{load.__module__}:{load.__name__}"
     monkeypatch.setattr(module, "model_folder", unexpected_resolution)
     with pytest.raises(InvalidInputError):
         load(**options)
@@ -146,24 +144,22 @@ RUNNER_CHANNELS: dict[str, tuple[str, ...]] = {
     "mrsegmentator": ("image",),
 }
 MISSING_MODALITY_CASES = [
-    (runner, missing, ending)
+    (runner, missing)
     for runner, channels in RUNNER_CHANNELS.items()
     for missing in range(len(channels))
-    for ending in (".nii.gz", ".nii")
 ]
 
 
 @pytest.mark.parametrize(
-    ("runner", "missing", "ending"),
+    ("runner", "missing"),
     MISSING_MODALITY_CASES,
-    ids=[f"{runner}-ch{missing}{ending}" for runner, missing, ending in MISSING_MODALITY_CASES],
+    ids=[f"{runner}-ch{missing}" for runner, missing in MISSING_MODALITY_CASES],
 )
 def test_missing_modality_fails_before_weight_resolution(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     runner: str,
     missing: int,
-    ending: str,
 ) -> None:
     """Reject a missing modality anywhere in channel order before resolving weights."""
     run = RUNNERS[runner]
@@ -175,7 +171,7 @@ def test_missing_modality_fails_before_weight_resolution(
 
     monkeypatch.setattr(import_module(run.__module__), "model_folder", resolve_weights)
     images = {
-        key: tmp_path / f"case_{number:04d}{ending}" for number, key in enumerate(channels)
+        key: tmp_path / f"case_{number:04d}.nii.gz" for number, key in enumerate(channels)
     }
     for number, path in enumerate(images.values()):
         if number != missing:

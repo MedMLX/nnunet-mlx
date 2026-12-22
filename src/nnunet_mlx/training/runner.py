@@ -40,7 +40,6 @@ if TYPE_CHECKING:
 
 type Precision = Literal["float32", "bfloat16"]
 
-_RUN_SCHEMA = "nnunet-mlx.training-run.v1"
 _CHECKPOINT = "training.safetensors"
 
 
@@ -207,16 +206,12 @@ def train_model(
             fold_folder.mkdir()
             write_training_json(folder / "plans.json", data.plans.raw)
             write_training_json(folder / "dataset.json", data.dataset)
-            recorded_settings = asdict(settings)
-            if settings.best_label is None:
-                recorded_settings.pop("best_label")
             write_training_json(
                 folder / "training.json",
                 {
-                    "schema": _RUN_SCHEMA,
                     "run_id": run_id,
                     "prepared_dataset": data.identifier,
-                    "settings": recorded_settings,
+                    "settings": asdict(settings),
                     "target_epochs": target,
                     "schedule_steps": schedule_steps,
                     "runtime": runtime.to_payload() | {"dtype": settings.precision},
@@ -416,7 +411,7 @@ def _resume_training(
 
     run_path = destination / "training.json"
     run = read_json_object(run_path)
-    if run.get("schema") != _RUN_SCHEMA or run.get("prepared_dataset") != data.identifier:
+    if run.get("prepared_dataset") != data.identifier:
         raise ContractError("resume requires the prepared dataset used to start this run")
     saved_dataset = read_json_object(destination / "dataset.json")
     if (
@@ -439,7 +434,7 @@ def _resume_training(
     )
     model, optimizer = _build(data, settings, schedule_steps=schedule_steps)
     fold = destination / f"fold_{data.fold}"
-    run_id = parse_string(run["run_id"], name="training run ID") if "run_id" in run else None
+    run_id = parse_string(run.get("run_id"), name="training run ID")
     history = load_training_state(
         fold / _CHECKPOINT, model, optimizer,
         run_id=run_id, steps_per_epoch=settings.steps_per_epoch,
@@ -472,7 +467,7 @@ def _run_epochs(
     history: History,
     progress: Callable[[Mapping[str, object]], None] | None,
     *,
-    run_id: str | None,
+    run_id: str,
     initialize: Callable[[Path], None] | None = None,
     stop_requested: Callable[[], bool] | None = None,
 ) -> Path:

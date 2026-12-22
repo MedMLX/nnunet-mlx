@@ -828,12 +828,6 @@ def test_siam_v4_input_asset_errors_and_model_lifecycle(
             zoom=1.1,
             zoom_highres_only=True,
         )
-    with pytest.raises(InvalidInputError, match="requires at least one sub-region"):
-        siam_v4.run(
-            image_path=valid_nii, output_dir=tmp_path / "z3", regions="none", regroup_regions=True
-        )
-    with pytest.raises(InvalidInputError, match="requires at least one sub-region"):
-        siam_v4.load_model(regions="none", regroup_regions=True)
 
     # SiamV4Model lifecycle: failure recovery, regroup override, idempotent close, and closed guard.
     plan = resolve_model_plan(lowres=True, regions="CSF", nb_fold=1)

@@ -17,6 +17,7 @@ from nnunet_reference.fixture_types import (
     RunnerRecording,
     UpstreamRecording,
 )
+from nnunet_reference.real_cases import recording_path
 
 from nnunet_mlx.model.topology import PlainConvUNetSpec, ResidualEncoderUNetSpec
 
@@ -64,23 +65,24 @@ def exfat_volume(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
 @pytest.fixture
 def controlled_runner_recording() -> UpstreamRecording:
     """Load tracked head-conversion and rounding operands without sourced images."""
-    return _load_recording("tests/fixtures/darwin-arm64/upstream_runner.npz")
+    return _load_recording(
+        Path(__file__).parent / "fixtures/darwin-arm64/upstream_runner.npz"
+    )
 
 
 @pytest.fixture
 def upstream_runner_recording() -> UpstreamRecording:
     """Load the provisioned image-dependent upstream reference."""
-    return _load_recording("work/real-reference/upstream_runner.npz")
+    return _load_recording(recording_path("upstream_runner.npz"))
 
 
-def _load_recording(relative_path: str) -> UpstreamRecording:
+def _load_recording(path: Path) -> UpstreamRecording:
     """Read a restricted NumPy recording with an actionable missing-asset error."""
     import numpy as np
 
-    path = Path(__file__).resolve().parents[1] / relative_path
     if not path.is_file():
         pytest.fail(
-            f"missing upstream recording: {relative_path}; "
+            f"missing upstream recording: {path}; "
             "run python scripts/preflight.py for preparation instructions"
         )
     with np.load(path, allow_pickle=False) as saved:

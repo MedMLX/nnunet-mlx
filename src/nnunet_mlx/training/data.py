@@ -39,7 +39,6 @@ type FloatArray = npt.NDArray[np.float32]
 type Labels = npt.NDArray[np.integer]
 type Batch = tuple[FloatArray, npt.NDArray[np.int32]]
 
-_DATA_SCHEMA = "nnunet-mlx.training-data.v1"
 _SAMPLE_LIMIT = 1024
 _FOREGROUND_HEADER_LIMIT = 10_000
 _FOREGROUND_ROW_BYTES = 3 * np.dtype(np.int32).itemsize
@@ -87,8 +86,6 @@ class PreparedDataset:
         """Open an existing prepared folder and parse its plans and split."""
         folder = Path(folder)
         metadata = read_json_object(folder / "prepared.json")
-        if metadata.get("schema") != _DATA_SCHEMA:
-            raise ContractError("unsupported prepared training dataset schema")
         dataset = read_json_object(folder / "dataset.json")
         raw_fold = metadata.get("fold")
         fold = "all" if raw_fold == "all" else parse_integer(raw_fold, name="fold")
@@ -264,7 +261,6 @@ def prepare_training_data(
         _write_json(
             folder / "prepared.json",
             {
-                "schema": _DATA_SCHEMA,
                 "id": uuid4().hex,
                 "fold": fold,
                 "split": {"train": split.train, "val": split.val},

@@ -94,7 +94,7 @@ constexpr uint CS = uint(DP) * HP * WP;
 constexpr int ROWS = B * OD * OH * OW;
 constexpr int CHUNKS = ((K + 31) / 32) * 4;
 constexpr int FULL_CHUNKS = K / 8;
-constexpr bool CACHE_OFFSETS = KT <= 64 && (8 % CB == 0);
+constexpr bool CACHE_OFFSETS = KT <= 64;
 uint lane = thread_index_in_simdgroup;
 uint sg = simdgroup_index_in_threadgroup;
 uint qid = lane / 4;
@@ -477,7 +477,7 @@ def _ordered_convolution(
     from nnunet_mlx.errors import ContractError
 
     batch, channels, dp, hp, wp = values.shape
-    block = min(channels, channel_block)
+    block = 1 if channels == 1 else channel_block
     if channel_block not in (1, 8) or channels % block:
         raise ContractError("ordered convolution requires complete channel blocks of 1 or 8")
     outputs, kd, kh, kw, _ = weight.shape

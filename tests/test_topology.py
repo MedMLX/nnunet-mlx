@@ -51,6 +51,7 @@ def test_forward_oracle_constructs_from_original_architecture_kwargs(
     )
     candidate = PlainConvUNet(spec)
     load_converted_state(candidate, convert_state_dict(source.state_dict()))
+    candidate.eval()
     values = real_image_input((8, 8, 8), 1)[None]
     with torch.no_grad():
         expected = source(torch.from_numpy(values)).numpy()

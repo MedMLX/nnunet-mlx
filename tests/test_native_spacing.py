@@ -72,15 +72,16 @@ def _case(
 
 @pytest.mark.oracle
 @pytest.mark.parametrize("configured,resolved,processed_shape", SPACING_CASES)
-@pytest.mark.parametrize("save_probabilities", [False, True])
 def test_native_spacing_matches_resolved_upstream_preprocessing_and_export(
     tmp_path: Path, tiny_model_plans: dict[str, object], tiny_model_dataset: dict[str, object],
     configured: tuple[float | None, ...], resolved: tuple[float, float, float],
-    processed_shape: tuple[int, int, int], save_probabilities: bool,
+    processed_shape: tuple[int, int, int],
 ) -> None:
     # The installed v2.8.1 oracle requires numeric spacing. Supplying independently
     # specified resolved values compares interpolation while testing our null resolution.
     """Match source preprocessing and export after resolving native spacing."""
+    # Label-only and probability restoration take separate paths; each sees all three spacings.
+    save_probabilities = len(configured) == 3
     source_payload = _payload(tiny_model_plans, resolved[-len(configured):])
     source_plans = import_module("nnunetv2.utilities.plans_handling.plans_handler").PlansManager(
         source_payload,

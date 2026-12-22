@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+from functools import cache
 from importlib import import_module
 from pathlib import Path
 
@@ -11,16 +12,22 @@ import numpy as np
 import numpy.typing as npt
 
 
+def asset_root() -> Path:
+    """Locate the shared test-data directory, which outlives individual checkouts."""
+    return Path(
+        os.environ.get("MEDMLX_TEST_DATA_DIR", str(Path.home() / ".cache/medmlx/test-data"))
+    )
+
+
+def recording_path(filename: str) -> Path:
+    """Locate an image-dependent upstream recording beside its source images."""
+    return asset_root() / "nnunet-mlx" / filename
+
+
 def resolve_test_asset(env_var: str, filename: str) -> Path:
     """Resolve an external qualification asset or skip under pytest when absent."""
     override = os.environ.get(env_var)
-    if override:
-        path = Path(override)
-    else:
-        root = Path(
-            os.environ.get("MEDMLX_TEST_DATA_DIR", str(Path.home() / ".cache/medmlx/test-data"))
-        )
-        path = root / filename
+    path = Path(override) if override else asset_root() / filename
     if not path.is_file():
         if "pytest" in sys.modules:
             import pytest
@@ -34,6 +41,15 @@ def liver_crop(
     shape: tuple[int, int, int],
 ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.int16]]:
     """Load aligned HCC-TACE contrast CT and liver annotations on one source grid."""
+    image, labels = _liver_crop(shape)
+    return image.copy(), labels.copy()
+
+
+@cache
+def _liver_crop(
+    shape: tuple[int, int, int],
+) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.int16]]:
+    """Decompress the CT and liver volumes once per crop."""
     nib = import_module("nibabel")
     ct = nib.load(resolve_test_asset("MEDMLX_TEST_CT", "hcc_063_ct.nii.gz"))
     liver = nib.load(resolve_test_asset("MEDMLX_TEST_LIVER", "hcc_063_liver.nii.gz"))
@@ -67,6 +83,12 @@ def tumor_crop(shape: tuple[int, int, int]) -> npt.NDArray[np.int16]:
 
 def anatomical_labels() -> npt.NDArray[np.int16]:
     """Map HCC-TACE liver and tumor masks and other CT tissue to distinct IDs."""
+    return _anatomical_labels().copy()
+
+
+@cache
+def _anatomical_labels() -> npt.NDArray[np.int16]:
+    """Decompress the CT and annotation volumes once."""
     nib = import_module("nibabel")
     ct = nib.load(resolve_test_asset("MEDMLX_TEST_CT", "hcc_063_ct.nii.gz"))
     liver = nib.load(resolve_test_asset("MEDMLX_TEST_LIVER", "hcc_063_liver.nii.gz"))

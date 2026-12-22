@@ -26,7 +26,7 @@ SPACING = (1.0, 1.0, 1.0)
 
 @pytest.mark.host
 @pytest.mark.parametrize("axis", [0, 1, 2])
-@pytest.mark.parametrize("slack", [0, 1, 2, 3, 8])
+@pytest.mark.parametrize("slack", [1, 2])
 def test_resize_checks_coordinate_count_independently_of_volume(axis: int, slack: int) -> None:
     """Admit a representable identity grid and check table length for the same resize target."""
     limit = np.iinfo(np.int32).max
@@ -106,9 +106,9 @@ def test_fused_restore_matches_materialized_reference_across_shapes(
 
 
 @pytest.mark.metal
-@pytest.mark.parametrize("heads", (2, 3, 33, 118))
-@pytest.mark.parametrize("half", (False, True))
-@pytest.mark.parametrize("depth", (1, 2, 3, 5))
+@pytest.mark.parametrize(
+    ("heads", "depth", "half"), [(2, 1, True), (3, 5, False), (33, 2, True), (118, 3, False)],
+)
 def test_same_grid_preserves_subnormals_and_first_ties(
     heads: int, depth: int, half: bool,
 ) -> None:
@@ -136,8 +136,9 @@ def test_same_grid_preserves_subnormals_and_first_ties(
 
 
 @pytest.mark.host
-@pytest.mark.parametrize("bits", (0x7c00, 0x7c01, 0x7e00, 0xfc00, 0xffff))
-@pytest.mark.parametrize("reverse", (False, True))
+@pytest.mark.parametrize(
+    ("bits", "reverse"), [(0x7c00, False), (0x7c01, True), (0xfc00, True), (0xffff, False)],
+)
 def test_fused_restore_rejects_nonfinite_half_scores(bits: int, reverse: bool) -> None:
     """Reject either sign of infinity and varied NaNs near the end of a large score grid."""
     words = np.zeros((2, 33, 65, 67), dtype=np.uint16)
@@ -186,8 +187,9 @@ def test_device_restoration_preserves_ties_between_shared_source_winners(
 
 
 @pytest.mark.metal
-@pytest.mark.parametrize("bits", (0x7c00, 0xfc00, 0x7c01, 0xfe00, 0xffff))
-@pytest.mark.parametrize("expanded", (False, True))
+@pytest.mark.parametrize(
+    ("bits", "expanded"), [(0x7c00, False), (0x7c01, True), (0xfc00, True), (0xffff, False)],
+)
 def test_device_restoration_declines_nonfinite_half_scores(bits: int, expanded: bool) -> None:
     """Reject infinities and NaNs before either half-precision device dispatch."""
     words = np.zeros((16, 2, 3, 4), dtype=np.uint16)
@@ -214,7 +216,6 @@ def test_device_restoration_retains_the_largest_uint16_label() -> None:
     [
         pytest.param((4, 5, 6), (7, 8, 9), (1, 3, 4), id="upsample-slabs"),
         pytest.param((7, 5, 6), (3, 4, 5), (2, 5, 7), id="downsample-slabs"),
-        pytest.param((4, 5, 6), (4, 5, 6), (2, 4), id="same-grid-bg-override"),
     ],
 )
 def test_streaming_device_restorer_matches_materialized_device_and_bg_override(
@@ -245,8 +246,6 @@ def test_streaming_device_restorer_matches_materialized_device_and_bg_override(
     expected_ref = _reference(expected_host, target_shape)
     assert np.array_equal(expected_full, expected_ref)
 
-    if source_shape == target_shape:
-        return
     restorer = StreamingDeviceRestorer(
         source_shape, target_shape, classes,
         round_to_half=dtype is np.float16,
@@ -258,6 +257,25 @@ def test_streaming_device_restorer_matches_materialized_device_and_bg_override(
         start = stop
     actual = restorer.finish()
     assert np.array_equal(actual, expected_full)
+
+
+@pytest.mark.metal
+@pytest.mark.parametrize("dtype", [np.float32, np.float16])
+def test_same_grid_device_restore_applies_the_background_override(
+    dtype: type[np.float16] | type[np.float32],
+) -> None:
+    """Replace background scores when no interpolation is needed."""
+    from nnunet_mlx.runtime import import_mlx
+
+    mx, _ = import_mlx()
+    shape = (4, 5, 6)
+    logits = np.random.default_rng(77).normal(size=(6, *shape)).astype(dtype)
+    logits[0, 0] = 10.0
+    actual = resample_device_logits_argmax(
+        mx.array(np.moveaxis(logits, 0, -1)), shape, SPACING, SPACING, CONTRACT,
+        background_override=-1e4,
+    )
+    np.testing.assert_array_equal(actual, np.argmax(logits[1:], axis=0) + 1)
 
 
 @pytest.mark.metal

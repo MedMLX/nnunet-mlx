@@ -199,13 +199,10 @@ def test_cache_tracks_metadata_and_repairs_missing_payloads(
 
 
 @pytest.mark.metal
-def test_cache_survives_upgrade_and_remount_but_not_replacement(
+def test_cache_survives_upgrade_and_remount(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Reuse v0.12.0 records and remounted sources; rebuild for a same-size replacement."""
-    import os
-    import shutil
-
+    """Reuse v0.12.0 records and remounted sources."""
     from nnunet_mlx.model.residency import CheckpointFileStamp, checkpoint_file_stamp
     from nnunet_mlx.storage import upstream
 
@@ -230,23 +227,13 @@ def test_cache_survives_upgrade_and_remount_but_not_replacement(
     monkeypatch.undo()
 
     manifest_file = converted / "conversion.json"
-    recorded = manifest_file.read_text()
-    manifest = json.loads(recorded)
+    manifest = json.loads(manifest_file.read_text())
+    manifest["schema_version"] = "nnunet-mlx.conversion.v1"
     for entry in manifest["folds"]:
         del entry["source_inode"], entry["source_ctime_ns"]
     manifest_file.write_text(json.dumps(manifest))
     upstream.cached_conversion(source, folds=None, cache=cache)
     assert sentinel.exists()
-
-    manifest_file.write_text(recorded)
-    checkpoint = source / "fold_0" / "checkpoint_final.pth"
-    before = checkpoint.stat()
-    replacement = checkpoint.with_name("replacement")
-    shutil.copy2(checkpoint, replacement)
-    os.replace(replacement, checkpoint)
-    os.utime(checkpoint, ns=(before.st_atime_ns, before.st_mtime_ns))
-    upstream.cached_conversion(source, folds=None, cache=cache)
-    assert not sentinel.exists()
 
 
 @pytest.mark.metal

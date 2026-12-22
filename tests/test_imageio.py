@@ -377,9 +377,9 @@ def test_segmentation_spacing_requires_a_value_per_axis() -> None:
 
 @pytest.mark.host
 @pytest.mark.parametrize("axis", (0, 1, 2))
-@pytest.mark.parametrize("spacing", (1, 2, 4))
-def test_training_modalities_require_matching_original_affines(axis: int, spacing: int) -> None:
+def test_training_modalities_require_matching_original_affines(axis: int) -> None:
     """Reject differing voxel grids even when canonicalization aligns their voxels."""
+    spacing = 2
     nibabel = import_module("nibabel")
     raw = np.arange(120, dtype=np.int16).reshape(4, 5, 6)
     affine = np.eye(4)
@@ -779,7 +779,8 @@ def test_sitk_fast_nifti_reader_rejects_nifti2_and_scales_form_mismatch() -> Non
         meter_path = root / "meter_mismatch.nii.gz"
         qf = np.diag([0.001, 0.001, 0.001, 1.0])
         sf = np.diag([0.001, 0.001, 0.001, 1.0])
-        sf[0, 3] = 5e-5  # 0.05 mm difference in meters
+        # Below the reader's 1e-6 tolerance in meters, but 5e-4 mm once scaled.
+        sf[0, 3] = 5e-7
         header = nibabel.Nifti1Header()
         header.set_xyzt_units("meter", "sec")
         header.set_qform(qf, code=1)

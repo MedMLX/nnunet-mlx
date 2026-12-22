@@ -49,8 +49,8 @@ from nnunet_mlx.storage.checkpoint import (
     save_inference_checkpoint,
 )
 from nnunet_mlx.storage.conversion import (
+    CONVERSION_FIELDS,
     CONVERSION_FILENAME,
-    CONVERSION_SCHEMA,
     read_conversion_manifest,
     require_path_component,
 )
@@ -363,7 +363,6 @@ def convert_trained_model(
                 "source_ctime_ns": stamp.ctime_ns,
             })
         manifest = {
-            "schema_version": CONVERSION_SCHEMA,
             "conversion_contract_version": CONVERSION_CONTRACT_VERSION,
             "source_plans": source_plans,
             "source_dataset": dataset_json,
@@ -603,7 +602,7 @@ def _require_disjoint_cache(
 
 
 def _owned_cache_manifest(target: Path, folder: Path) -> dict[str, object] | None:
-    """Recognize a source marker and schema without requiring all payloads to exist."""
+    """Recognize a source marker and recorded folds without requiring all payloads to exist."""
     marker = target / ".source"
     manifest = target / CONVERSION_FILENAME
     try:
@@ -617,7 +616,15 @@ def _owned_cache_manifest(target: Path, folder: Path) -> dict[str, object] | Non
         payload = read_json_object(manifest)
     except (ContractError, OSError, UnicodeError):
         return None
-    return payload if payload.get("schema_version") == CONVERSION_SCHEMA else None
+    folds = payload.get("folds")
+    # Only a cached conversion records which source checkpoint each fold came from.
+    if not payload.keys() >= CONVERSION_FIELDS or not isinstance(folds, list) or not folds:
+        return None
+    owned = all(
+        isinstance(fold, dict) and "source_checkpoint" in fold
+        for fold in cast(list[object], folds)
+    )
+    return payload if owned else None
 
 
 def _require_cache_ownership(target: Path, folder: Path) -> None:

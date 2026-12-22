@@ -341,27 +341,16 @@ def test_cardiac_stack_matches_independent_unfused_slices(slices: int, accumulat
     np.testing.assert_array_equal(
         actual.astype(np.float32).view(np.uint32), expected.view(np.uint32),
     )
-    # Training mode routes normalization through differentiable MLX ops (1-ULP FP16/FP32 shift).
-    model.train()
-    train_single = np.stack([
-        predict_logits(
-            model, plane, patch_size=(256, 256), num_classes=19, accumulation=accumulation,
-        ) for plane in np.moveaxis(data, 1, 0)
-    ], axis=1)
-    atol = 4e-3 if accumulation == "nnunet-fp16" else 2e-5
-    np.testing.assert_allclose(actual.astype(np.float32), train_single, rtol=1e-4, atol=atol)
 
 
 @pytest.mark.metal
-@pytest.mark.parametrize("stride", (512, 1024, 2048))
 @settings(max_examples=4, deadline=None, derandomize=True)
 @given(patch=st.tuples(st.integers(3, 6), st.integers(5, 12), st.integers(13, 23)))
-def test_fp16_window_releases_previous_tile_storage(
-    patch: tuple[int, int, int], stride: int,
-) -> None:
+def test_fp16_window_releases_previous_tile_storage(patch: tuple[int, int, int]) -> None:
     """After the weighted update, the next forward can reuse the prior tile's storage."""
     mx, _ = import_mlx()
     active: list[int] = []
+    stride = 1024
     shape = (1, patch[0] + 1, *patch[1:])
     backing_elements = prod(patch) * 2 * stride
 

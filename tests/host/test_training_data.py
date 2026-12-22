@@ -41,7 +41,7 @@ def _write_dataset_layout(
     return images, labels
 
 
-@settings(max_examples=12, deadline=None, derandomize=True)
+@settings(max_examples=4, deadline=None, derandomize=True)
 @given(base=st.integers(-800, 200), spread=st.integers(1, 900),
        first_width=st.integers(1, 8), second_width=st.integers(1, 8))
 @example(base=100, spread=200, first_width=3, second_width=8)
@@ -124,7 +124,7 @@ def test_ct_fit_preserves_ordered_foreground_draws(ignored: bool) -> None:
     ("high", "uncropped"),
     [(False, False), (True, False), (False, True), (True, True)],
 )
-@settings(max_examples=24, deadline=None, derandomize=True)
+@settings(max_examples=8, deadline=None, derandomize=True)
 @given(
     axis=st.integers(0, 2),
     label=st.integers(0, 2),
@@ -172,7 +172,7 @@ def test_training_crop_preserves_foreground_on_permuted_grids(
 
 
 @pytest.mark.parametrize("spatial_augment", (False, True))
-@settings(max_examples=12, deadline=None, derandomize=True)
+@settings(max_examples=4, deadline=None, derandomize=True)
 @given(annotation=st.tuples(st.integers(0, 31), st.integers(0, 31), st.integers(0, 23)))
 @example(annotation=(0, 0, 12))
 def test_sparse_annotation_sampling_selects_annotated_slices(

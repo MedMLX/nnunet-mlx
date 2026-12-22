@@ -212,7 +212,10 @@ def test_nonoverlapping_transpose_places_every_kernel_tap(
     has_bias: bool,
 ) -> None:
     """Compare both decoder layouts with an independent strided placement of each tap."""
-    from nnunet_mlx.model.network import NonOverlappingConvTranspose3d
+    from nnunet_mlx.model.network import (
+        NonOverlappingConvTranspose3d,
+        nonoverlapping_conv_transpose,
+    )
     from nnunet_mlx.prediction.arithmetic import NonOverlappingConvTranspose2d
 
     mx, nn = import_mlx()
@@ -241,29 +244,19 @@ def test_nonoverlapping_transpose_places_every_kernel_tap(
         placement = tuple(slice(offset, None, k) for offset, k in zip(tap, kernel, strict=True))
         expected[:, *placement, :] = data @ weight[:, *tap, :].T + bias
     np.testing.assert_array_equal(host_array(layer(mx.array(data))), expected, strict=True)
+    # Half precision represents these small integers exactly.
+    half = nonoverlapping_conv_transpose(
+        mx.array(data), mx.array(weight), mx.array(bias) if has_bias else None, compute_fp16=True,
+    )
+    np.testing.assert_array_equal(host_array(half), expected, strict=True)
 
 
 @pytest.mark.metal
-@pytest.mark.parametrize("compute_fp16", [False, True])
-def test_transpose_observes_updated_weights(compute_fp16: bool) -> None:
-    from nnunet_mlx.model.network import nonoverlapping_conv_transpose
-
-    mx, _ = import_mlx()
-    values = mx.ones((1, 1, 1, 1, 1))
-    weight = mx.ones((1, 2, 2, 2, 1))
-    for scale in (1, 3):
-        weight[:] = scale
-        actual = nonoverlapping_conv_transpose(values, weight, None, compute_fp16=compute_fp16)
-        np.testing.assert_array_equal(host_array(actual), np.full((1, 2, 2, 2, 1), scale))
-
-
-@pytest.mark.metal
-@pytest.mark.parametrize(("stride", "bottleneck"), [(2, False), (2, True), (3, False), (3, True)])
-@pytest.mark.parametrize("axis", [0, 1, 2])
-@pytest.mark.parametrize("width", [3, 4, 5, 6, 9, 10])
+@pytest.mark.parametrize(("training", "bottleneck"), [(False, False), (False, True), (True, True)])
+@pytest.mark.parametrize(("stride", "width", "axis"), [(2, 5, 0), (2, 6, 1), (3, 4, 2)])
 def test_residual_shortcut_requires_matching_window_grid(
     tiny_residual_spec: ResidualEncoderUNetSpec,
-    axis: int, width: int, stride: int, bottleneck: bool,
+    axis: int, width: int, stride: int, training: bool, bottleneck: bool,
 ) -> None:
     """A singleton pooled shortcut cannot stand in for two convolution output planes."""
     from nnunet_mlx.model.network import ResidualBlock
@@ -275,6 +268,7 @@ def test_residual_shortcut_requires_matching_window_grid(
         2, 4, kernel_size=(3, 3, 3), stride=steps, spec=tiny_residual_spec,
         bottleneck_channels=2 if bottleneck else None,
     )
+    layer.train(training)
     values = mx.ones((1, *spatial, 2), dtype=mx.float32)
     if width % stride:
         with pytest.raises(ContractError, match="shortcut must share a shape"):
@@ -287,17 +281,16 @@ def test_residual_shortcut_requires_matching_window_grid(
 
 
 @pytest.mark.metal
-@pytest.mark.parametrize("backing_stride", (512, 1024, 1536))
-@pytest.mark.parametrize("shape", [(8, 8, 8), (8, 12, 16), (12, 12, 12), (16, 16, 16)])
+@pytest.mark.parametrize("shape", [(8, 12, 16), (16, 16, 16)])
 def test_eval_residual_decoder_releases_consumed_skip_storage(
     tiny_residual_spec: ResidualEncoderUNetSpec,
     shape: tuple[int, int, int],
-    backing_stride: int,
 ) -> None:
     """A strided intermediate skip should release its backing before the final upsample."""
     from nnunet_mlx.model.network import ResidualEncoderUNet
 
     mx, _ = import_mlx()
+    backing_stride = 1024
     model = ResidualEncoderUNet(tiny_residual_spec)
     model.eval()
     values = mx.reshape(mx.arange(prod(shape), dtype=mx.float32), (1, *shape, 1)) / prod(shape)
@@ -335,6 +328,7 @@ def test_intermediate_residual_upsample_repeats_at_cads_shape(
     from nnunet_mlx.model.network import NonOverlappingConvTranspose3d, ResidualEncoderUNet
 
     model = ResidualEncoderUNet(spec)
+    model.eval()
     layer = cast(NonOverlappingConvTranspose3d, model["up0"])
     source = torch.nn.ConvTranspose3d(128, 64, kernel_size=2, stride=2).eval()
     torch.manual_seed(83)
@@ -383,10 +377,14 @@ def test_nax_3d_unet_matches_fallback_across_multichannel_stem_and_decoder(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Compare NAX fast-fp32 3D U-Net (2..4ch stem + 16-aligned decoder) with non-NAX fallback."""
+    from medmlx_core.nax_conv import nax_available
+
     from nnunet_mlx.model.network import PlainConvUNet
     from nnunet_mlx.model.topology import PlainConvUNetSpec
 
     mx, _ = import_mlx()
+    if not nax_available(mx):
+        pytest.skip("M5 NAX required")
     mx.random.seed(905)
     spec = PlainConvUNetSpec(
         input_channels=3,
@@ -613,51 +611,6 @@ def test_fused_residual_inference_kernels_match_unfused_bitwise(channels: int) -
     fused = host_array(model(patch), copy=True)
     # train() routes norms through differentiable MLX ops whose reduction differs slightly in ULP.
     np.testing.assert_allclose(fused, unfused, rtol=1e-5, atol=1e-5)
-
-
-@pytest.mark.metal
-def test_model_train_enables_differentiable_norms(tiny_spec: PlainConvUNetSpec) -> None:
-    """Calling train() enables differentiable instance normalization without separate setup."""
-    from mlx import core as mx
-    from mlx.nn import value_and_grad
-
-    from nnunet_mlx.model.network import PlainConvUNet, SpatialInstanceNorm
-
-    model = PlainConvUNet(tiny_spec)
-    model.eval()
-    norms = [mod for _, mod in model.named_modules() if isinstance(mod, SpatialInstanceNorm)]
-    assert norms and all(not norm.differentiable for norm in norms)
-    model.train()
-    assert all(norm.differentiable for norm in norms)
-    x = mx.ones((1, 8, 8, 8, tiny_spec.input_channels), dtype=mx.float32)
-
-    def objective(inp: mx.array) -> mx.array:
-        return mx.mean(model(inp) ** 2)
-
-    loss, _ = value_and_grad(model, objective)(x)
-    loss_host = host_array(loss)
-    assert np.all(np.isfinite(loss_host)) and np.all(loss_host >= 0.0)
-
-
-@pytest.mark.metal
-def test_configure_training_forward_preserves_eval_native_norms(
-    tiny_spec: PlainConvUNetSpec,
-) -> None:
-    """configure_training_forward must not permanently disable native eval Metal normalization."""
-    from nnunet_mlx.model.network import (
-        PlainConvUNet,
-        SpatialInstanceNorm,
-        configure_training_forward,
-    )
-
-    model = PlainConvUNet(tiny_spec)
-    configure_training_forward(model, recompute=True)
-    norms = [mod for _, mod in model.named_modules() if isinstance(mod, SpatialInstanceNorm)]
-    assert norms
-    model.train()
-    assert all(norm.differentiable for norm in norms)
-    model.eval()
-    assert all(not norm.differentiable for norm in norms)
 
 
 @pytest.mark.metal
@@ -916,52 +869,15 @@ def test_load_model_bundle_totalsegmentator_radnn_and_fold_plans(tmp_path: Path)
 
 
 @pytest.mark.host
-def test_runtime_dependency_hints_and_checkpoint_backed_tamper_rejection(
+def test_checkpoint_backed_fold_rejects_changed_or_missing_weights(
     tmp_path: Path,
 ) -> None:
-    """Reject missing MLX metadata, missing module hint, and tampered fold weights."""
-    import platform
-    import subprocess
-    import sys
-
+    """Reject fold weights that change before or during a load, or disappear."""
     from nnunet_mlx.model.residency import (
         CheckpointBackedFoldModel,
         FoldActivation,
         checkpoint_file_stamp,
     )
-
-    if (platform.system(), platform.machine()) == ("Darwin", "arm64"):
-        missing_pkg_script = (
-            "import importlib.metadata; "
-            "from nnunet_mlx.runtime import import_mlx; "
-            "importlib.metadata.version = lambda _name: (_ for _ in ()).throw("
-            "importlib.metadata.PackageNotFoundError('mlx')); "
-            "import_mlx()"
-        )
-        missing_pkg = subprocess.run(
-            [sys.executable, "-c", missing_pkg_script],
-            capture_output=True, text=True, check=False,
-        )
-        assert missing_pkg.returncode != 0
-        assert "ContractError" in missing_pkg.stderr
-        assert "install 'mlx>=0.32.5,<0.33'" in missing_pkg.stderr
-
-        missing_mod_script = (
-            "import builtins; "
-            "from nnunet_mlx.runtime import import_mlx; "
-            "real_import = builtins.__import__; "
-            "builtins.__import__ = lambda name, *args, **kwargs: (_ for _ in ()).throw("
-            "ModuleNotFoundError(name)) if name == 'mlx.nn' "
-            "else real_import(name, *args, **kwargs); "
-            "import_mlx()"
-        )
-        missing_mod = subprocess.run(
-            [sys.executable, "-c", missing_mod_script],
-            capture_output=True, text=True, check=False,
-        )
-        assert missing_mod.returncode != 0
-        assert "ContractError" in missing_mod.stderr
-        assert "install 'mlx>=0.32.5,<0.33'" in missing_mod.stderr
 
     class DummyResident:
         spec: None = None

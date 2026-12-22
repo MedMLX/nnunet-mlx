@@ -42,14 +42,10 @@ def test_sliding_window_covers_every_plane(
         assert all(0 <= right - left <= width for left, right in pairwise(starts))
 
 
-@pytest.mark.parametrize("invalid", (-8, -1, 0))
-@given(grid=_tile_grid())
-def test_sliding_window_rejects_nonpositive_patch_axes(
-    grid: tuple[tuple[int, ...], tuple[int, ...], float], invalid: int,
-) -> None:
-    image, patch, fraction = grid
+@pytest.mark.parametrize("invalid", (-1, 0))
+def test_sliding_window_rejects_nonpositive_patch_axes(invalid: int) -> None:
     with pytest.raises(ContractError, match="positive"):
-        compute_steps(image, (invalid, *patch[1:]), step_fraction=fraction)
+        compute_steps((16, 16), (invalid, 8), step_fraction=0.5)
 
 
 def test_sliding_window_rejects_unrepresentable_axis_schedule() -> None:

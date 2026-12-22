@@ -56,11 +56,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def main() -> None:
-    """Run source preprocessing, seeded folds and restoration, saving locally."""
+    """Run source preprocessing, seeded folds and restoration, saving to the test cache."""
     tests_dir = str(ROOT / "tests")
     if tests_dir not in sys.path:
         sys.path.insert(0, tests_dir)
     from nnunet_reference.oracle.network import real_image_input
+    from nnunet_reference.real_cases import recording_path
     from nnunet_reference.runner_network import build_network
 
     for package, pinned in (
@@ -103,9 +104,7 @@ def main() -> None:
         processed, _, properties = preprocessing.DefaultPreprocessor(verbose=False).run_case_npy(
             raw.copy(), None, dict(image_properties), plans, config, dataset
         )
-    arrays.update(image=image, affine=affine, raw_image=raw, preprocessed=processed)
-    metadata["image_properties"] = image_properties
-    metadata["preprocessed_properties"] = properties
+    arrays.update(image=image, affine=affine)
     metadata["runner"].pop("image_seed", None)
     metadata["runner"]["image_source"] = "HCC-TACE-Seg HCC_063 contrast CT"
     models = [build_network(runner, seed) for seed in runner["weight_seeds"]]
@@ -139,25 +138,21 @@ def main() -> None:
                 )
                 value = predictor.predict_sliding_window_return_logits(torch.from_numpy(processed))
                 folds.append(value)
-                if options["name"] == "default":
-                    arrays[f"fold_logits_{index}"] = value.numpy().copy()
             logits = folds[0].clone()
             for value in folds[1:]:
                 logits += value
             if len(folds) > 1:
                 logits /= len(folds)
             name = options["name"]
-            arrays[f"logits_{name}"] = logits.numpy()
-            segmentation, probabilities = (
+            segmentation, _ = (
                 export_module.convert_predicted_logits_to_segmentation_with_correct_shape(
                     logits, plans, config, labels, properties, return_probabilities=True
                 )
             )
             arrays[f"segmentation_{name}"] = segmentation.transpose(2, 1, 0)
-            arrays[f"probabilities_{name}"] = probabilities
             arrays[f"affine_{name}"] = affine
     arrays["metadata"] = np.asarray(json.dumps(metadata))
-    destination = ROOT / "work/real-reference/upstream_runner.npz"
+    destination = recording_path("upstream_runner.npz")
     destination.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(destination, **arrays)
 

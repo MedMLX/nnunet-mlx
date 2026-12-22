@@ -38,6 +38,7 @@ def main() -> None:
             raise ValueError(f"Expected {package} {pinned}, got {version(package)}")
     sys.path[:0] = [str(options.source), str(ROOT / "tests")]
     real_image_input = import_module("nnunet_reference.oracle.network").real_image_input
+    recording_path = import_module("nnunet_reference.real_cases").recording_path
     fixture_plans, _ = import_module("nnunet_reference.oracle.fixtures").raw_inference_fixture()
     resampler = import_module("nnunetv2.preprocessing.resampling.resample_torch")
     plans_module = import_module("nnunetv2.utilities.plans_handling.plans_handler")
@@ -99,7 +100,7 @@ def main() -> None:
         )
     metadata["image_source"] = "HCC-TACE-Seg HCC_063 contrast CT / 1024 HU"
     arrays["metadata"] = np.asarray(json.dumps(metadata))
-    destination = ROOT / "work/real-reference/torch_resampling.npz"
+    destination = recording_path("torch_resampling.npz")
     destination.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(destination, **arrays)
     print(f"Recorded {destination.name} from upstream {REVISION}")

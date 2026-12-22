@@ -32,14 +32,13 @@ def test_download_choices_match_installed_automatic_setup_declarations() -> None
     assert [choice.value for choice in download_command.DownloadModel] == sorted(expected)
 
 
-@pytest.mark.parametrize("model_id", ["nnunet-liver", "siam", "siam-v4"])
 def test_download_formats_json_and_path_outputs_from_weights_dir(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    model_id: str,
 ) -> None:
     """Forward the validated model ID to weights_dir and emit JSON or path output."""
+    model_id = "siam-v4"
     revision = "a" * 40
     folder = tmp_path / model_id
     folder.mkdir()
@@ -99,14 +98,13 @@ def test_download_translates_weights_dir_failures_to_cli_errors(
     assert payload["error"]["message"] == expected_message
 
 
-@pytest.mark.parametrize("model_id", ["mrsegmentator", "nnunet", "swin-unetr"])
 def test_download_rejects_manual_and_unknown_models_before_weights_dir(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    model_id: str,
 ) -> None:
     """Reject IDs outside DownloadModel before invoking weights_dir or touching cache."""
+    model_id = "mrsegmentator"
     cache = tmp_path / "cache"
     monkeypatch.setenv("MEDMLX_ASSET_CACHE", str(cache))
 

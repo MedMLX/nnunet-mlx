@@ -12,6 +12,7 @@ import numpy.typing as npt
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
+from nnunet_reference.real_cases import recording_path
 
 from nnunet_mlx.data.labels import parse_dataset_label_semantics
 from nnunet_mlx.data.preprocessing import preprocess_raw_case
@@ -51,8 +52,7 @@ with np.load(RECORDING, allow_pickle=False) as _saved:
 @pytest.fixture(scope="module")
 def recording() -> dict[str, NumericArray]:
     """Load the real-image recording produced by the selected upstream source."""
-    path = Path(__file__).resolve().parents[1] / "work/real-reference/torch_resampling.npz"
-    with np.load(path, allow_pickle=False) as saved:
+    with np.load(recording_path("torch_resampling.npz"), allow_pickle=False) as saved:
         return {name: saved[name] for name in saved.files if name != "metadata"}
 
 

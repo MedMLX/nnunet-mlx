@@ -78,11 +78,6 @@ class TorchNeuralApi(Protocol):
     InstanceNorm3d: type[torch.nn.InstanceNorm3d]
     LeakyReLU: type[torch.nn.LeakyReLU]
 
-    def Identity(self) -> ReferenceNetwork:
-        """Create the Torch identity module used for fold rounding."""
-        ...
-
-
 class TorchApi(Protocol):
     """Describe the ``torch`` namespace subset used to run the reference on CPU."""
 
@@ -93,9 +88,6 @@ class TorchApi(Protocol):
         ...
     def set_num_threads(self, count: int) -> None:
         """Set the Torch reference CPU thread count."""
-        ...
-    def use_deterministic_algorithms(self, mode: bool) -> None:
-        """Enable or disable deterministic Torch algorithms."""
         ...
     def from_numpy(self, data: HostArray) -> Tensor:
         """Create a Torch tensor from a NumPy array."""

@@ -1,5 +1,4 @@
 {
-  "schema_version": "nnunet-mlx.upstream-labels.v1",
   "reference": {
     "nnunetv2": {
       "version": "2.8.1",
