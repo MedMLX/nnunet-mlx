@@ -559,7 +559,7 @@ wheels = [
 [[package]]
 name = "medmlx-core"
 version = "0.3.10"
-source = { git = "https://github.com/MedMLX/medmlx.git?subdirectory=packages%2Fcore&rev=c70d99b60d73fdee70451c91059b44b02170cb02#c70d99b60d73fdee70451c91059b44b02170cb02" }
+source = { git = "https://github.com/MedMLX/medmlx.git?subdirectory=packages%2Fcore&rev=8432d13edfd154134b60619c7c6ec3488b26f691#8432d13edfd154134b60619c7c6ec3488b26f691" }
 dependencies = [
     { name = "httpx" },
     { name = "huggingface-hub" },
@@ -717,7 +717,7 @@ requires-dist = [
     { name = "huggingface-hub", specifier = ">=0.34,<2" },
     { name = "hypothesis", marker = "extra == 'dev'", specifier = ">=6,<7" },
     { name = "imagecodecs", specifier = ">=2025" },
-    { name = "medmlx-core", git = "https://github.com/MedMLX/medmlx.git?subdirectory=packages%2Fcore&rev=c70d99b60d73fdee70451c91059b44b02170cb02" },
+    { name = "medmlx-core", git = "https://github.com/MedMLX/medmlx.git?subdirectory=packages%2Fcore&rev=8432d13edfd154134b60619c7c6ec3488b26f691" },
     { name = "mlx", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'", specifier = ">=0.32.5,<0.33" },
     { name = "nibabel", specifier = ">=5.3,<6" },
     { name = "nnunetv2", marker = "extra == 'oracle'", specifier = "==2.8.1" },
