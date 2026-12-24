@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import json
+import math
+import struct
+import zipfile
+import zlib
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 
 import numpy as np
 import numpy.typing as npt
+from numpy.lib import format as npy_format
 
 from nnunet_mlx.contracts import parse_mapping
 from nnunet_mlx.data.labels import LabelSemantics, parse_dataset_label_semantics
 from nnunet_mlx.errors import ContractError
 from nnunet_mlx.prediction.export import (
-    COMPLETION_RECEIPT_SCHEMA_VERSION,
     PREDICTION_CONTRACT_VERSION,
     ExportedFiles,
     RestoredPrediction,
@@ -25,9 +29,12 @@ from nnunet_mlx.prediction.export import (
     require_prediction_destination,
 )
 from nnunet_mlx.prediction.inference import probabilities_to_segmentation
+from nnunet_mlx.storage.filesystem import require_distinct_outputs
 from nnunet_mlx.storage.properties import load_properties_pickle
 
 type FloatArray = npt.NDArray[np.float32]
+
+_PROBABILITY_READ_BYTES = 16 << 20
 
 
 def average_probability_files(
@@ -40,8 +47,8 @@ def average_probability_files(
     Exported arrays use the selected reader's array grid; a reorienting reader can
     differ from the source file's axis order. This function checks shapes, not geometry.
     With ``semantics``, the channel count must equal ``semantics.output_channels`` and
-    class-based files must sum to 1 over channels (absolute tolerance 1e-6). Returns the
-    float32 mean.
+    class-based files must sum to 1 over channels within
+    ``max(1e-5, 4 * C * eps_float32)``. Returns the float32 mean.
 
     Raises:
         ContractError: If ``files`` is empty or any file is missing, malformed,
@@ -152,7 +159,7 @@ def ensemble_folders(
     if not sources:
         raise ContractError("folder ensembling requires at least one input folder")
     destination = Path(output_folder)
-    if destination.exists() and not destination.is_dir():
+    if (destination.exists() or destination.is_symlink()) and not destination.is_dir():
         raise ContractError(f"output folder is not a directory: {destination}")
     files_per_folder: list[set[str]] = []
     for source in sources:
@@ -161,7 +168,11 @@ def ensemble_folders(
         if source.resolve() == destination.resolve():
             raise ContractError("ensemble output folder must differ from input folders")
         files_per_folder.append(
-            {path.name for path in source.iterdir() if path.is_file() and path.suffix == ".npz"}
+            {
+                path.name
+                for path in source.iterdir()
+                if path.is_file() and path.suffix.casefold() == ".npz"
+            }
         )
     if not files_per_folder[0]:
         raise ContractError(f"input folder contains no probability files: {sources[0]}")
@@ -171,6 +182,7 @@ def ensemble_folders(
                 f"ensemble input folders must contain the same case files: {source}"
             )
     case_files = sorted(files_per_folder[0])
+    require_distinct_outputs((name[:-4] for name in case_files), destination)
     for name in case_files:
         for source in sources:
             properties_file = (source / name).with_suffix(".pkl")
@@ -184,7 +196,17 @@ def ensemble_folders(
             destination / name[:-4], file_ending=file_ending,
             image_reader_writer=image_reader_writer, save_probabilities=True,
         )
-        require_prediction_destination(outputs, overwrite=overwrite)
+        case_inputs = tuple(
+            artifact
+            for source in sources
+            for artifact in (source / name, (source / name).with_suffix(".pkl"))
+        )
+        require_prediction_destination(
+            outputs,
+            overwrite=overwrite,
+            input_files=case_inputs,
+            extra_paths=(completion_receipt_path(destination / name[:-4]),),
+        )
     return tuple(
         merge_probability_files(
             tuple(source / name for source in sources), destination / name[:-4],
@@ -199,13 +221,70 @@ def _load_probabilities(path: Path, semantics: LabelSemantics | None) -> FloatAr
     """Load a channel-first float32 probability array and validate the file's values."""
     if not path.is_file():
         raise ContractError(f"probability file does not exist: {path}")
-    with np.load(path) as payload:
-        if "probabilities" not in payload:
-            raise ContractError(f"probability file lacks 'probabilities': {path}")
-        values = np.ascontiguousarray(payload["probabilities"], dtype=np.float32)
-    if values.ndim not in (3, 4) or values.shape[0] < 1:
-        raise ContractError("probability files require channel-first 2-D/3-D arrays")
-    minimum, maximum = values.min(initial=0.0), values.max(initial=1.0)
+    try:
+        with zipfile.ZipFile(path) as archive:
+            try:
+                info = archive.getinfo("probabilities.npy")
+            except KeyError as error:
+                raise ContractError(f"probability file lacks 'probabilities': {path}") from error
+            if info.is_dir():
+                raise ContractError(f"probability file lacks 'probabilities': {path}")
+            with archive.open(info) as stream:
+                version = npy_format.read_magic(stream)
+                if version == (1, 0):
+                    shape, fortran, raw_dtype = npy_format.read_array_header_1_0(stream)
+                elif version == (2, 0):
+                    shape, fortran, raw_dtype = npy_format.read_array_header_2_0(stream)
+                else:
+                    raise ContractError(f"probability file has unsupported NPY header: {path}")
+                dtype = cast(np.dtype[np.generic], raw_dtype)
+                if dtype.hasobject or dtype.names is not None or dtype.kind not in "biuf":
+                    raise ContractError(f"probability file has unsupported dtype {dtype}: {path}")
+                if len(shape) not in (3, 4) or any(
+                    isinstance(dim, bool) or dim < 1 for dim in shape
+                ):
+                    raise ContractError("probability files require channel-first 2-D/3-D arrays")
+                count = math.prod(shape)
+                raw_bytes = count * dtype.itemsize
+                if info.file_size != stream.tell() + raw_bytes:
+                    raise ContractError(
+                        f"probability payload length does not match its shape: {path}"
+                    )
+                raw = cast(npt.NDArray[np.generic], np.empty(count, dtype=dtype))
+                offset = 0
+                chunk_elements = max(1, _PROBABILITY_READ_BYTES // max(1, dtype.itemsize))
+                while offset < count:
+                    take = min(chunk_elements, count - offset)
+                    expected_bytes = take * dtype.itemsize
+                    chunk = stream.read(expected_bytes)
+                    if len(chunk) != expected_bytes:
+                        raise ContractError(f"probability payload is truncated: {path}")
+                    raw[offset : offset + take] = cast(
+                        npt.NDArray[np.generic], np.frombuffer(chunk, dtype=dtype, count=take)
+                    )
+                    offset += take
+                if stream.read(1):
+                    raise ContractError(f"probability payload has trailing data: {path}")
+    except ContractError:
+        raise
+    except (
+        zipfile.BadZipFile,
+        EOFError,
+        OSError,
+        ValueError,
+        zlib.error,
+        struct.error,
+        RuntimeError,
+        MemoryError,
+        RecursionError,
+        OverflowError,
+    ) as error:
+        raise ContractError(f"probability file is unreadable: {path}") from error
+    order: Literal["C", "F"] = "F" if fortran else "C"
+    reshaped = raw.reshape(shape, order=order)
+    values = np.ascontiguousarray(reshaped, dtype=np.float32)
+    del raw, reshaped
+    minimum, maximum = values.min(), values.max()
     if not (np.isfinite(minimum) and np.isfinite(maximum)):
         raise ContractError("probability file contains non-finite values")
     if minimum < 0 or maximum > 1:
@@ -213,8 +292,12 @@ def _load_probabilities(path: Path, semantics: LabelSemantics | None) -> FloatAr
     if semantics is not None:
         if values.shape[0] != semantics.output_channels:
             raise ContractError("ensemble probabilities do not match dataset output channels")
-        if not semantics.has_regions and not np.allclose(values.sum(axis=0), 1, rtol=0, atol=1e-6):
-            raise ContractError("class probabilities must sum to one")
+        tolerance = max(1e-5, 4 * values.shape[0] * float(np.finfo(np.float32).eps))
+        if not semantics.has_regions:
+            # Adding C float32 channels rounds by less than C * eps, inside the tolerance.
+            sums = values.sum(axis=0)
+            if max(1 - float(sums.min()), float(sums.max()) - 1) > tolerance:
+                raise ContractError("class probabilities must sum to one")
     return values
 
 
@@ -236,6 +319,8 @@ def validate_ensemble_properties(properties: Sequence[dict[str, object]]) -> Non
     Raises:
         ContractError: If any input differs.
     """
+    if not properties:
+        raise ContractError("ensemble requires at least one properties mapping")
     grids = tuple(_original_grid(item) for item in properties)
     first = grids[0]
     for grid in grids[1:]:
@@ -245,6 +330,21 @@ def validate_ensemble_properties(properties: Sequence[dict[str, object]]) -> Non
             other = grid[key]
             if value.shape != other.shape or not np.allclose(value, other, rtol=0, atol=1e-6):
                 raise ContractError(f"ensemble inputs have different original grid {key}")
+    orientations: list[str | None] = []
+    for item in properties:
+        if "sitk_stuff" not in item:
+            orientations.append(None)
+            continue
+        raw = parse_mapping(item["sitk_stuff"], name="sitk_stuff")
+        if "original_orientation" not in raw:
+            orientations.append(None)
+            continue
+        orientation = raw["original_orientation"]
+        if not isinstance(orientation, str) or not orientation.strip():
+            raise ContractError("ensemble SimpleITK original_orientation must be a string")
+        orientations.append(orientation)
+    if any(value != orientations[0] for value in orientations[1:]):
+        raise ContractError("ensemble inputs have different original_orientation")
     for key in (
         "case_identifier",
         "case_id",
@@ -267,7 +367,13 @@ def _validate_probability_receipt(
     if name is None:
         receipt_path = completion_receipt_path(probabilities_file.with_suffix(""))
     else:
-        if not isinstance(name, str) or Path(name).name != name:
+        if (
+            not isinstance(name, str)
+            or name in {"", ".", "..", "/", "\\"}
+            or "/" in name
+            or "\\" in name
+            or Path(name).name != name
+        ):
             raise ContractError("probability completion receipt must be a file name")
         receipt_path = probabilities_file.parent / name
         if not receipt_path.is_file():
@@ -282,10 +388,7 @@ def _validate_probability_receipt(
     if not isinstance(receipt, dict):
         raise ContractError(f"probability receipt is not an object: {receipt_path}")
     verified = cast(dict[str, object], receipt)
-    if (
-        verified.get("schema_version") != COMPLETION_RECEIPT_SCHEMA_VERSION
-        or verified.get("prediction_contract_version") != PREDICTION_CONTRACT_VERSION
-    ):
+    if verified.get("prediction_contract_version") != PREDICTION_CONTRACT_VERSION:
         raise ContractError(
             f"probability receipt was written by a different contract version; "
             f"re-run prediction: {receipt_path}"

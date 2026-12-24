@@ -13,6 +13,10 @@ _model = MultiChannelHubModel(
         ("edema", "edema"),
         ("enhancing_tumor", "enhancing tumor"),
     ),
+    asset_note=(
+        "Glioblastoma necrotic, edema and enhancing subregions on unstripped MRI. Weights "
+        "use CC BY 4.0."
+    ),
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__,

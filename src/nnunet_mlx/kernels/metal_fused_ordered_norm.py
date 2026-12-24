@@ -37,7 +37,7 @@ for (uint i = tid; i < 1024; i += 256) {
         if (interior) {
             uint j = b * C + c;
             value = ordered_affine(values[(b * S + s) * C + c],
-                                   mean[j], invstd[j], weight[c], bias[c], OUTPUT_FMA);
+                                   mean[j], invstd[j], weight[c], bias[c], false);
             // Match MLX Maximum<float>: preserve the first NaN and take y on ties.
             volatile float product = slope[0] * value;
             value = metal::isnan(product) ? product : (product > value ? product : value);
@@ -83,44 +83,43 @@ def _slope_parameter(slope: float) -> array:
 
 def affine_activation_from_statistics(
     values: array, average: array, inverse: array, weight: array, bias: array,
-    negative_slope: float, *, output_fma: bool = False,
+    negative_slope: float,
 ) -> array:
     """Apply ordered affine and LeakyReLU to NHWC or NDHWC with channels-first storage."""
     import mlx.core as mx
 
     result = _affine_activation(
-        values, average, inverse, weight, bias, negative_slope, padding=None, output_fma=output_fma,
+        values, average, inverse, weight, bias, negative_slope, padding=None,
     )
     return mx.transpose(result, (0, *range(2, result.ndim), 1))
 
 
 def instance_norm_activation(
     values: array, weight: array, bias: array, eps: float, negative_slope: float,
-    *, output_fma: bool = False,
 ) -> array:
     """Apply ordered normalization and activation in one logical channels-last result."""
     average, _, inverse = spatial_statistics(values, eps)
     return affine_activation_from_statistics(
-        values, average, inverse, weight, bias, negative_slope, output_fma=output_fma,
+        values, average, inverse, weight, bias, negative_slope,
     )
 
 
 def affine_activation_padded_from_statistics(
     values: array, average: array, inverse: array, weight: array, bias: array,
-    negative_slope: float, padding: tuple[int, ...], *, output_fma: bool = False,
+    negative_slope: float, padding: tuple[int, ...],
 ) -> array:
     """Apply affine and LeakyReLU to NDHWC values and write a positive-zero NCDHW halo."""
     if min(padding) < 0:
         raise ContractError("affine padding requires nonnegative padding")
     return _affine_activation(
         values, average, inverse, weight, bias, negative_slope,
-        padding=padding, output_fma=output_fma,
+        padding=padding,
     )
 
 
 def _affine_activation(
     values: array, average: array, inverse: array, weight: array, bias: array,
-    negative_slope: float, *, padding: tuple[int, ...] | None, output_fma: bool,
+    negative_slope: float, *, padding: tuple[int, ...] | None,
 ) -> array:
     """Transpose into dense channel planes, optionally applying symmetric spatial padding.
 
@@ -145,7 +144,7 @@ def _affine_activation(
         inputs=[values, average, inverse, weight, bias, _slope_parameter(negative_slope)],
         template=[
             ("B", batch), ("C", channels), ("S", spatial), ("P", positions),
-            ("PADDED", padding is not None), ("OUTPUT_FMA", output_fma),
+            ("PADDED", padding is not None),
             ("D", depth), ("H", height), ("W", width),
             ("HP", height + 2 * ph), ("WP", width + 2 * pw),
             ("PD", pd), ("PH", ph), ("PW", pw),

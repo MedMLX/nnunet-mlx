@@ -17,6 +17,22 @@ class RawInputCase:
     image_files: tuple[Path, ...]
 
 
+def matches_file_ending(name: str, file_ending: str) -> bool:
+    """Match a dataset file ending as written, in lower case or in upper case.
+
+    Raises:
+        ContractError: If only another capitalization matches, such as ``.Nii.Gz``,
+            which the NIfTI library inside SimpleITK refuses to open.
+    """
+    if name.endswith((file_ending, file_ending.lower(), file_ending.upper())):
+        return True
+    if name.casefold().endswith(file_ending.casefold()):
+        raise ContractError(
+            f"rename {name!r} to end in {file_ending.lower()!r} or {file_ending.upper()!r}"
+        )
+    return False
+
+
 def discover_input_cases(input_folder: str | Path, file_ending: str) -> tuple[RawInputCase, ...]:
     """Group split-dataset files by case and numeric modality suffix.
 
@@ -24,19 +40,26 @@ def discover_input_cases(input_folder: str | Path, file_ending: str) -> tuple[Ra
     Each case's indices must be contiguous from ``0000``.
 
     Raises:
-        ContractError: If the folder is missing or empty, a name lacks the suffix, a
-            channel is duplicated, or a case has a gap in its channels.
+        ContractError: If the folder is missing or empty, a name lacks the suffix or
+            mixes upper and lower case in its ending, a channel is duplicated, or a
+            case has a gap in its channels.
     """
 
     folder = Path(input_folder)
     if not folder.is_dir():
         raise ContractError(f"prediction input folder does not exist: {folder}")
+    if not file_ending:
+        raise ContractError("prediction input file_ending must not be empty")
     grouped: dict[str, dict[int, Path]] = {}
     for path in sorted(folder.iterdir()):
-        if not path.is_file() or not path.name.endswith(file_ending):
+        if not path.is_file() or not matches_file_ending(path.name, file_ending):
             continue
         stem = path.name[: -len(file_ending)]
-        if len(stem) < 6 or stem[-5] != "_" or not stem[-4:].isdigit():
+        if (
+            len(stem) < 6
+            or stem[-5] != "_"
+            or not (stem[-4:].isascii() and stem[-4:].isdecimal())
+        ):
             raise ContractError(f"prediction input {path.name!r} lacks a four-digit channel suffix")
         identifier = stem[:-5]
         channel = int(stem[-4:])

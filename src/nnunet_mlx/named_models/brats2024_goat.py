@@ -13,6 +13,11 @@ _model = MultiChannelHubModel(
         ("edema", "edema"),
         ("enhancing tumor", "enhancing tumor"),
     ),
+    asset_note=(
+        "Generalizable brain tumor subregions on four-sequence MRI. Weights use CC BY-NC "
+        "4.0."
+    ),
+    checkpoint_label="BraTS 2024 GoAT brain tumors MRI",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__,

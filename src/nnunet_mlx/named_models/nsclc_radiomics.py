@@ -9,6 +9,11 @@ _model = HubModel(
     "Dataset874_NSCLC_Radiomics",
     "CT",
     (("non-small cell lung cancer", "non-small cell lung cancer"),),
+    asset_note=(
+        "Non-small cell lung cancer tumor segmentation on chest CT. Weights use CC BY-NC "
+        "4.0."
+    ),
+    channel_label="Chest CT (HU)",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__,

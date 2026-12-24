@@ -137,6 +137,11 @@ _model = HubModel(
         ("brain", "brain"),
         ("skull", "skull"),
     ),
+    asset_note=(
+        "127 whole-body anatomical structures on CT (SimpleITKIOWithReorient). Weights use "
+        "CC BY 4.0."
+    ),
+    channel_label="Whole-body CT (HU)",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__,

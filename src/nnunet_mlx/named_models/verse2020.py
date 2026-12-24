@@ -38,6 +38,8 @@ _model = HubModel(
         ("coccyx", "coccyx"),
         ("T13", "vertebra T13"),
     ),
+    asset_note="28 vertebrae, sacrum, coccyx and T13 on spine CT. Weights use CC BY-NC-SA 4.0.",
+    channel_label="Spine CT (HU)",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__,

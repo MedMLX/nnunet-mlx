@@ -87,7 +87,7 @@ class ConvTranspose2d(Module):
     stride: tuple[int, ...]
     padding: tuple[int, ...]
     output_padding: tuple[int, ...]
-    dilation: tuple[int, ...]
+    dilation: int | tuple[int, ...]
     def __init__(
         self,
         in_channels: int,
@@ -107,7 +107,7 @@ class ConvTranspose3d(Module):
     stride: tuple[int, ...]
     padding: tuple[int, ...]
     output_padding: tuple[int, ...]
-    dilation: tuple[int, ...]
+    dilation: int | tuple[int, ...]
     def __init__(
         self,
         in_channels: int,

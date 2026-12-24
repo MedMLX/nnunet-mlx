@@ -27,11 +27,23 @@ if TYPE_CHECKING:
 
 @pytest.mark.metal
 @pytest.mark.parametrize(
-    ("classes", "seed", "strided"),
-    [(64, None, True), (64, 17, False), (118, 101, True), (118, 503, False)],
+    ("classes", "seed", "strided", "has_ignore", "shape"),
+    [
+        (64, None, True, True, (16, 256, 256)),
+        (64, 17, False, True, (16, 256, 256)),
+        (118, 101, True, True, (16, 256, 256)),
+        (118, 503, False, True, (16, 256, 256)),
+        (117, None, True, False, (1, 400, 800)),
+        (117, None, True, True, (1, 400, 800)),
+    ],
 )
 def test_validation_pools_exclusive_labels_and_excludes_ignore(
-    tiny_spec: PlainConvUNetSpec, classes: int, seed: int | None, strided: bool,
+    tiny_spec: PlainConvUNetSpec,
+    classes: int,
+    seed: int | None,
+    strided: bool,
+    has_ignore: bool,
+    shape: tuple[int, int, int],
 ) -> None:
     """Pool signed and unsigned target counts across held-out cases."""
     from nnunet_reference.oracle.fixtures import raw_inference_fixture
@@ -39,24 +51,35 @@ def test_validation_pools_exclusive_labels_and_excludes_ignore(
     from nnunet_mlx.model.network import PlainConvUNet
     from nnunet_mlx.training import validation
 
-    labels = {
-        "background": 0, **{f"label_{i}": i for i in range(1, classes)}, "ignore": classes,
-    }
+    labels = {"background": 0, **{f"label_{i}": i for i in range(1, classes)}}
+    if has_ignore:
+        labels["ignore"] = classes
     dataset: dict[str, object] = {"labels": labels}
     plans = PlansContract.from_payload(raw_inference_fixture()[0], configuration="3d_fullres")
-    if seed is None:
+    if seed is not None:
+        rng = np.random.default_rng(seed)
+        pairs = [
+            (
+                rng.integers(0, classes + int(has_ignore), size=width),
+                rng.integers(0, classes, size=width),
+            )
+            for width in (128, 257)
+        ]
+    elif classes == 117:
+        # Exercise a small-case (<1 MiB) >=96-class histogram with tail labels past block 0.
+        pairs = [
+            (
+                np.array([3, 9, 1, 96, 117 if has_ignore else 3, 116]),
+                np.array([3, 9, 3, 96, 9, 116]),
+            ),
+            (np.array([0]), np.array([0])),
+        ]
+    else:
         pairs = [
             (np.array([1, 2, 2, 64, 0, 63]), np.array([1, 0, 2, 63, 3, 1])),
             (np.array([1, 1, 2, 63, 64, 0]), np.array([0, 1, 2, 63, 1, 0])),
         ]
-    else:
-        rng = np.random.default_rng(seed)
-        pairs = [
-            (rng.integers(0, classes + 1, size=width), rng.integers(0, classes, size=width))
-            for width in (128, 257)
-        ]
 
-    shape = (16, 256, 256)
     case_ids = ("left", "right")
     predictions: list[npt.NDArray[np.uint16]] = []
     with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as monkeypatch:
@@ -66,14 +89,27 @@ def test_validation_pools_exclusive_labels_and_excludes_ignore(
             case.mkdir(parents=True)
             dtype = np.uint64 if number == 0 else np.int32
             target = np.zeros(shape, dtype=dtype)
-            target.flat[:truth.size] = truth
+            if shape[0] == 1 and number == 0:
+                target[0, 0, : truth.size - 1] = truth[:-1]
+                target[-1, -1, -1] = truth[-1]
+            else:
+                target.flat[: truth.size] = truth
             if strided:
                 target = np.asfortranarray(target)
             np.save(case / "image.npy", np.full((*shape, 1), number, dtype=np.float32))
             np.save(case / "labels.npy", target)
-            predicted = np.zeros(shape, dtype=np.uint16)
-            predicted.flat[:guess.size] = guess
-            predictions.append(predicted[::-1].copy()[::-1] if strided else predicted)
+            if strided and shape[0] == 1:
+                predicted = np.zeros((*shape[:-1], shape[-1] * 2), dtype=np.uint16)[..., ::2]
+            else:
+                predicted = np.zeros(shape, dtype=np.uint16)
+            if shape[0] == 1 and number == 0:
+                predicted[0, 0, : guess.size - 1] = guess[:-1]
+                predicted[-1, -1, -1] = guess[-1]
+            else:
+                predicted.flat[: guess.size] = guess
+            if strided and shape[0] != 1:
+                predicted = predicted[::-1].copy()[::-1]
+            predictions.append(predicted)
 
         def fixed_labels(
             _model: object, values: npt.NDArray[np.float32], **_options: object,
@@ -91,8 +127,13 @@ def test_validation_pools_exclusive_labels_and_excludes_ignore(
 
     expected: list[float | None] = []
     for label in range(1, classes):
-        masks = [(truth == label, (guess == label) & (truth != classes))
-                 for truth, guess in pairs]
+        masks = [
+            (
+                truth == label,
+                (guess == label) & (truth != classes if has_ignore else True),
+            )
+            for truth, guess in pairs
+        ]
         intersection = sum(int(np.count_nonzero(a & b)) for a, b in masks)
         total = sum(int(np.count_nonzero(a)) + int(np.count_nonzero(b)) for a, b in masks)
         expected.append(2 * intersection / total if total else None)

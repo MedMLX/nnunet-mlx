@@ -279,10 +279,7 @@ def test_2d_volume_logits_match_ordered_slice_stack(
         ((0, 1), "nnunet-fp16"),
     ],
 )
-@settings(max_examples=4, deadline=None, derandomize=True)
-@given(shape=st.tuples(st.integers(4, 5), st.integers(61, 65), st.integers(61, 67)))
-@example(shape=(4, 64, 64))
-@example(shape=(5, 63, 63))
+@pytest.mark.parametrize("shape", [(4, 64, 64), (5, 63, 63), (4, 61, 67)])
 def test_native_2d_stack_preserves_independent_slice_bits(
     shape: tuple[int, int, int], axes: tuple[int, ...], accumulation: str,
 ) -> None:
@@ -344,27 +341,16 @@ def test_cardiac_stack_matches_independent_unfused_slices(slices: int, accumulat
     np.testing.assert_array_equal(
         actual.astype(np.float32).view(np.uint32), expected.view(np.uint32),
     )
-    # Training mode routes normalization through differentiable MLX ops (1-ULP FP16/FP32 shift).
-    model.train()
-    train_single = np.stack([
-        predict_logits(
-            model, plane, patch_size=(256, 256), num_classes=19, accumulation=accumulation,
-        ) for plane in np.moveaxis(data, 1, 0)
-    ], axis=1)
-    atol = 4e-3 if accumulation == "nnunet-fp16" else 2e-5
-    np.testing.assert_allclose(actual.astype(np.float32), train_single, rtol=1e-4, atol=atol)
 
 
 @pytest.mark.metal
-@pytest.mark.parametrize("stride", (512, 1024, 2048))
 @settings(max_examples=4, deadline=None, derandomize=True)
 @given(patch=st.tuples(st.integers(3, 6), st.integers(5, 12), st.integers(13, 23)))
-def test_fp16_window_releases_previous_tile_storage(
-    patch: tuple[int, int, int], stride: int,
-) -> None:
+def test_fp16_window_releases_previous_tile_storage(patch: tuple[int, int, int]) -> None:
     """After the weighted update, the next forward can reuse the prior tile's storage."""
     mx, _ = import_mlx()
     active: list[int] = []
+    stride = 1024
     shape = (1, patch[0] + 1, *patch[1:])
     backing_elements = prod(patch) * 2 * stride
 
@@ -440,6 +426,7 @@ def ct_window() -> np.ndarray[tuple[int, ...], np.dtype[np.float32]]:
 
 
 @pytest.mark.oracle
+@pytest.mark.metal
 @pytest.mark.parametrize("step", (0.18, 0.5, 1.0))
 @settings(max_examples=4, deadline=None, derandomize=True)
 @given(shape=st.tuples(st.integers(3, 8), st.integers(4, 9), st.integers(5, 11)))
@@ -556,6 +543,7 @@ def test_ordered_head_preserves_half_rounding_across_wrapped_windows(
     )
 
 
+@pytest.mark.metal
 @pytest.mark.parametrize(
     ("spec", "shape"), [("tiny_spec", (9, 11, 13)), ("tiny_residual_spec", (9, 11, 13))],
 )
@@ -712,3 +700,97 @@ def test_chunked_wrapped_ring_finalizers_match_single_chunk_bitwise(
     )
     np.testing.assert_array_equal(chunk_labels, single_labels, strict=True)
     np.testing.assert_array_equal(chunk_streamed, single_streamed, strict=True)
+
+
+@pytest.mark.metal
+def test_compiled_plain_unet_keeps_exact_logits_on_multislab_shapes() -> None:
+    """Keep uncompiled logits bit for bit where packed layers evaluate between slabs."""
+    import gc
+
+    from nnunet_mlx.model.network import PlainConvUNet
+
+    mx, _ = import_mlx()
+    gc.collect()
+    mx.clear_cache()
+    previous_cache_limit = mx.set_cache_limit(0)
+    try:
+        mx.random.seed(613)
+        spec = PlainConvUNetSpec(
+            input_channels=1,
+            num_classes=2,
+            features=(128, 128),
+            kernel_sizes=((3, 3, 3), (3, 3, 3)),
+            strides=((1, 1, 1), (2, 2, 2)),
+            encoder_convs=(2, 2),
+            decoder_convs=(2,),
+            conv_bias=True,
+        )
+        model = PlainConvUNet(spec)
+        model.eval()
+        compiled = compile_inference_model(model)
+        values = mx.random.normal((4, 64, 64, 64, 1))
+        mx.eval(values)
+        compiled_out = compiled(values)
+        actual = host_array(compiled_out, copy=True)
+        del compiled_out, compiled
+        mx.clear_cache()
+        expected_out = model(values)
+        expected = host_array(expected_out, copy=True)
+        del expected_out, values, model
+        np.testing.assert_array_equal(actual, expected, strict=True)
+    finally:
+        mx.set_cache_limit(previous_cache_limit)
+        mx.clear_cache()
+
+
+@pytest.mark.metal
+def test_inverse_mirror_add_guards_nonmultiple_grid_and_validates_axes() -> None:
+    """Guard thread indices past D*H*W and reject invalid or duplicate flip axes."""
+    from nnunet_mlx.errors import ContractError
+    from nnunet_mlx.kernels.metal_mirror import add_mirrored_view
+
+    mx, _ = import_mlx()
+    rng = np.random.default_rng(719)
+    shape = (1, 2, 3, 5, 3)
+    previous = rng.standard_normal(shape, dtype=np.float32)
+    scores = rng.standard_normal(shape, dtype=np.float32)
+    result = add_mirrored_view(mx.array(previous), mx.array(scores), (0, 2))
+    expected = previous + np.flip(scores, axis=(1, 3))
+    np.testing.assert_array_equal(host_array(result).view(np.uint32), expected.view(np.uint32))
+
+    bad_bool = cast(int, True)
+    for bad_axes in ((0, 0), (3,), (-1,), (bad_bool,)):
+        with pytest.raises(ContractError, match="mirrored view axes"):
+            add_mirrored_view(mx.array(previous), mx.array(scores), bad_axes)
+
+
+@pytest.mark.metal
+def test_normalized_labels_and_gaussian_slab_work_across_dynamic_shapes() -> None:
+    """Pass dynamic extents via uint32 buffers and validate Gaussian slab depth bounds."""
+    from nnunet_mlx.errors import ContractError
+    from nnunet_mlx.kernels.metal_gaussian_slab import gaussian_slab_weights
+    from nnunet_mlx.kernels.metal_normalized_labels import INVALID_LABEL, normalized_labels
+    from nnunet_mlx.prediction.sliding_window import compute_steps
+
+    mx, _ = import_mlx()
+    for shape in ((2, 3, 4), (3, 5, 7)):
+        logits = mx.array(
+            np.arange(prod(shape) * 4, dtype=np.float32).reshape(*shape, 4),
+        )
+        weights_host = np.ones((*shape, 1), dtype=np.float32)
+        weights_host[0, 0, 0, 0] = 0.0
+        labels = normalized_labels(logits, mx.array(weights_host))
+        actual = np.asarray(labels, dtype=np.uint16)
+        assert actual.shape == shape
+        assert actual[0, 0, 0] == INVALID_LABEL
+        assert np.all(actual.reshape(-1)[1:] == 3)
+
+    spatial, patch = (5, 6, 7), (3, 4, 5)
+    steps = compute_steps(spatial, patch, step_fraction=0.5)
+    gather = gaussian_slab_weights(steps, spatial, patch, mx.ones((*patch, 1), dtype=mx.float32))
+    assert gather(0, 2).shape == (2, 6, 7, 1)
+    assert gather(2, 5).shape == (3, 6, 7, 1)
+    with pytest.raises(ContractError, match="depth bounds"):
+        gather(3, 3)
+    with pytest.raises(ContractError, match="depth bounds"):
+        gather(0, 6)

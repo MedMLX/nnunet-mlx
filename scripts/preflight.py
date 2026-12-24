@@ -9,8 +9,6 @@ import zipfile
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-
 
 def main() -> int:
     """Check provisioned inputs together, without downloading or changing environments."""
@@ -47,12 +45,12 @@ def main() -> int:
                        "prepare": "Provision the sourced HCC_063 CT, liver/tumor masks and X-ray; "
                                   "see tests/README.md."})
     for name, keys, preparation in (
-        ("upstream_runner", ("raw_image", "preprocessed", "logits_default"),
+        ("upstream_runner", ("image", "network_logits_0", "segmentation_default"),
          "python scripts/record_upstream_runner.py"),
         ("torch_resampling", ("raw",),
          "python scripts/record_torch_resampling.py --source PATH_TO_PINNED_UPSTREAM"),
     ):
-        path = ROOT / "work/real-reference" / f"{name}.npz"
+        path = data / "nnunet-mlx" / f"{name}.npz"
         ready = path.is_file()
         if ready:
             # NPZ member names are ZIP entries; checking them needs no NumPy import.
@@ -61,7 +59,7 @@ def main() -> int:
                     ready = all(f"{key}.npy" in saved.namelist() for key in keys)
             except zipfile.BadZipFile:
                 ready = False
-        checks.append({"asset": str(path.relative_to(ROOT)), "ready": ready,
+        checks.append({"asset": str(path), "ready": ready,
                        "prepare": preparation})
     ready = all(item["ready"] for item in checks)
     print(json.dumps({"ready": ready, "checks": checks}, indent=2, allow_nan=False))

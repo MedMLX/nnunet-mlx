@@ -7,6 +7,9 @@ from nnunet_mlx.named_models._hub import HubModel
 _model = HubModel(
     "nnunet-msd-hippocampus", "Dataset004_Hippocampus", "MRI",
     (("Anterior", "anterior hippocampus"), ("Posterior", "posterior hippocampus")),
+    asset_note="Anterior and posterior hippocampus on brain MRI. Weights use CC BY-SA 4.0.",
+    checkpoint_label="MSD Hippocampus MRI",
+    channel_label="Brain MRI",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net MSD Hippocampus",

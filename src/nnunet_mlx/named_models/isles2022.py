@@ -8,6 +8,8 @@ _model = MultiChannelHubModel(
     "nnunet-isles2022", "Dataset059_ISLES2022",
     (("adc", "ADC"), ("dwi", "DWI")),
     (("lesion", "ischemic stroke lesion"),),
+    asset_note="Co-registered ADC and DWI brain MRI. Weights use CC BY 4.0.",
+    checkpoint_label="ISLES 2022 ischemic stroke MRI",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net ISLES 2022 stroke MRI",

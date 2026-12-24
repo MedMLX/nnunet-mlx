@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import pickle
 import pickletools
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from io import BytesIO
@@ -30,10 +31,14 @@ import numpy.typing as npt
 from medmlx_core.postprocess import keep_largest_component
 
 from nnunet_mlx.contracts import parse_string
+from nnunet_mlx.data.cases import matches_file_ending
 from nnunet_mlx.errors import ContractError
+from nnunet_mlx.storage.filesystem import publish_files, require_distinct_outputs
 from nnunet_mlx.storage.imageio import (
+    image_reader_output_sidecar,
     read_exported_segmentation,
     resolve_image_reader,
+    segmentation_reader_input_sidecar,
     write_segmentation,
 )
 
@@ -315,14 +320,50 @@ def apply_postprocessing_to_file(
     *,
     overwrite: bool = False,
 ) -> None:
-    """``nnunetv2.postprocessing.remove_connected_components.load_postprocess_save``."""
+    """``nnunetv2.postprocessing.remove_connected_components.load_postprocess_save``.
 
-    segmentation, properties = read_exported_segmentation(reader_name, segmentation_file)
+    With ``overwrite`` the output can be the input itself: the file is read in full
+    and then replaced.
+    """
+
+    reader = resolve_image_reader(reader_name)
+    source = Path(segmentation_file)
+    target = Path(output_file)
+    source_sidecar = segmentation_reader_input_sidecar(reader, source)
+    target_sidecar = image_reader_output_sidecar(reader, target)
+    inputs = (source,) if source_sidecar is None else (source, source_sidecar)
+    outputs = (target,) if target_sidecar is None else (target, target_sidecar)
+    directories = [path for path in outputs if path.is_dir() and not path.is_symlink()]
+    if directories:
+        raise ContractError(f"postprocessing output cannot replace directories: {directories}")
+    in_place = overwrite and target.resolve() == source.resolve()
+    for destination in () if in_place else outputs:
+        for origin in inputs:
+            if destination.resolve() == origin.resolve() or (
+                destination.exists() and origin.exists() and destination.samefile(origin)
+            ):
+                raise ContractError("postprocessing outputs must differ from every input")
+    existing = [path for path in outputs if path.exists() or path.is_symlink()]
+    if existing and not overwrite:
+        raise ContractError(f"segmentation output already exists: {existing}")
+
+    segmentation, properties = read_exported_segmentation(reader, source)
     # The reader's leading channel axis is always a singleton for a
     # segmentation (validated by read_exported_segmentation); drop it to the
     # plain (Z, Y, X) -- or (1, Y, X) for a 2-D case -- array the writer expects.
     result = apply_postprocessing(cast(IntArray, segmentation[0]), steps)
-    write_segmentation(reader_name, result, output_file, properties, overwrite=overwrite)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f".{target.name}.", dir=target.parent) as staging:
+        staged_target = Path(staging) / target.name
+        staged_sidecar = write_segmentation(
+            reader, result, staged_target, properties, overwrite=False,
+        )
+        pairs = (
+            ((staged_target, target),)
+            if staged_sidecar is None or target_sidecar is None
+            else ((staged_target, target), (staged_sidecar, target_sidecar))
+        )
+        publish_files(pairs, overwrite=overwrite, name="postprocessed segmentation")
 
 
 def apply_postprocessing_to_folder(
@@ -338,18 +379,27 @@ def apply_postprocessing_to_folder(
 
     Files are written one at a time. If a later file fails, earlier outputs
     remain in place; the folder operation is not transactional. Existing
-    outputs require ``overwrite=True``.
+    outputs, including postprocessing a folder in place, require ``overwrite=True``.
     """
 
+    if not file_ending.startswith("."):
+        raise ContractError("dataset file_ending must start with a dot")
     source = Path(input_folder)
     if not source.is_dir():
         raise ContractError(f"input folder does not exist: {source}")
+    destination = Path(output_folder)
+    if source.resolve() == destination.resolve() and not overwrite:
+        raise ContractError("postprocessing in place requires overwrite")
+    if (destination.exists() or destination.is_symlink()) and not destination.is_dir():
+        raise ContractError(f"postprocessing output folder is not a directory: {destination}")
     files = sorted(
-        path for path in source.iterdir() if path.is_file() and path.name.endswith(file_ending)
+        path
+        for path in source.iterdir()
+        if path.is_file() and matches_file_ending(path.name, file_ending)
     )
     if not files:
         raise ContractError(f"{source} contains no {file_ending!r} segmentation files")
-    destination = Path(output_folder)
+    require_distinct_outputs((path.name for path in files), destination)
     written: list[Path] = []
     for path in files:
         output_file = destination / path.name

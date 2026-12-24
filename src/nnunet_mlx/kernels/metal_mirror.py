@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 
 _SOURCE = r"""
 const uint v = thread_position_in_grid.x;
+if (v >= D * H * W) return;
 const uint flags = bits[0], x = v % W, y = (v / W) % H, z = v / (W * H);
 const uint ix = flags & 4 ? W - 1 - x : x;
 const uint iy = flags & 2 ? H - 1 - y : y;
@@ -45,6 +46,11 @@ def add_mirrored_view(previous: array, scores: array, axes: tuple[int, ...]) -> 
         or not scores.dtype == previous.dtype == mx.float32
     ):
         raise ContractError("expected matching single-tile FP32 logits with three classes")
+    if (
+        any(isinstance(axis, bool) or axis not in (0, 1, 2) for axis in axes)
+        or len(axes) != len(set(axes))
+    ):
+        raise ContractError("mirrored view axes must be unique values in {0, 1, 2}")
     _, depth, height, width, _ = scores.shape
     mask = sum(1 << axis for axis in axes)
     return _kernel()(

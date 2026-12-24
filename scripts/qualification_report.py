@@ -1,4 +1,4 @@
-"""Append a full-volume NIfTI comparison to a versioned qualification matrix.
+"""Append a full-volume NIfTI comparison to a qualification matrix.
 
 Compare predictions on identical source grids. Dice is prediction agreement when
 the reference is upstream or previous MLX output. Surface distances use Euclidean
@@ -26,7 +26,6 @@ from nnunet_mlx.plans import read_json_object
 from nnunet_mlx.prediction.ensembling import validate_ensemble_properties
 from nnunet_mlx.storage.properties import load_properties_pickle
 
-SCHEMA = "nnunet-mlx.qualification.v1"
 type Labels = npt.NDArray[np.uint16]
 type Affine = npt.NDArray[np.float64]
 
@@ -199,10 +198,10 @@ def main() -> None:
     matrix: dict[str, object] = (
         read_json_object(output)
         if output.is_file()
-        else {"schema_version": SCHEMA, "comparisons": []}
+        else {"comparisons": []}
     )
-    if matrix.get("schema_version") != SCHEMA:
-        raise ContractError("unsupported qualification matrix schema")
+    if not isinstance(matrix.get("comparisons"), list):
+        raise ContractError(f"not a qualification matrix: {output}")
     records = cast(list[dict[str, object]], matrix["comparisons"])
     records[:] = [
         item

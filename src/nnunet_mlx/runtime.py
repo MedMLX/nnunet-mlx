@@ -120,7 +120,9 @@ def _mlx_dependencies() -> tuple[MlxRuntime, LayerRuntime]:
     except MissingDependencyError as error:
         raise ContractError(str(error)) from error
     except ModuleNotFoundError as error:
-        raise ContractError(f"MLX {MLX_VERSION_SPEC} is required; run `make env`") from error
+        raise ContractError(
+            f"MLX {MLX_VERSION_SPEC} is required; install 'mlx{MLX_VERSION_SPEC}'"
+        ) from error
     version = _mlx_version()
     if not is_supported_mlx_version(version):
         raise ContractError(f"MLX {MLX_VERSION_SPEC} is required, found {version}")
@@ -131,7 +133,12 @@ def _mlx_dependencies() -> tuple[MlxRuntime, LayerRuntime]:
 @lru_cache(maxsize=1)
 def _mlx_version() -> str:
     """Return the installed MLX distribution version."""
-    return importlib.metadata.version("mlx")
+    try:
+        return importlib.metadata.version("mlx")
+    except importlib.metadata.PackageNotFoundError as error:
+        raise ContractError(
+            f"MLX {MLX_VERSION_SPEC} is required; install 'mlx{MLX_VERSION_SPEC}'"
+        ) from error
 
 
 def runtime_info() -> RuntimeInfo:
@@ -168,8 +175,10 @@ def compile_inference_model[I, O](model: Callable[[I], O]) -> Callable[[I], O]:
 
     mx, _ = import_mlx()
     if type(model) is network.PlainConvUNet:
-        plain = cast(network.PlainConvUNet, model)
-        return cast(Callable[[I], O], mx.compile(plain.lazy_logits, inputs=plain.state))
+        return cast(
+            Callable[[I], O],
+            network.compile_plain_inference_model(cast(network.PlainConvUNet, model)),
+        )
     if isinstance(getattr(model, "spec", None), ResidualEncoderUNetSpec):
         return cast(
             Callable[[I], O],
@@ -182,6 +191,8 @@ def compile_inference_model[I, O](model: Callable[[I], O]) -> Callable[[I], O]:
 def inference_compilation_eligible(model: object) -> bool:
     """Return whether exact compiled inference is qualified for this class scale."""
 
+    if getattr(model, "training", False):
+        return False
     if getattr(model, "inference_precision", "fast-fp32") != "fast-fp32":
         return False
     spec = getattr(model, "spec", None)

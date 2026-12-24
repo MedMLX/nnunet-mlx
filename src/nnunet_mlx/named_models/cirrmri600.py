@@ -7,6 +7,9 @@ from nnunet_mlx.named_models._hub import HubModel
 _model = HubModel(
     "nnunet-cirrmri600", "Dataset197_LiverCirrMRI", "MRI T1 or T2",
     (("liver", "liver"),),
+    asset_note="Liver segmentation including cirrhosis on T1 or T2 MRI. Weights use CC BY 4.0.",
+    checkpoint_label="CirrMRI600+ cirrhotic liver MRI",
+    channel_label="T1 or T2 abdominal MRI",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net CirrMRI600+ liver MRI",

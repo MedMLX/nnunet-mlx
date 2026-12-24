@@ -35,6 +35,11 @@ _model = HubModel(
         ("L5", "vertebra L5"),
         ("L6", "vertebra L6"),
     ),
+    asset_note=(
+        "25 individual cervical, thoracic and lumbar vertebrae on CT. Weights use CC "
+        "BY-NC-SA 4.0."
+    ),
+    channel_label="Spine or trunk CT (HU)",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__,

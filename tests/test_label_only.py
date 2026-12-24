@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from mlx.core import array
 
 
+@pytest.mark.metal
 @pytest.mark.parametrize(
     ("accumulation", "shape"), [("float32", (2, 3, 4)), ("nnunet-fp16", (5, 6, 7))],
 )
@@ -238,3 +239,28 @@ def test_streamed_labels_decline_cases_requiring_score_restoration(
         PlansContract.from_payload(tiny_model_plans, configuration="3d_fullres"), semantics,
     )
     assert result is None
+
+
+@pytest.mark.metal
+@pytest.mark.parametrize("bad_weight", [0.0, -1.0, float("inf"), float("nan")])
+def test_slab_normalizer_rejects_nonpositive_or_nonfinite_weights(
+    bad_weight: float, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-positive or non-finite normalizer weights must emit NaN and fail inference."""
+    from nnunet_mlx.prediction import sliding_window
+    from nnunet_mlx.runtime import import_mlx
+
+    mx, _ = import_mlx()
+    weights = np.ones((4, 4, 4), dtype=np.float32)
+    weights[1, 1, 1] = bad_weight
+    def bad_gaussian(_patch: tuple[int, ...]) -> npt.NDArray[np.float32]:
+        return weights
+
+    monkeypatch.setattr(sliding_window, "gaussian_importance", bad_gaussian)
+
+    def model(tile: array) -> array:
+        return mx.ones((*tile.shape[:-1], 2), dtype=mx.float32)
+
+    data = np.ones((1, 4, 4, 4), dtype=np.float32)
+    with pytest.raises(ContractError, match="non-finite logits"):
+        predict_logits(model, data, patch_size=(4, 4, 4), num_classes=2)

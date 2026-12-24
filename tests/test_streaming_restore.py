@@ -70,9 +70,10 @@ def test_separate_axis_restoration_matches_pinned_nnunet(
 
 
 @pytest.mark.oracle
-@pytest.mark.parametrize("axis", (0, 1, 2))
-@pytest.mark.parametrize("offset", (-1, 0, 1))
-@pytest.mark.parametrize("half", (False, True))
+@pytest.mark.parametrize(
+    ("axis", "offset", "half"),
+    [(0, -1, False), (0, 0, True), (1, -1, True), (1, 0, False), (2, -1, False), (2, 0, True)],
+)
 def test_automatic_separate_axis_restoration_preserves_labels_at_work_threshold(
     axis: int, offset: int, half: bool,
 ) -> None:

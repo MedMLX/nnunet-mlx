@@ -48,9 +48,19 @@ def legacy_architecture(configuration: Mapping[str, object]) -> dict[str, object
         blocks_key = "n_blocks_per_stage"
     else:
         raise ContractError(f"unsupported legacy nnU-Net architecture {class_name!r}")
-    stages = len(parse_sequence(
-        configuration.get("n_conv_per_stage_encoder"), name="encoder stages"
-    ))
+    encoder_convs = parse_sequence(
+        configuration.get("n_conv_per_stage_encoder"), name="n_conv_per_stage_encoder"
+    )
+    decoder_convs = parse_sequence(
+        configuration.get("n_conv_per_stage_decoder"), name="n_conv_per_stage_decoder"
+    )
+    kernel_sizes = parse_sequence(
+        configuration.get("conv_kernel_sizes"), name="conv_kernel_sizes"
+    )
+    strides = parse_sequence(
+        configuration.get("pool_op_kernel_sizes"), name="pool_op_kernel_sizes"
+    )
+    stages = len(encoder_convs)
     dims = len(parse_sequence(configuration.get("patch_size"), name="patch_size"))
     if dims not in (2, 3):
         raise ContractError("legacy nnU-Net plans must be 2-D or 3-D")
@@ -62,10 +72,10 @@ def legacy_architecture(configuration: Mapping[str, object]) -> dict[str, object
             "n_stages": stages,
             "features_per_stage": [min(base * 2**index, maximum) for index in range(stages)],
             "conv_op": f"torch.nn.modules.conv.Conv{dims}d",
-            "kernel_sizes": configuration["conv_kernel_sizes"],
-            "strides": configuration["pool_op_kernel_sizes"],
-            blocks_key: configuration["n_conv_per_stage_encoder"],
-            "n_conv_per_stage_decoder": configuration["n_conv_per_stage_decoder"],
+            "kernel_sizes": list(kernel_sizes),
+            "strides": list(strides),
+            blocks_key: list(encoder_convs),
+            "n_conv_per_stage_decoder": list(decoder_convs),
             "conv_bias": True,
             "norm_op": f"torch.nn.modules.instancenorm.InstanceNorm{dims}d",
             "norm_op_kwargs": {"eps": 1e-5, "affine": True},
@@ -145,7 +155,7 @@ def normalize_inference_plans(
         raise ContractError("TotalSegmentator legacy plans require a 3-D PlainConvUNet")
     configuration["architecture"] = legacy_architecture(configuration)
     for field in LEGACY_ARCHITECTURE_FIELDS:
-        del configuration[field]
+        configuration.pop(field, None)
     configurations[plans.configuration.name] = configuration
     payload["configurations"] = configurations
     return replace(

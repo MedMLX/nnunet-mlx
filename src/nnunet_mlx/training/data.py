@@ -20,7 +20,7 @@ from numpy.lib.npyio import NpzFile
 from scipy.ndimage import affine_transform
 
 from nnunet_mlx.contracts import parse_integer, parse_mapping, parse_sequence, parse_string
-from nnunet_mlx.data.cases import RawInputCase, discover_input_cases
+from nnunet_mlx.data.cases import RawInputCase, discover_input_cases, matches_file_ending
 from nnunet_mlx.data.labels import LabelSemantics, parse_dataset_label_semantics
 from nnunet_mlx.data.preprocessing import preprocess_raw_case
 from nnunet_mlx.data.resampling import resample_segmentation
@@ -39,7 +39,6 @@ type FloatArray = npt.NDArray[np.float32]
 type Labels = npt.NDArray[np.integer]
 type Batch = tuple[FloatArray, npt.NDArray[np.int32]]
 
-_DATA_SCHEMA = "nnunet-mlx.training-data.v1"
 _SAMPLE_LIMIT = 1024
 _FOREGROUND_HEADER_LIMIT = 10_000
 _FOREGROUND_ROW_BYTES = 3 * np.dtype(np.int32).itemsize
@@ -87,8 +86,6 @@ class PreparedDataset:
         """Open an existing prepared folder and parse its plans and split."""
         folder = Path(folder)
         metadata = read_json_object(folder / "prepared.json")
-        if metadata.get("schema") != _DATA_SCHEMA:
-            raise ContractError("unsupported prepared training dataset schema")
         dataset = read_json_object(folder / "dataset.json")
         raw_fold = metadata.get("fold")
         fold = "all" if raw_fold == "all" else parse_integer(raw_fold, name="fold")
@@ -191,10 +188,7 @@ def prepare_training_data(
     cases = {case.identifier: case for case in discover_input_cases(source / "imagesTr", ending)}
     split = _select_split(_case_ids(tuple(cases), name="dataset"), fold, splits_file)
     selected = (*split.train, *split.val)
-    label_files = {case: source / "labelsTr" / f"{case}{ending}" for case in selected}
-    for case_id, path in label_files.items():
-        if not path.is_file():
-            raise ContractError(f"missing training label for {case_id!r}")
+    label_files = _resolve_label_files(source / "labelsTr", selected, ending)
     if plans_file is None:
         reader = select_reader(ending, dataset.get("overwrite_image_reader_writer"))
         training_cases = [cases[case] for case in split.train]
@@ -267,7 +261,6 @@ def prepare_training_data(
         _write_json(
             folder / "prepared.json",
             {
-                "schema": _DATA_SCHEMA,
                 "id": uuid4().hex,
                 "fold": fold,
                 "split": {"train": split.train, "val": split.val},
@@ -277,6 +270,36 @@ def prepare_training_data(
 
     write_new_directory(destination, write)
     return PreparedDataset.load(destination)
+
+
+def _resolve_label_files(
+    labels_dir: Path, selected: Sequence[str], ending: str,
+) -> dict[str, Path]:
+    """Match each case ID to one label, accepting a lower- or uppercase ``ending``."""
+    if not labels_dir.is_dir():
+        raise ContractError(f"training label folder does not exist: {labels_dir}")
+    matches: dict[str, list[Path]] = {}
+    for path in sorted(labels_dir.iterdir()):
+        if not path.is_file() or not matches_file_ending(path.name, ending):
+            continue
+        stem = path.name[: -len(ending)]
+        matches.setdefault(stem, []).append(path)
+    label_files: dict[str, Path] = {}
+    for case_id in selected:
+        found = matches.get(case_id)
+        if not found:
+            # Most macOS volumes ignore case, so this also opens a label whose case ID
+            # is capitalized differently from its images.
+            direct = labels_dir / f"{case_id}{ending}"
+            if not direct.is_file():
+                raise ContractError(f"missing training label for {case_id!r}")
+            found = [direct]
+        if len(found) > 1:
+            raise ContractError(
+                f"multiple training labels match {case_id!r} with extension {ending!r}"
+            )
+        label_files[case_id] = found[0]
+    return label_files
 
 
 def _read_training_case(

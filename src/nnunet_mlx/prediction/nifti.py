@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterator
 from copy import deepcopy
 from dataclasses import dataclass
 from importlib import import_module
+from time import perf_counter
 from typing import TYPE_CHECKING, cast
 
 import nibabel as nib
@@ -38,11 +39,20 @@ class NiftiPrediction:
     properties: dict[str, object]
 
 
+@dataclass(slots=True)
+class CaseTiming:
+    """Phase measurements for an in-memory prediction published as a file."""
+
+    shape: tuple[int, ...] = ()
+    preprocessing_s: float = 0.0
+    inference_s: float = 0.0
+
+
 def predict_nifti(
-    predictor: ModelFolderPredictor, image: nib.Nifti1Image,
+    predictor: ModelFolderPredictor, image: nib.Nifti1Image, *, timing: CaseTiming | None = None,
 ) -> nib.Nifti1Image:
     """Return labels without probability storage; see ModelFolderPredictor.predict_nifti."""
-    return _predict_nifti(predictor, image, return_probabilities=False)[0]
+    return _predict_nifti(predictor, image, return_probabilities=False, timing=timing)[0]
 
 
 def predict_nifti_probabilities(
@@ -59,8 +69,10 @@ def predict_nifti_probabilities(
 
 def _predict_nifti(
     predictor: ModelFolderPredictor, image: nib.Nifti1Image, *, return_probabilities: bool,
+    timing: CaseTiming | None = None,
 ) -> tuple[nib.Nifti1Image, npt.NDArray[np.float32] | None, dict[str, object]]:
     """Prepare finite real voxels and restore on the existing reader/crop boundaries."""
+    started = perf_counter()
     bundle = predictor.bundle
     runner = predictor.predictor
     reader = resolve_image_reader(bundle.image_reader_writer)
@@ -109,12 +121,18 @@ def _predict_nifti(
         properties.update(_reader_geometry(image, active, reader))
     reoriented_affine = active.affine if reorient else None
     if bundle.fold_plans:
+        if timing is not None:
+            timing.preprocessing_s = perf_counter() - started
         fold_properties: dict[str, object] | None = None
 
         def _fold_logits() -> Iterator[LogitArray]:
             nonlocal fold_properties
             for model, fold_plan in zip(runner.models, bundle.fold_plans, strict=True):
+                before = perf_counter()
                 prepared = preprocess_raw_case(data, properties, fold_plan, prefer_mlx=True)
+                if timing is not None:
+                    timing.preprocessing_s += perf_counter() - before
+                    timing.shape = tuple(prepared.data.shape)
                 if fold_properties is None:
                     fold_properties = prepared.properties
                 logits = average_fold_logits(
@@ -138,13 +156,20 @@ def _predict_nifti(
         if fold_properties is None:
             raise ContractError("in-memory NIfTI ensemble requires at least one fold")
         properties = fold_properties
+        if timing is not None:
+            timing.inference_s = perf_counter() - started - timing.preprocessing_s
     else:
         prepared = preprocess_raw_case(data, properties, bundle.plans, prefer_mlx=True)
         del values, data, active
-        inference, _ = infer_prediction(
+        before = perf_counter()
+        inference, restoration_s = infer_prediction(
             runner, prepared.data, prepared.properties, bundle.plans, bundle.semantics,
             host_logits=return_probabilities,
         )
+        if timing is not None:
+            timing.shape = tuple(prepared.data.shape)
+            timing.preprocessing_s = before - started
+            timing.inference_s = perf_counter() - before - restoration_s
         properties = prepared.properties
         del prepared
     restored = restore_inference(

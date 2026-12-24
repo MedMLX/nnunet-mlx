@@ -53,10 +53,18 @@ def _resolve_images(
 
 
 def validate_arguments(
-    *, image_path: PathLike | None, image_paths: Sequence[PathLike] | None, **_: object
+    *, image_path: PathLike | None, image_paths: Sequence[PathLike] | None,
+    folds: Sequence[int | str] | None = None, checkpoint_name: object = "checkpoint_final",
+    precision: str = "fast-fp32", step_fraction: float = 0.5, use_mirroring: bool = True,
+    overwrite: bool = False, save_probabilities: bool = False, **_: object,
 ) -> None:
-    """Check the channel input choice before weights or images are opened."""
+    """Check the channel input choice and predictor options before weights or images are opened."""
     _resolve_images(image_path, image_paths)
+    medmlx.validate_arguments(
+        folds=folds, checkpoint_name=checkpoint_name, precision=precision,
+        step_fraction=step_fraction, use_mirroring=use_mirroring, overwrite=overwrite,
+        save_probabilities=save_probabilities,
+    )
 
 
 def run(
@@ -88,7 +96,7 @@ def run(
         folds: Folds to ensemble; omitted selects every numeric fold with the
             checkpoint, or ``["all"]`` when only ``fold_all`` is present.
         checkpoint_name: Checkpoint directory or SafeTensors stem inside each fold.
-        precision: ``fast-fp32`` (default) or ``source-fp32``.
+        precision: ``fast-fp32`` (default), ``fast-fp16``, or ``source-fp32``.
         step_fraction: Sliding-window step as a fraction of the patch, in (0, 1].
         use_mirroring: Average the checkpoint's test-time flips.
         save_probabilities: Also write class probabilities and their properties.

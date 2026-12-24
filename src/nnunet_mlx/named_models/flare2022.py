@@ -23,6 +23,9 @@ _model = HubModel(
         ("duodenum", "duodenum"),
         ("left kidney", "left kidney"),
     ),
+    asset_note="13 abdominal organs on CT. Weights use CC BY-NC-SA 4.0.",
+    checkpoint_label="FLARE 2022 abdominal organs CT",
+    channel_label="Abdominal CT (HU)",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__,

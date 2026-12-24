@@ -13,6 +13,8 @@ as ``__cause__``.
 
 from __future__ import annotations
 
+import gc
+import math
 import os
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
@@ -22,16 +24,19 @@ from pathlib import Path
 from time import perf_counter
 from typing import TYPE_CHECKING, Literal, cast
 
+from medmlx_core.declarations import EstimateImage
 from medmlx_core.files import PathLike
-from medmlx_core.outputs import Artifact, artifact
+from medmlx_core.outputs import Artifact, OutputLabel, artifact
 from medmlx_core.timing import record_seconds
 from medmlx_core.weights import weights_revision
 
 from nnunet_mlx.contracts import parse_boolean, parse_number, parse_sequence
 from nnunet_mlx.errors import ContractError
-from nnunet_mlx.medmlx_types import RunResult
+from nnunet_mlx.medmlx_types import CaseAdapter, RunResult
 
 if TYPE_CHECKING:
+    from nnunet_mlx.model.folder import ModelBundle
+    from nnunet_mlx.named_models._hub import NamedModel
     from nnunet_mlx.prediction.pipeline import ModelFolderPredictor
 
 Failure = Literal["input", "asset", "dependency", "execution"]
@@ -51,7 +56,7 @@ _WEIGHTS_HINT = (
 )
 
 
-def dataset_labels(dataset_json: Mapping[str, object]) -> list[dict[str, object]]:
+def dataset_labels(dataset_json: Mapping[str, object]) -> list[OutputLabel]:
     """Return the checkpoint's label table, including region-based label order."""
 
     from nnunet_mlx.data.labels import parse_dataset_label_semantics
@@ -119,6 +124,30 @@ def readiness() -> dict[str, object]:
     return {"ready": True, "reason": None, "setup_hint": None}
 
 
+def _validate_checkpoint_name(checkpoint_name: object) -> str:
+    """Reject empty strings, path separators, NUL bytes, and relative directory components."""
+    if (
+        not isinstance(checkpoint_name, str)
+        or not checkpoint_name
+        or checkpoint_name in {".", ".."}
+        or "/" in checkpoint_name
+        or "\\" in checkpoint_name
+        or "\x00" in checkpoint_name
+    ):
+        raise ContractError("checkpoint_name must name a checkpoint directory or file")
+    return checkpoint_name
+
+
+def _validate_nifti_file_ending(dataset_json: Mapping[str, object]) -> str:
+    """Require a NIfTI dataset ``file_ending`` (case-insensitive) and return it verbatim."""
+    file_ending = dataset_json.get("file_ending")
+    if not isinstance(file_ending, str) or file_ending.casefold() not in NIFTI_ENDINGS:
+        raise ContractError(
+            f"MedMLX nnU-Net runs write NIfTI; dataset.json file_ending is {file_ending!r}"
+        )
+    return file_ending
+
+
 def _check_preparation(
     folds: Sequence[int | str] | None, source_profile: str | None, precision: str,
     step_fraction: object, use_mirroring: object,
@@ -141,6 +170,42 @@ def _check_preparation(
     if source_profile is not None:
         resolve_inference_source_profile(source_profile)
     return selected
+
+
+def estimate_peak_bytes(
+    *, arguments: Mapping[str, object], images: Sequence[EstimateImage],
+    device: Mapping[str, object], reference_peak_bytes: int | None = None,
+) -> int | None:
+    """Allow room for the full uncropped inputs in addition to the measured peak.
+
+    Named nnU-Net models have different folding, resampling and patch plans. Use
+    their own reference peaks as the tile budget and reserve one FP32 grid per
+    channel for the input stack. This intentionally overcounts the reference
+    input and does not predict the nonzero crop from intensities.
+    """
+    if not reference_peak_bytes or not images or arguments.get("weights_path") is not None:
+        return None
+    if arguments.get("save_probabilities") or any(
+        len(image["shape"]) != 3 or min(image["shape"]) <= 0 for image in images
+    ):
+        return None
+    return reference_peak_bytes + 4 * sum(math.prod(image["shape"]) for image in images)
+
+
+def validate_arguments(
+    *, overwrite: object = False, use_mirroring: object = True, step_fraction: object = 0.5,
+    precision: str = "fast-fp32", folds: Sequence[int | str] | None = None,
+    fold: int | None = None, checkpoint_name: object = "checkpoint_final",
+    save_probabilities: object = False, **_: object,
+) -> None:
+    """Apply the predictor's option checks before opening images or resolving weights."""
+    with _reported_as("input"):
+        parse_boolean(overwrite, name="overwrite")
+        parse_boolean(save_probabilities, name="save_probabilities")
+        _validate_checkpoint_name(checkpoint_name)
+        _check_preparation(
+            [fold] if fold is not None else folds, None, precision, step_fraction, use_mirroring,
+        )
 
 
 def check_request(
@@ -178,7 +243,7 @@ def check_request(
         for image in images:
             if not image.is_file():
                 raise ContractError(f"Missing input image: {image}")
-            if not image.name.endswith(NIFTI_ENDINGS):
+            if not image.name.lower().endswith(NIFTI_ENDINGS):
                 raise ContractError(
                     f"nnU-Net input must be a NIfTI image (.nii or .nii.gz): {image}"
                 )
@@ -274,6 +339,8 @@ def run(
 def segment_case(
     *,
     prepared: ModelFolderPredictor | None = None,
+    case_adapter: CaseAdapter | None = None,
+    named_model: NamedModel | None = None,
     patch_size: tuple[int, ...] | None = None,
     grid_of: str = "image_paths",
     weights_path: PathLike | Callable[[], PathLike],
@@ -308,6 +375,10 @@ def segment_case(
         use_mirroring=use_mirroring,
         save_probabilities=save_probabilities,
     )
+    with _reported_as("input"):
+        _validate_checkpoint_name(checkpoint_name)
+        if case_adapter is not None and (len(images) != 1 or save_probabilities):
+            raise ContractError("Case adapters require one image and label-only output")
     if not isinstance(weights_path, str | os.PathLike):
         weights_path = weights_path()
     folder = Path(cast(PathLike, weights_path)).expanduser()
@@ -322,12 +393,7 @@ def segment_case(
             dataset_json = read_json_object(folder / "dataset.json")
         else:
             dataset_json = prepared.bundle.dataset_json
-        labels = dataset_labels(dataset_json)
-        file_ending = dataset_json.get("file_ending")
-        if file_ending not in NIFTI_ENDINGS:
-            raise ContractError(
-                f"MedMLX nnU-Net runs write NIfTI; dataset.json file_ending is {file_ending!r}"
-            )
+        file_ending = _validate_nifti_file_ending(dataset_json)
     if configuration is None:
         from nnunet_mlx.model.folder import detect_configuration
 
@@ -365,98 +431,144 @@ def segment_case(
         backend = runtime_info().backend
         mx, _ = import_mlx()
     started = perf_counter()
-    if prepared is None:
-        from nnunet_mlx.model.folder import load_model_bundle
-        from nnunet_mlx.prediction.pipeline import ModelFolderPredictor
+    bundle: ModelBundle | None = None
+    case_predictor: ModelFolderPredictor | None = None
+    try:
+        if prepared is None:
+            from nnunet_mlx.model.folder import load_model_bundle
 
-        mx.reset_peak_memory()
+            mx.reset_peak_memory()
+            with _reported_as("asset"):
+                bundle = load_model_bundle(
+                    folder,
+                    configuration=configuration,
+                    folds=selected_folds,
+                    checkpoint_name=checkpoint_name,
+                    source_profile=source_profile,
+                    precision=precision,
+                )
+                if bundle.dataset_json != dataset_json:
+                    raise ContractError("Model dataset changed while loading; load the model again")
+        else:
+            bundle = prepared.bundle
+
         with _reported_as("asset"):
-            bundle = load_model_bundle(
-                folder,
-                configuration=configuration,
-                folds=selected_folds,
-                checkpoint_name=checkpoint_name,
-                source_profile=source_profile,
-                precision=precision,
-            )
-        if not use_mirroring:
-            bundle = replace(bundle, mirroring_axes=())
-        model_load_s = perf_counter() - started
-        record_seconds("loading", model_load_s)
+            # Bind labels to the loaded head order. Dictionary equality ignores order.
+            if named_model is None:
+                labels = dataset_labels(bundle.dataset_json)
+            else:
+                from nnunet_mlx.named_models._hub import exported_labels
+
+                labels = exported_labels(named_model, bundle.dataset_json)
+        if prepared is None:
+            from nnunet_mlx.prediction.pipeline import ModelFolderPredictor
+
+            if not use_mirroring:
+                bundle = replace(bundle, mirroring_axes=())
+            model_load_s = perf_counter() - started
+            record_seconds("loading", model_load_s)
+            with _reported_as("execution"):
+                case_predictor = ModelFolderPredictor(
+                    bundle, step_fraction=step_fraction, accumulation=ACCUMULATION,
+                    patch_size=patch_size,
+                )
+        else:
+            case_predictor = prepared
+            model_load_s = 0.0
+        mask_metadata: dict[str, object] = {}
         with _reported_as("execution"):
-            case_predictor = ModelFolderPredictor(
-                bundle, step_fraction=step_fraction, accumulation=ACCUMULATION,
-                patch_size=patch_size,
-            )
-    else:
-        bundle, case_predictor = prepared.bundle, prepared
-        model_load_s = 0.0
-    with _reported_as("execution"):
-        result = case_predictor.predict_case(
-            images,
-            prefix,
-            save_probabilities=save_probabilities,
-            overwrite=overwrite,
-            probability_stem=_PROBABILITY_STEM,
+            if case_adapter is None:
+                result = case_predictor.predict_case(
+                    images,
+                    prefix,
+                    save_probabilities=save_probabilities,
+                    overwrite=overwrite,
+                    probability_stem=_PROBABILITY_STEM,
+                )
+            else:
+                result, mask_shape, mask_dtype = case_predictor.predict_checked_case(
+                    images[0], prefix, generation, case_adapter, overwrite=overwrite,
+                )
+                mask_metadata.update(shape=list(mask_shape), dtype=mask_dtype)
+        metrics: dict[str, object] = {}
+        if result.metrics is not None:
+            record_seconds("preprocessing", result.metrics.preprocessing_s)
+            record_seconds("inference", result.metrics.tile_inference_s)
+            metrics = {
+                key: list(cast(tuple[int, ...], value)) if isinstance(value, tuple) else value
+                for key, value in result.metrics.to_payload().items()
+            }
+        metrics.update(
+            model_load_s=model_load_s,
+            total_wall_s=perf_counter() - started,
+            peak_memory_bytes=int(mx.get_peak_memory()),
         )
-    metrics: dict[str, object] = {}
-    if result.metrics is not None:
-        record_seconds("preprocessing", result.metrics.preprocessing_s)
-        record_seconds("inference", result.metrics.tile_inference_s)
-        metrics = {
-            key: list(cast(tuple[int, ...], value)) if isinstance(value, tuple) else value
-            for key, value in result.metrics.to_payload().items()
+        artifacts: dict[str, Artifact] = {
+            "mask": artifact(
+                kind=output_kind(labels), coordinate_space="image_physical", grid_of=grid_of,
+                labels=labels,
+            ),
         }
-    metrics.update(
-        model_load_s=model_load_s,
-        total_wall_s=perf_counter() - started,
-        peak_memory_bytes=int(mx.get_peak_memory()),
-    )
-    artifacts: dict[str, Artifact] = {
-        "mask": artifact(
-            kind=output_kind(labels), coordinate_space="image_physical", grid_of=grid_of,
-            labels=[
-                {"value": cast(int, item["value"]), "name": cast(str, item["name"])}
-                for item in labels
-            ],
-        ),
-    }
-    if save_probabilities:
-        # nnU-Net's preprocessed (cropped, resampled) grid, which is not written.
-        artifacts["probabilities"] = artifact(kind="scalar_field", coordinate_space="unresolved")
-    payload: RunResult = {
-        "outputs": {role: path.resolve().as_posix() for role, path in targets.items()},
-        "artifacts": artifacts,
-        "details": {
-            "weights_revision": weights_revision(folder),
-            "labels": labels,
-            "configuration": configuration,
-            "source_profile": source_profile,
-            "precision": precision,
-            "folds": list(bundle.folds),
-            "checkpoints": [item.to_payload() for item in bundle.checkpoints],
-            "mirroring_axes": list(bundle.mirroring_axes),
-            "step_fraction": step_fraction,
-            "accumulation": result.accumulation,
-            "decoding": result.decoding,
-            "save_probabilities": save_probabilities,
-            "backend": backend,
-            "preprocessed_shape": list(result.preprocessed_shape),
-            "metrics": metrics,
-        },
-    }
-    return payload
+        if save_probabilities:
+            # nnU-Net's preprocessed (cropped, resampled) grid, which is not written.
+            artifacts["probabilities"] = artifact(
+                kind="scalar_field", coordinate_space="unresolved",
+            )
+        payload: RunResult = {
+            "outputs": {role: path.resolve().as_posix() for role, path in targets.items()},
+            "artifacts": artifacts,
+            "details": {
+                "weights_revision": weights_revision(folder),
+                "labels": labels,
+                "configuration": configuration,
+                "source_profile": source_profile,
+                "precision": precision,
+                "folds": list(bundle.folds),
+                "checkpoints": [item.to_payload() for item in bundle.checkpoints],
+                "mirroring_axes": list(bundle.mirroring_axes),
+                "step_fraction": step_fraction,
+                "accumulation": result.accumulation,
+                "decoding": result.decoding,
+                "save_probabilities": save_probabilities,
+                "backend": backend,
+                "preprocessed_shape": list(result.preprocessed_shape),
+                "metrics": metrics,
+            },
+        }
+        if case_adapter is not None:
+            cast(dict[str, object], artifacts["mask"]).update(mask_metadata)
+            payload["details"]["tensor_adapter"] = case_adapter.__name__
+        if named_model is not None:
+            from copy import deepcopy
+
+            # Do not let callers mutate the resident predictor's training metadata.
+            payload["details"]["training_labels"] = deepcopy(
+                cast(dict[str, object], bundle.dataset_json["labels"])
+            )
+            if named_model.regions_class_order is not None:
+                payload["details"]["regions_class_order"] = list(named_model.regions_class_order)
+        return payload
+    finally:
+        if prepared is None:
+            case_predictor = None
+            bundle = None
+            gc.collect()
+            mx.clear_cache()
 
 
 
 def _source_signature(
-    folder: Path, checkpoint_name: str,
+    folder: Path, checkpoint_name: str, folds: Sequence[int | str],
 ) -> tuple[tuple[str, int, int, int, int, int], ...]:
-    """Detect ordinary model/configuration edits without reading or hashing weights."""
+    """Detect ordinary model/configuration edits for selected folds without hashing weights."""
     paths = [folder / "plans.json", folder / "dataset.json"]
-    for fold_dir in sorted(folder.glob("fold_*")):
+    for fold in folds:
+        fold_dir = folder / f"fold_{fold}"
         if not fold_dir.is_dir():
             continue
+        fold_plans = fold_dir / "plans.json"
+        if fold_plans.is_file():
+            paths.append(fold_plans)
         mlx_dir = fold_dir / checkpoint_name
         radnn_file = fold_dir / f"{checkpoint_name}.safetensors"
         if mlx_dir.is_dir():
@@ -510,7 +622,12 @@ class NnUNetModel:
         patch_size: tuple[int, ...] | None = None,
     ) -> None:
         """Load and bind the selected model once; cases are supplied to :meth:`run`."""
-        from nnunet_mlx.model.folder import detect_configuration, load_model_bundle
+        from nnunet_mlx.model.folder import (
+            auto_detect_folds,
+            detect_configuration,
+            load_model_bundle,
+        )
+        from nnunet_mlx.plans import read_json_object
         from nnunet_mlx.prediction.pipeline import ModelFolderPredictor
         from nnunet_mlx.prediction.source import DEFAULT_INFERENCE_SOURCE_PROFILE
         from nnunet_mlx.runtime import import_mlx, runtime_info
@@ -519,8 +636,7 @@ class NnUNetModel:
             DEFAULT_INFERENCE_SOURCE_PROFILE if source_profile is None else source_profile
         )
         with _reported_as("input"):
-            if Path(checkpoint_name).name != checkpoint_name or checkpoint_name in {".", ".."}:
-                raise ContractError("checkpoint_name must name a checkpoint directory or file")
+            _validate_checkpoint_name(checkpoint_name)
             selected_folds = _check_preparation(
                 folds, source_profile, precision, step_fraction, use_mirroring,
             )
@@ -528,9 +644,23 @@ class NnUNetModel:
             weights_path = weights_path()
         folder = Path(cast(PathLike, weights_path)).expanduser().absolute()
         with _reported_as("asset"):
+            if not folder.is_dir():
+                raise ContractError(
+                    f"nnU-Net model folder does not exist: {folder}; {_WEIGHTS_HINT}"
+                )
+            if not (folder / "dataset.json").is_file():
+                raise ContractError(f"model folder lacks dataset.json: {folder}; {_WEIGHTS_HINT}")
+            dataset_json = read_json_object(folder / "dataset.json")
+            dataset_labels(dataset_json)
+            _validate_nifti_file_ending(dataset_json)
+            monitored_folds = (
+                auto_detect_folds(folder, checkpoint_name=checkpoint_name)
+                if selected_folds is None
+                else selected_folds
+            )
             resolved_configuration = (
                 detect_configuration(
-                    folder, folds=selected_folds, checkpoint_name=checkpoint_name
+                    folder, folds=monitored_folds, checkpoint_name=checkpoint_name
                 )
                 if configuration is None
                 else configuration
@@ -539,25 +669,33 @@ class NnUNetModel:
             folder, resolved_configuration, selected_folds, checkpoint_name,
             resolved_profile, precision, step_fraction, use_mirroring,
         )
+        self._monitored_folds = monitored_folds
         options = self._options
         with _reported_as("dependency"):
             runtime_info()
             mx, _ = import_mlx()
         mx.reset_peak_memory()
         with _reported_as("asset"):
-            self._signature = _source_signature(options.folder, checkpoint_name)
+            self._signature = _source_signature(
+                options.folder, checkpoint_name, self._monitored_folds
+            )
             bundle = load_model_bundle(
                 options.folder, configuration=options.configuration, folds=options.folds,
                 checkpoint_name=checkpoint_name, source_profile=options.source_profile,
                 precision=precision,
             )
-            if _source_signature(options.folder, checkpoint_name) != self._signature:
+            if (
+                _source_signature(options.folder, checkpoint_name, self._monitored_folds)
+                != self._signature
+            ):
                 raise ContractError("Model files changed while loading; load the model again")
         if not use_mirroring:
             bundle = replace(bundle, mirroring_axes=())
-        self._state: ModelFolderPredictor | None = ModelFolderPredictor(
-            bundle, step_fraction=step_fraction, accumulation=ACCUMULATION, patch_size=patch_size
-        )
+        with _reported_as("execution"):
+            self._state: ModelFolderPredictor | None = ModelFolderPredictor(
+                bundle, step_fraction=step_fraction, accumulation=ACCUMULATION,
+                patch_size=patch_size,
+            )
 
     def run(
         self, *, image_paths: Sequence[PathLike], output_dir: PathLike,
@@ -572,6 +710,8 @@ class NnUNetModel:
     def segment_case(
         self, *, image_paths: Sequence[PathLike], output_dir: PathLike, overwrite: bool,
         save_probabilities: bool = False, grid_of: str = "image_paths",
+        case_adapter: CaseAdapter | None = None,
+        named_model: NamedModel | None = None,
     ) -> RunResult:
         """Segment one case; ``grid_of`` names the caller's input argument for the mask grid.
 
@@ -583,10 +723,14 @@ class NnUNetModel:
         if state is None:
             raise RuntimeError("nnU-Net model is closed")
         with _reported_as("asset"):
-            if _source_signature(options.folder, options.checkpoint_name) != self._signature:
+            if (
+                _source_signature(options.folder, options.checkpoint_name, self._monitored_folds)
+                != self._signature
+            ):
                 raise ContractError("Model files changed after loading; load the model again")
         return segment_case(
-            prepared=state, grid_of=grid_of, weights_path=options.folder,
+            prepared=state, named_model=named_model, grid_of=grid_of, weights_path=options.folder,
+            case_adapter=case_adapter,
             image_paths=image_paths,
             output_dir=output_dir, overwrite=overwrite, save_probabilities=save_probabilities,
             configuration=options.configuration, folds=options.folds,

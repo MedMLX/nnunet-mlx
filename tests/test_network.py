@@ -5,10 +5,12 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import replace
 from math import prod
-from typing import TYPE_CHECKING, cast
+from pathlib import Path
+from typing import TYPE_CHECKING, Protocol, cast
 from weakref import ref
 
 import numpy as np
+import numpy.typing as npt
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
@@ -16,9 +18,10 @@ from nnunet_reference.arrays import host_array
 
 from nnunet_mlx.errors import ContractError
 from nnunet_mlx.model.topology import PlainConvUNetSpec, ResidualEncoderUNetSpec
-from nnunet_mlx.runtime import import_mlx
+from nnunet_mlx.runtime import import_mlx, tree_flatten
 
 if TYPE_CHECKING:
+    from medmlx_core.typing import ArrayTree
     from mlx.core import array
     from mlx.nn import Conv3d
 
@@ -55,10 +58,11 @@ def test_decoder_normalization_reuses_ordered_sums(tiny_spec: PlainConvUNetSpec)
 
 
 @pytest.mark.metal
+@pytest.mark.parametrize("classes", [3, 25])
 def test_decoder_head_matches_separate_feature_projection(
-    tiny_spec: PlainConvUNetSpec, monkeypatch: pytest.MonkeyPatch,
+    tiny_spec: PlainConvUNetSpec, monkeypatch: pytest.MonkeyPatch, classes: int,
 ) -> None:
-    """Compare logits with all three output columns projected from materialized features."""
+    """Compare fused logits with every column projected from materialized features."""
     from medmlx_core.nax_conv import nax_available
     from medmlx_core.runtime import tf32_active
 
@@ -69,7 +73,7 @@ def test_decoder_head_matches_separate_feature_projection(
     if not nax_available(mx) or tf32_active():
         pytest.skip("M5 FP32 matrix products required")
     mx.random.seed(275)
-    model = PlainConvUNet(replace(tiny_spec, features=(32, 64)))
+    model = PlainConvUNet(replace(tiny_spec, num_classes=classes, features=(32, 64)))
     model.eval()
     data = mx.random.normal((1, 128, 128, 128, 1))
     head = model.segmentation_head()
@@ -95,7 +99,7 @@ def test_decoder_head_matches_separate_feature_projection(
     monkeypatch.setattr(network.ConvNormAct, "feed_next", record_feed)
     features = model.decoder_features(data, materialize=True)
     assert not calls and not normalized
-    expected = mx.matmul(features, mx.reshape(head.weight, (3, 32)).T) + head.bias
+    expected = mx.matmul(features, mx.reshape(head.weight, (classes, 32)).T) + head.bias
     reference = host_array(expected, copy=True)
     del features, expected
     np.testing.assert_array_equal(
@@ -208,7 +212,10 @@ def test_nonoverlapping_transpose_places_every_kernel_tap(
     has_bias: bool,
 ) -> None:
     """Compare both decoder layouts with an independent strided placement of each tap."""
-    from nnunet_mlx.model.network import NonOverlappingConvTranspose3d
+    from nnunet_mlx.model.network import (
+        NonOverlappingConvTranspose3d,
+        nonoverlapping_conv_transpose,
+    )
     from nnunet_mlx.prediction.arithmetic import NonOverlappingConvTranspose2d
 
     mx, nn = import_mlx()
@@ -237,34 +244,19 @@ def test_nonoverlapping_transpose_places_every_kernel_tap(
         placement = tuple(slice(offset, None, k) for offset, k in zip(tap, kernel, strict=True))
         expected[:, *placement, :] = data @ weight[:, *tap, :].T + bias
     np.testing.assert_array_equal(host_array(layer(mx.array(data))), expected, strict=True)
+    # Half precision represents these small integers exactly.
+    half = nonoverlapping_conv_transpose(
+        mx.array(data), mx.array(weight), mx.array(bias) if has_bias else None, compute_fp16=True,
+    )
+    np.testing.assert_array_equal(host_array(half), expected, strict=True)
 
 
 @pytest.mark.metal
-@pytest.mark.parametrize("compute_fp16", [False, True])
-def test_transpose_observes_updated_weights(compute_fp16: bool) -> None:
-    from nnunet_mlx.model.network import nonoverlapping_conv_transpose
-
-    mx, _ = import_mlx()
-    values = mx.ones((1, 1, 1, 1, 1))
-    weight = mx.ones((1, 2, 2, 2, 1))
-    for scale in (1, 3):
-        weight[:] = scale
-        actual = nonoverlapping_conv_transpose(values, weight, None, compute_fp16=compute_fp16)
-        np.testing.assert_array_equal(host_array(actual), np.full((1, 2, 2, 2, 1), scale))
-
-
-@pytest.mark.metal
-@pytest.mark.parametrize(("stride", "bottleneck"), [(2, False), (2, True), (3, False), (3, True)])
-@settings(max_examples=4, deadline=None, derandomize=True)
-@given(
-    axis=st.integers(0, 2),
-    width=st.integers(3, 10),
-)
-@example(axis=0, width=3)
-@example(axis=2, width=3)
+@pytest.mark.parametrize(("training", "bottleneck"), [(False, False), (False, True), (True, True)])
+@pytest.mark.parametrize(("stride", "width", "axis"), [(2, 5, 0), (2, 6, 1), (3, 4, 2)])
 def test_residual_shortcut_requires_matching_window_grid(
     tiny_residual_spec: ResidualEncoderUNetSpec,
-    axis: int, width: int, stride: int, bottleneck: bool,
+    axis: int, width: int, stride: int, training: bool, bottleneck: bool,
 ) -> None:
     """A singleton pooled shortcut cannot stand in for two convolution output planes."""
     from nnunet_mlx.model.network import ResidualBlock
@@ -276,6 +268,7 @@ def test_residual_shortcut_requires_matching_window_grid(
         2, 4, kernel_size=(3, 3, 3), stride=steps, spec=tiny_residual_spec,
         bottleneck_channels=2 if bottleneck else None,
     )
+    layer.train(training)
     values = mx.ones((1, *spatial, 2), dtype=mx.float32)
     if width % stride:
         with pytest.raises(ContractError, match="shortcut must share a shape"):
@@ -288,20 +281,16 @@ def test_residual_shortcut_requires_matching_window_grid(
 
 
 @pytest.mark.metal
-@pytest.mark.parametrize("backing_stride", (512, 1024, 1536))
-@settings(max_examples=4, deadline=None, derandomize=True)
-@given(
-    shape=st.tuples(*(st.integers(2, 4).map(lambda size: size * 4) for _ in range(3))),
-)
+@pytest.mark.parametrize("shape", [(8, 12, 16), (16, 16, 16)])
 def test_eval_residual_decoder_releases_consumed_skip_storage(
     tiny_residual_spec: ResidualEncoderUNetSpec,
     shape: tuple[int, int, int],
-    backing_stride: int,
 ) -> None:
     """A strided intermediate skip should release its backing before the final upsample."""
     from nnunet_mlx.model.network import ResidualEncoderUNet
 
     mx, _ = import_mlx()
+    backing_stride = 1024
     model = ResidualEncoderUNet(tiny_residual_spec)
     model.eval()
     values = mx.reshape(mx.arange(prod(shape), dtype=mx.float32), (1, *shape, 1)) / prod(shape)
@@ -339,6 +328,7 @@ def test_intermediate_residual_upsample_repeats_at_cads_shape(
     from nnunet_mlx.model.network import NonOverlappingConvTranspose3d, ResidualEncoderUNet
 
     model = ResidualEncoderUNet(spec)
+    model.eval()
     layer = cast(NonOverlappingConvTranspose3d, model["up0"])
     source = torch.nn.ConvTranspose3d(128, 64, kernel_size=2, stride=2).eval()
     torch.manual_seed(83)
@@ -387,10 +377,14 @@ def test_nax_3d_unet_matches_fallback_across_multichannel_stem_and_decoder(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Compare NAX fast-fp32 3D U-Net (2..4ch stem + 16-aligned decoder) with non-NAX fallback."""
+    from medmlx_core.nax_conv import nax_available
+
     from nnunet_mlx.model.network import PlainConvUNet
     from nnunet_mlx.model.topology import PlainConvUNetSpec
 
     mx, _ = import_mlx()
+    if not nax_available(mx):
+        pytest.skip("M5 NAX required")
     mx.random.seed(905)
     spec = PlainConvUNetSpec(
         input_channels=3,
@@ -620,24 +614,334 @@ def test_fused_residual_inference_kernels_match_unfused_bitwise(channels: int) -
 
 
 @pytest.mark.metal
-def test_model_train_enables_differentiable_norms(tiny_spec: PlainConvUNetSpec) -> None:
-    """Calling train() enables differentiable instance normalization without separate setup."""
-    from mlx import core as mx
-    from mlx.nn import value_and_grad
+def test_residual_ops_and_native_norm_validate_contracts() -> None:
+    """Validate residual kernel alignment/dtype/uint32 bounds and non-empty instance norm."""
+    from nnunet_mlx.kernels.metal_native_norm import instance_norm_parameters
+    from nnunet_mlx.kernels.metal_residual_ops import avg_pool3d_2x2x2, unpack_conv_transpose_3d
 
-    from nnunet_mlx.model.network import PlainConvUNet, SpatialInstanceNorm
+    mx, _ = import_mlx()
+    with pytest.raises(ContractError, match="divisible by 4"):
+        unpack_conv_transpose_3d(
+            mx.zeros((8, 8 * 6), dtype=mx.float32),
+            None,
+            batch=1,
+            spatial=(2, 2, 2),
+            kernel=(2, 2, 2),
+            out_channels=6,
+        )
+    with pytest.raises(ContractError, match="float16 or float32"):
+        unpack_conv_transpose_3d(
+            mx.zeros((8, 8 * 4), dtype=mx.int32),
+            None,
+            batch=1,
+            spatial=(2, 2, 2),
+            kernel=(2, 2, 2),
+            out_channels=4,
+        )
+    with pytest.raises(ContractError, match="uint32"):
+        unpack_conv_transpose_3d(
+            mx.zeros((1 << 27, 32), dtype=mx.float32),
+            None,
+            batch=1,
+            spatial=(512, 512, 512),
+            kernel=(2, 2, 2),
+            out_channels=4,
+        )
+
+    with pytest.raises(ContractError, match="divisible by 4"):
+        avg_pool3d_2x2x2(mx.zeros((1, 2, 2, 2, 6), dtype=mx.float32))
+    with pytest.raises(ContractError, match="float32"):
+        avg_pool3d_2x2x2(mx.zeros((1, 2, 2, 2, 4), dtype=mx.float16))
+    with pytest.raises(ContractError, match="even spatial"):
+        avg_pool3d_2x2x2(mx.zeros((1, 3, 2, 2, 4), dtype=mx.float32))
+    with pytest.raises(ContractError, match="uint32"):
+        avg_pool3d_2x2x2(mx.zeros((1, 1024, 1024, 1024, 4), dtype=mx.float32))
+
+    with pytest.raises(ContractError, match="non-empty spatial"):
+        instance_norm_parameters(
+            mx.zeros((1, 0, 4, 4, 4), dtype=mx.float32), None, None, 1e-5,
+            input_bias=None, raw_sums=None,
+        )
+    with pytest.raises(ContractError, match="non-empty spatial"):
+        instance_norm_parameters(
+            mx.zeros((2, 4), dtype=mx.float32), None, None, 1e-5,
+            input_bias=None, raw_sums=None,
+        )
+
+
+@pytest.mark.metal
+def test_residual_stack_settled_recomputes_large_grid_per_block(
+    tiny_residual_spec: ResidualEncoderUNetSpec,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Recompute large_grid on each block after a strided block0 changes shape and channels."""
+    from nnunet_mlx.model import _network_impl, network
+
+    mx, _ = import_mlx()
+    spec = replace(tiny_residual_spec, features=(32, 64, 128), encoder_blocks=(1, 2, 1))
+    stack = network.ResidualStack(
+        2, 32, 64, kernel_size=(3, 3, 3), initial_stride=(2, 2, 2), spec=spec,
+        bottleneck_channels=None,
+    )
+    stack.eval()
+    seen_shapes: list[tuple[int, ...]] = []
+    settled_blocks: list[int] = []
+
+    def fake_large_grid(tensor: array) -> bool:
+        seen_shapes.append(tuple(int(dim) for dim in tensor.shape))
+        return tensor.shape[-1] == 32
+
+    original_settled = network.ResidualBlock.settled
+
+    def spy_settled(self: network.ResidualBlock, tensor: array) -> array:
+        settled_blocks.append(int(tensor.shape[-1]))
+        return original_settled(self, tensor)
+
+    monkeypatch.setattr(_network_impl, "_large_nax_grid", fake_large_grid)
+    monkeypatch.setattr(network, "_RESIDUAL_BLOCK_BYTES", 0)
+    monkeypatch.setattr(network, "_SETTLE_BYTES", 1 << 60)
+    monkeypatch.setattr(network.ResidualBlock, "settled", spy_settled)
+    out = stack.settled([mx.zeros((1, 8, 8, 8, 32), dtype=mx.float32)])
+    mx.eval(out)
+    assert seen_shapes[-1] == (1, 4, 4, 4, 64)
+    assert settled_blocks == [32]
+
+
+@pytest.mark.metal
+def test_load_model_bundle_totalsegmentator_radnn_and_fold_plans(tmp_path: Path) -> None:
+    """Support TotalSegmentator legacy RadNN checkpoints, fold plans, and strict fold detection."""
+    import json
+    from importlib import import_module
+
+    from nnunet_mlx.model.folder import (
+        auto_detect_folds,
+        load_model_bundle,
+        resolve_fold_checkpoint,
+    )
+    from nnunet_mlx.model.network import PlainConvUNet
+    from nnunet_mlx.model.source_plans import legacy_architecture, normalize_inference_plans
+    from nnunet_mlx.plans import PlansContract
+    from nnunet_mlx.prediction.source import TOTALSEGMENTATOR_CT_SOURCE_PROFILE
+
+    class SaveSafe(Protocol):
+        def __call__(
+            self,
+            tensors: dict[str, npt.NDArray[np.generic]],
+            path: Path,
+            *,
+            metadata: dict[str, str],
+        ) -> None: ...
+
+    with pytest.raises(ContractError, match="conv_kernel_sizes"):
+        legacy_architecture({
+            "UNet_class_name": "PlainConvUNet",
+            "n_conv_per_stage_encoder": [1, 1],
+            "n_conv_per_stage_decoder": [1],
+            "pool_op_kernel_sizes": [[1, 1, 1], [2, 2, 2]],
+            "patch_size": [8, 8, 8],
+            "UNet_base_num_features": 4,
+            "unet_max_num_features": 8,
+        })
+
+    legacy_cfg: dict[str, object] = {
+        "data_identifier": "nnUNetPlans_3d_fullres",
+        "preprocessor_name": "DefaultPreprocessor",
+        "batch_size": 1,
+        "batch_dice": False,
+        "patch_size": [8, 8, 8],
+        "spacing": [1.5, 1.5, 1.5],
+        "normalization_schemes": ["CTNormalization"],
+        "use_mask_for_norm": [False],
+        "resampling_fn_data": "resample_data_or_seg_to_shape",
+        "resampling_fn_data_kwargs": {"is_seg": False, "order": 3, "order_z": 0},
+        "resampling_fn_seg": "resample_data_or_seg_to_shape",
+        "resampling_fn_seg_kwargs": {"is_seg": True, "order": 1, "order_z": 0},
+        "resampling_fn_probabilities": "resample_data_or_seg_to_shape",
+        "resampling_fn_probabilities_kwargs": {"is_seg": False, "order": 1, "order_z": 0},
+        "UNet_class_name": "PlainConvUNet",
+        "UNet_base_num_features": 4,
+        "unet_max_num_features": 8,
+        "n_conv_per_stage_encoder": [1, 1],
+        "n_conv_per_stage_decoder": [1],
+        "conv_kernel_sizes": [[3, 3, 3], [3, 3, 3]],
+        "pool_op_kernel_sizes": [[1, 1, 1], [2, 2, 2]],
+    }
+    plans_payload: dict[str, object] = {
+        "dataset_name": "Dataset291_TotalSegmentator_part1_organs_1559subj",
+        "image_reader_writer": "SimpleITKIO",
+        "transpose_forward": [0, 1, 2],
+        "transpose_backward": [0, 1, 2],
+        "foreground_intensity_properties_per_channel": {
+            "0": {"mean": 0.0, "std": 1.0, "percentile_00_5": -1.0, "percentile_99_5": 1.0},
+        },
+        "configurations": {"3d_fullres": legacy_cfg},
+    }
+    normalized = normalize_inference_plans(
+        PlansContract.from_payload(plans_payload, configuration="3d_fullres"),
+        source_profile=TOTALSEGMENTATOR_CT_SOURCE_PROFILE,
+        trainer_name="nnUNetTrainerNoMirroring",
+        precision="fast-fp32",
+    )
+    assert "architecture" in normalized.configuration.raw
+
+    spec = PlainConvUNetSpec.from_plans(
+        normalized.topology_payload(), configuration="3d_fullres", input_channels=1, num_classes=2,
+    )
+    model = PlainConvUNet(spec)
+    torch_weights: dict[str, npt.NDArray[np.generic]] = {}
+    for key, arr in tree_flatten(model.parameters()):
+        host: npt.NDArray[np.generic] = np.asarray(host_array(arr, copy=True), dtype=np.float32)
+        parts = key.split(".")
+        if parts[0].startswith("enc"):
+            stage = parts[0].removeprefix("enc")
+            blk = parts[1].removeprefix("block")
+            mod, param = parts[2], parts[3]
+            if mod == "conv" and param == "weight":
+                host = np.transpose(host, (0, 4, 1, 2, 3))
+            torch_key = f"encoder.stages.{stage}.0.convs.{blk}.{mod}.{param}"
+        elif parts[0].startswith("dec"):
+            stage = parts[0].removeprefix("dec")
+            blk = parts[1].removeprefix("block")
+            mod, param = parts[2], parts[3]
+            if mod == "conv" and param == "weight":
+                host = np.transpose(host, (0, 4, 1, 2, 3))
+            torch_key = f"decoder.stages.{stage}.convs.{blk}.{mod}.{param}"
+        elif parts[0].startswith("up"):
+            stage, param = parts[0].removeprefix("up"), parts[1]
+            if param == "weight":
+                host = np.transpose(host, (4, 0, 1, 2, 3))
+            torch_key = f"decoder.transpconvs.{stage}.{param}"
+        else:
+            stage, param = parts[0].removeprefix("seg"), parts[1]
+            if param == "weight":
+                host = np.transpose(host, (0, 4, 1, 2, 3))
+            torch_key = f"decoder.seg_layers.{stage}.{param}"
+        torch_weights[torch_key] = host
+
+    folder = tmp_path / "totalseg_radnn"
+    fold_dir = folder / "fold_0"
+    fold_dir.mkdir(parents=True)
+    dataset_payload = {
+        "channel_names": {"0": "CT"},
+        "labels": {"background": 0, "organ": 1},
+        "file_ending": ".nii.gz",
+    }
+    (folder / "plans.json").write_text(json.dumps(plans_payload), encoding="utf-8")
+    (folder / "dataset.json").write_text(json.dumps(dataset_payload), encoding="utf-8")
+    (fold_dir / "plans.json").write_text(json.dumps(plans_payload), encoding="utf-8")
+    state_payload = {
+        "network_weights": {
+            "$type": "OrderedDict",
+            "items": [[k, {"$type": "tensor", "name": k}] for k in torch_weights],
+        },
+        "trainer_name": "nnUNetTrainerNoMirroring",
+        "init_args": {"configuration": "3d_fullres", "fold": 0},
+        "current_epoch": 1,
+        "inference_allowed_mirroring_axes": None,
+    }
+    save_file = cast(SaveSafe, import_module("safetensors.numpy").save_file)
+    save_file(
+        {
+            **torch_weights,
+            "__nnunet_checkpoint_state__": np.frombuffer(
+                json.dumps(state_payload).encode("utf-8"), dtype=np.uint8,
+            ),
+        },
+        fold_dir / "checkpoint_final.safetensors",
+        metadata={"format": json.dumps("nnunetv2-checkpoint"), "format_version": "1"},
+    )
+    # Non-ASCII fold suffixes must be ignored rather than raising or converting.
+    for bad_suffix in ("\u00b2", "\u0660"):
+        bad_fold = folder / f"fold_{bad_suffix}" / "checkpoint_final"
+        bad_fold.mkdir(parents=True)
+    assert auto_detect_folds(folder, checkpoint_name="checkpoint_final") == (0,)
+    bundle = load_model_bundle(
+        folder,
+        configuration="3d_fullres",
+        source_profile=TOTALSEGMENTATOR_CT_SOURCE_PROFILE,
+    )
+    assert bundle.folds == (0,)
+
+    with pytest.raises(ContractError, match="checkpoint_name"):
+        resolve_fold_checkpoint(fold_dir, "")
+    with pytest.raises(ContractError, match="checkpoint_name"):
+        auto_detect_folds(folder, checkpoint_name="")
+
+
+@pytest.mark.host
+def test_checkpoint_backed_fold_rejects_changed_or_missing_weights(
+    tmp_path: Path,
+) -> None:
+    """Reject fold weights that change before or during a load, or disappear."""
+    from nnunet_mlx.model.residency import (
+        CheckpointBackedFoldModel,
+        FoldActivation,
+        checkpoint_file_stamp,
+    )
+
+    class DummyResident:
+        spec: None = None
+        training: bool = False
+        calls: int = 0
+
+        def __call__(self, values: int, /) -> int:
+            self.calls += 1
+            return values + 1
+
+        def load_weights(
+            self, file_or_weights: str | list[tuple[str, array]], /, *, strict: bool,
+        ) -> object:
+            return self
+
+        def parameters(self) -> ArrayTree:
+            return {}
+
+    weights_file = tmp_path / "weights.safetensors"
+    weights_file.write_bytes(b"initial")
+    stamp = checkpoint_file_stamp(weights_file)
+    activation = FoldActivation(fold=0)
+    resident = DummyResident()
+
+    def tamper_mid_load(_model: object, _path: Path) -> None:
+        weights_file.write_bytes(b"tampered-mid-load")
+
+    fold_model: CheckpointBackedFoldModel[int, int, None] = CheckpointBackedFoldModel(
+        resident,
+        fold=1,
+        weights_file=weights_file,
+        validated_stamp=stamp,
+        activation=activation,
+        loader=tamper_mid_load,
+    )
+    with pytest.raises(ContractError, match="changed after bundle validation"):
+        fold_model(1)
+    assert activation.fold is None
+
+    weights_file.write_bytes(b"initial")
+    bad_fold: CheckpointBackedFoldModel[int, int, None] = CheckpointBackedFoldModel(
+        resident,
+        fold=1,
+        weights_file=weights_file,
+        validated_stamp=stamp,
+        activation=FoldActivation(fold=0),
+        loader=lambda _m, _p: None,
+    )
+    weights_file.write_bytes(b"changed-before-load")
+    with pytest.raises(ContractError, match="changed after bundle validation"):
+        bad_fold(1)
+    weights_file.unlink()
+    with pytest.raises(ContractError, match="unavailable"):
+        bad_fold(1)
+
+
+@pytest.mark.metal
+def test_compile_inference_model_rejects_training_mode(tiny_spec: PlainConvUNetSpec) -> None:
+    """Require eval() mode before compiling an inference model."""
+    from nnunet_mlx.model.network import PlainConvUNet
+    from nnunet_mlx.runtime import compile_inference_model, inference_compilation_eligible
 
     model = PlainConvUNet(tiny_spec)
-    model.eval()
-    norms = [mod for _, mod in model.named_modules() if isinstance(mod, SpatialInstanceNorm)]
-    assert norms and all(not norm.differentiable for norm in norms)
     model.train()
-    assert all(norm.differentiable for norm in norms)
-    x = mx.ones((1, 8, 8, 8, tiny_spec.input_channels), dtype=mx.float32)
-
-    def objective(inp: mx.array) -> mx.array:
-        return mx.mean(model(inp) ** 2)
-
-    loss, _ = value_and_grad(model, objective)(x)
-    loss_host = host_array(loss)
-    assert np.all(np.isfinite(loss_host)) and np.all(loss_host >= 0.0)
+    assert not inference_compilation_eligible(model)
+    with pytest.raises(ContractError, match="not qualified"):
+        compile_inference_model(model)

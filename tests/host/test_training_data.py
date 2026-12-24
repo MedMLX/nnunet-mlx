@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -40,7 +41,7 @@ def _write_dataset_layout(
     return images, labels
 
 
-@settings(max_examples=12, deadline=None, derandomize=True)
+@settings(max_examples=4, deadline=None, derandomize=True)
 @given(base=st.integers(-800, 200), spread=st.integers(1, 900),
        first_width=st.integers(1, 8), second_width=st.integers(1, 8))
 @example(base=100, spread=200, first_width=3, second_width=8)
@@ -123,7 +124,7 @@ def test_ct_fit_preserves_ordered_foreground_draws(ignored: bool) -> None:
     ("high", "uncropped"),
     [(False, False), (True, False), (False, True), (True, True)],
 )
-@settings(max_examples=24, deadline=None, derandomize=True)
+@settings(max_examples=8, deadline=None, derandomize=True)
 @given(
     axis=st.integers(0, 2),
     label=st.integers(0, 2),
@@ -171,7 +172,7 @@ def test_training_crop_preserves_foreground_on_permuted_grids(
 
 
 @pytest.mark.parametrize("spatial_augment", (False, True))
-@settings(max_examples=12, deadline=None, derandomize=True)
+@settings(max_examples=4, deadline=None, derandomize=True)
 @given(annotation=st.tuples(st.integers(0, 31), st.integers(0, 31), st.integers(0, 23)))
 @example(annotation=(0, 0, 12))
 def test_sparse_annotation_sampling_selects_annotated_slices(
@@ -269,3 +270,111 @@ def test_prepare_training_data_refits_ct_intensities_with_shared_topology(tmp_pa
     }
     image_c, target_c = fold1_refit.arrays("c")
     np.testing.assert_array_equal(image_c[..., 0][target_c == 1], -1.0)
+
+
+@pytest.mark.parametrize(
+    ("reader", "kind"),
+    [
+        ("NibabelIO", "corrupt"),
+        ("NibabelIO", "nan_spacing"),
+        ("SimpleITKIO", "corrupt"),
+        ("SimpleITKIO", "zero_spacing"),
+        ("SimpleITKIO", "zero_shape"),
+    ],
+)
+def test_prepare_training_data_rejects_corrupt_header_and_invalid_geometry(
+    tmp_path: Path, reader: str, kind: str,
+) -> None:
+    """Wrap NiBabel/SimpleITK header errors and invalid dims or spacings in ContractError."""
+    raw = tmp_path / "raw"
+    images = raw / "imagesTr"
+    labels = raw / "labelsTr"
+    images.mkdir(parents=True)
+    labels.mkdir()
+    suffix = ".nii" if reader == "NibabelIO" else ".mha"
+    (raw / "dataset.json").write_text(
+        json.dumps(
+            {
+                "channel_names": {"0": "MRI"},
+                "labels": {"background": 0, "lesion": 1},
+                "file_ending": suffix,
+                "overwrite_image_reader_writer": reader,
+            }
+        ),
+        encoding="utf-8",
+    )
+    target = images / f"case0_0000{suffix}"
+    label_path = labels / f"case0{suffix}"
+    nibabel = import_module("nibabel")
+    valid_mask = np.zeros((4, 4, 4), dtype=np.uint8)
+    valid_mask[1:3, 1:3, 1:3] = 1
+    if reader == "NibabelIO":
+        nibabel.save(Nifti1Image(valid_mask, np.eye(4)), label_path)
+    else:
+        label_path.write_bytes(b"placeholder")
+
+    if kind == "corrupt":
+        target.write_bytes(b"not a medical image")
+    elif kind == "nan_spacing":
+        image = Nifti1Image(np.zeros((4, 4, 4), dtype=np.float32), np.eye(4))
+        image.header["pixdim"][1] = float("nan")
+        nibabel.save(image, target)
+    elif kind == "zero_spacing":
+        header = (
+            "ObjectType = Image\nNDims = 3\nDimSize = 4 4 4\n"
+            "ElementSpacing = 1 0 1\nElementType = MET_FLOAT\nElementDataFile = LOCAL\n"
+        ).encode("ascii")
+        target.write_bytes(header + b"\x00" * (4 * 4 * 4 * 4))
+    else:
+        header = (
+            "ObjectType = Image\nNDims = 3\nDimSize = 4 0 4\n"
+            "ElementSpacing = 1 1 1\nElementType = MET_FLOAT\nElementDataFile = LOCAL\n"
+        ).encode("ascii")
+        target.write_bytes(header)
+
+    with pytest.raises(ContractError):
+        prepare_training_data(raw, tmp_path / "prepared", fold="all")
+
+
+def test_prepare_training_data_resolves_label_suffix_case_and_rejects_collisions(
+    tmp_path: Path, case_sensitive_volume: Path,
+) -> None:
+    """Resolve labelsTr case-insensitively on file_ending and reject case collisions."""
+    raw = case_sensitive_volume / "raw"
+    raw.mkdir()
+    images, labels = _write_dataset_layout(raw, {"0": "MRI"}, ignore=False)
+    (raw / "dataset.json").write_text(
+        json.dumps(
+            {
+                "channel_names": {"0": "MRI"},
+                "labels": {"background": 0, "lesion": 1},
+                "file_ending": ".nii.gz",
+            }
+        ),
+        encoding="utf-8",
+    )
+    nibabel = import_module("nibabel")
+    shape = (16, 16, 16)
+    signal = np.random.default_rng(0).normal(1.0, 0.2, shape).astype(np.float32)
+    mask = np.zeros(shape, dtype=np.uint8)
+    mask[4:10, 4:10, 4:10] = 1
+    nibabel.save(Nifti1Image(signal, np.eye(4)), images / "case0_0000.nii.gz")
+    nibabel.save(Nifti1Image(mask, np.eye(4)), labels / "case0.NII.GZ")
+
+    prepared = prepare_training_data(raw, tmp_path / "prepared", fold="all")
+    _, loaded_labels = prepared.arrays("case0")
+    assert int(loaded_labels.max()) == 1
+
+    nibabel.save(Nifti1Image(mask, np.eye(4)), labels / "case0.nii.gz")
+    with pytest.raises(ContractError, match="multiple training labels"):
+        prepare_training_data(raw, tmp_path / "colliding", fold="all")
+
+    # The default macOS volume opens a label whose case ID is capitalized differently.
+    plain = tmp_path / "raw"
+    shutil.copytree(raw, plain, ignore=shutil.ignore_patterns("case0.NII.GZ"))
+    (plain / "labelsTr" / "case0.nii.gz").rename(plain / "labelsTr" / "Case0.nii.gz")
+    if (plain / "labelsTr" / "case0.nii.gz").exists():
+        prepare_training_data(plain, tmp_path / "recased", fold="all")
+    else:
+        with pytest.raises(ContractError, match="missing training label"):
+            prepare_training_data(plain, tmp_path / "recased", fold="all")

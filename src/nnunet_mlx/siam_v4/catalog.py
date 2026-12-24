@@ -1,6 +1,6 @@
 """Pinned SIAM v4 upstream catalog, region selection, and selective file planning.
 
-Matches upstream SIAM commit ``0d3e032a8bd74ceb56683d9defab696406284abd`` and
+Matches upstream SIAM tag ``v0.4`` (commit ``44c72643424f19cadc41885b7871830929d6bec9``) and
 Hugging Face ``RomainValabregue/siam-model-v04`` revision
 ``e8f482dbae230d2b7276cfd1f9ec5942cb6ab781``.
 """
@@ -14,7 +14,7 @@ from typing import cast
 from nnunet_mlx.errors import ContractError
 
 UPSTREAM_SIAM_REPO = "https://github.com/romainVala/SIAM"
-UPSTREAM_SIAM_COMMIT = "0d3e032a8bd74ceb56683d9defab696406284abd"
+UPSTREAM_SIAM_COMMIT = "44c72643424f19cadc41885b7871830929d6bec9"
 UPSTREAM_NNUNET_COMMIT = "9920db74331c3a8a6813357c9ba4fde5e5104998"
 HF_REPO = "RomainValabregue/siam-model-v04"
 HF_REVISION = "e8f482dbae230d2b7276cfd1f9ec5942cb6ab781"
@@ -40,7 +40,7 @@ TISSUE_LABELS: dict[int, str] = {
 }
 
 REGION_ALIASES: dict[str, str] = {
-    "GM_AssN": "GM_vascular",
+    "GM_vascular": "GM_AssN",
 }
 
 # Canonical public region names shown to users, in upstream sorted order.
@@ -121,7 +121,7 @@ REGION_MODELS: tuple[ModelSpec, ...] = (
         spacing_mm=(0.5, 0.5, 0.5),
         region_name="CSF",
         tissue_label="CSF",
-        output_subdir="pred_reg_CSF_vascular_P2",
+        output_subdir="reg_CSF",
         pool_level=2,
         force_no_background=True,
     ),
@@ -134,7 +134,7 @@ REGION_MODELS: tuple[ModelSpec, ...] = (
         spacing_mm=(1.0, 1.0, 1.0),
         region_name="GM_allen",
         tissue_label="GM",
-        output_subdir="pred_reg_GM_allen_P4",
+        output_subdir="reg_GM_Allen",
         pool_level=4,
         force_no_background=True,
     ),
@@ -145,9 +145,9 @@ REGION_MODELS: tuple[ModelSpec, ...] = (
         configuration="3d_fullres",
         folds=(0, 1, 2),
         spacing_mm=(1.0, 1.0, 1.0),
-        region_name="GM_vascular",
+        region_name="GM_AssN",
         tissue_label="GM",
-        output_subdir="pred_reg_GM_vascular_P4",
+        output_subdir="reg_GM_AssN",
         pool_level=4,
         force_no_background=True,
     ),
@@ -160,7 +160,7 @@ REGION_MODELS: tuple[ModelSpec, ...] = (
         spacing_mm=(1.0, 1.0, 1.0),
         region_name="CSF",
         tissue_label="CSF",
-        output_subdir="pred_reg_CSF_vascular_P4",
+        output_subdir="reg_CSF",
         pool_level=4,
         force_no_background=True,
     ),
@@ -173,7 +173,7 @@ REGION_MODELS: tuple[ModelSpec, ...] = (
         spacing_mm=(1.0, 1.0, 1.0),
         region_name="Cereb",
         tissue_label="Cereb",
-        output_subdir="pred_reg_Cereb_vascular_P4",
+        output_subdir="reg_Cereb",
         pool_level=4,
         force_no_background=True,
     ),
@@ -186,7 +186,7 @@ REGION_MODELS: tuple[ModelSpec, ...] = (
         spacing_mm=(1.0, 1.0, 1.0),
         region_name="Skull",
         tissue_label="Skull",
-        output_subdir="pred_reg_Skull_vascular_P4",
+        output_subdir="reg_Skull",
         pool_level=4,
         force_no_background=True,
     ),
@@ -199,7 +199,7 @@ REGION_MODELS: tuple[ModelSpec, ...] = (
         spacing_mm=(1.0, 1.0, 1.0),
         region_name="Head",
         tissue_label="Head",
-        output_subdir="pred_reg_Head_vascular_P4",
+        output_subdir="reg_Head",
         pool_level=4,
         force_no_background=True,
     ),
@@ -212,7 +212,7 @@ REGION_MODELS: tuple[ModelSpec, ...] = (
         spacing_mm=(0.5, 0.5, 0.5),
         region_name="Head",
         tissue_label="Head",
-        output_subdir="pred_reg_Head_vascular_P2",
+        output_subdir="reg_Head",
         pool_level=2,
         force_no_background=True,
     ),
@@ -225,7 +225,7 @@ REGION_MODELS: tuple[ModelSpec, ...] = (
         spacing_mm=(0.5, 0.5, 0.5),
         region_name="deep_nuclei",
         tissue_label="deep_nuclei",
-        output_subdir="pred_reg_deep_nuclei_vascular_P2",
+        output_subdir="reg_deep_nuclei",
         pool_level=2,
         force_no_background=True,
     ),
@@ -238,7 +238,7 @@ REGION_MODELS: tuple[ModelSpec, ...] = (
         spacing_mm=(1.0, 1.0, 1.0),
         region_name="deep_nuclei",
         tissue_label="deep_nuclei",
-        output_subdir="pred_reg_deep_nuclei_vascular_P4",
+        output_subdir="reg_deep_nuclei",
         pool_level=4,
         force_no_background=True,
     ),
@@ -251,7 +251,7 @@ REGION_MODELS: tuple[ModelSpec, ...] = (
         spacing_mm=(1.0, 1.0, 1.0),
         region_name="Thal",
         tissue_label="Thal",
-        output_subdir="pred_reg_Thal_vascular_P4",
+        output_subdir="reg_Thal",
         pool_level=4,
         force_no_background=True,
     ),
@@ -264,7 +264,7 @@ REGION_MODELS: tuple[ModelSpec, ...] = (
         spacing_mm=(1.0, 1.0, 1.0),
         region_name="WM",
         tissue_label="WM",
-        output_subdir="pred_reg_WM_vascular_P4",
+        output_subdir="reg_WM",
         pool_level=4,
         force_no_background=True,
     ),
@@ -277,7 +277,7 @@ REGION_MODELS: tuple[ModelSpec, ...] = (
         spacing_mm=(0.5, 0.5, 0.5),
         region_name="Lesion",
         tissue_label=None,
-        output_subdir="pred_Lesion_P2",
+        output_subdir="reg_Lesion",
         pool_level=2,
         force_no_background=False,
     ),
@@ -371,6 +371,15 @@ def _select_region_resolution(lowres: bool) -> dict[str, ModelSpec]:
     return {m.region_name: m for m in selected if m.region_name is not None}
 
 
+def regroupable_regions(region_models: Sequence[ModelSpec]) -> tuple[ModelSpec, ...]:
+    """Return sub-regions that merge into ``All_lab_*`` (excludes ``Lesion``)."""
+    return tuple(
+        model
+        for model in region_models
+        if model.tissue_label is not None and model.output_subdir != "reg_Lesion"
+    )
+
+
 def check_one_gm(region_models: Sequence[ModelSpec]) -> None:
     """Reject regrouping when both ``GM_allen`` and ``GM_AssN`` (``GM_vascular``) are selected."""
     gm = [model for model in region_models if model.tissue_label == "GM"]
@@ -418,6 +427,15 @@ def resolve_model_plan(
                 deduped.append(spec)
         chosen_regions = tuple(deduped)
     if regroup_regions:
+        if not chosen_regions:
+            raise ContractError(
+                "regroup_regions=True requires at least one sub-region in regions (not 'none')"
+            )
+        if not regroupable_regions(chosen_regions):
+            raise ContractError(
+                "regroup_regions=True requires at least one sub-region with a tissue label "
+                "(Lesion is kept separate and cannot be regrouped alone)"
+            )
         check_one_gm(chosen_regions)
     tissue = (TISSUE_LOWRES,) if lowres else (TISSUE_LOWRES, TISSUE_CASCADE_FULLRES)
     return ModelPlan(

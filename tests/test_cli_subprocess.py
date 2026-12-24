@@ -89,6 +89,7 @@ def _write_raw_image(path: Path) -> None:
     sitk.WriteImage(image, str(path))
 
 
+@pytest.mark.metal
 def test_model_predict_subprocess_preserves_geometry_and_rejects_overwrite(
     inference_model_folder: InferenceFolder,
 ) -> None:
@@ -261,3 +262,37 @@ def test_model_apply_postprocessing_subprocess_matches_pinned_nnunet_oracle(
     expected = upstream_pp_fn(labels.copy(), [1])
     assert 0 < np.count_nonzero(expected) < np.count_nonzero(labels)
     np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("args", [(), ("model",)])
+def test_cli_no_args_help_emits_no_json_error(args: tuple[str, ...]) -> None:
+    """Invoking the CLI or a command group with no args shows usage without JSON errors."""
+    result = _run_cli(*args)
+    assert result.returncode != 0
+    assert "Usage:" in result.stdout or "Usage:" in result.stderr
+    assert '"error"' not in result.stderr
+
+
+@pytest.mark.host
+def test_cli_help_succeeds() -> None:
+    """Top-level --help exits cleanly with usage text and empty stderr."""
+    result = _run_cli("--help")
+    assert result.returncode == 0
+    assert "Usage:" in result.stdout
+    assert result.stderr == ""
+
+
+@pytest.mark.metal
+def test_runtime_info_cli_reports_metal_gpu() -> None:
+    """runtime info emits valid Metal device metadata in both JSON and text modes."""
+    json_result = _run_cli("runtime", "info", "--json")
+    assert json_result.returncode == 0, json_result.stderr
+    payload = json.loads(json_result.stdout)
+    assert payload["backend"] == "metal"
+    assert "gpu" in str(payload["device"]).lower()
+    assert payload["dtype"] == "float32"
+
+    text_result = _run_cli("runtime", "info")
+    assert text_result.returncode == 0, text_result.stderr
+    assert "backend: metal" in text_result.stdout

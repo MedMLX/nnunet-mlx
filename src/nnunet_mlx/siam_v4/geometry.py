@@ -8,6 +8,10 @@ Torch or TorchIO.
 
 from __future__ import annotations
 
+import io
+import os
+import tempfile
+import zlib
 from collections.abc import Sequence
 from dataclasses import dataclass
 from importlib import import_module
@@ -16,6 +20,7 @@ from typing import Protocol, cast
 
 import numpy as np
 import numpy.typing as npt
+from medmlx_core.errors import InvalidInputError
 from medmlx_core.postprocess import binary_mask_slices
 from medmlx_core.volumes import save_nifti
 
@@ -25,8 +30,20 @@ AUTO_ZOOM_RANGE: tuple[float, float] = (0.7, 1.3)
 AUTO_ZOOM_ISOTROPY_TOL: float = 0.05
 
 
+_SPATIAL_UNIT_SCALE_TO_MM: dict[str, float] = {
+    "unknown": 1.0,
+    "mm": 1.0,
+    "meter": 1000.0,
+    "micron": 1e-3,
+}
+
+
 class _NiftiHeader(Protocol):
     def get_zooms(self) -> tuple[float, ...]: ...
+    def get_xyzt_units(self) -> tuple[str, str]: ...
+    def set_xyzt_units(
+        self, xyz: str | int | None = ..., t: str | int | None = ...
+    ) -> None: ...
 
 
 class _NiftiImage(Protocol):
@@ -37,6 +54,9 @@ class _NiftiImage(Protocol):
     header: _NiftiHeader
 
     def get_fdata(self, dtype: object = ...) -> npt.NDArray[np.floating]: ...
+    def to_filename(self, filename: Path) -> None: ...
+    def to_stream(self, io_obj: io.IOBase) -> None: ...
+    def set_filename(self, filename: str) -> None: ...
 
 
 class _Nibabel(Protocol):
@@ -69,6 +89,11 @@ def _orientations() -> _Orientations:
     return cast(_Orientations, import_module("nibabel.orientations"))
 
 
+def _image_file_error() -> type[Exception]:
+    mod = import_module("nibabel.filebasedimages")
+    return cast(type[Exception], mod.ImageFileError)
+
+
 @dataclass(frozen=True, slots=True)
 class CanonicalGeometry:
     """Grid metadata linking an original-orientation volume to its RAS canonical view."""
@@ -87,9 +112,39 @@ def save_nifti_array(
     affine: npt.NDArray[np.float64],
     path: Path,
 ) -> None:
-    """Write ``(data, affine)`` atomically through ``medmlx_core.volumes.save_nifti``."""
-    nib = import_module("nibabel")
-    save_nifti(nib.Nifti1Image(data, affine), path)
+    """Write ``(data, affine)`` in mm atomically through ``medmlx_core.volumes.save_nifti``."""
+    nib = _nib()
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    suffix = ".nii.gz" if target.name.lower().endswith(".nii.gz") else target.suffix
+    fd, staged_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=suffix, dir=target.parent)
+    os.close(fd)
+    staged = Path(staged_name)
+    try:
+        img = nib.Nifti1Image(data, affine)
+        img.header.set_xyzt_units(xyz="mm")
+        save_nifti(img, staged)
+        os.replace(staged, target)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def _validated_affine_4x4(
+    affine: npt.NDArray[np.float64], *, role: str = "affine"
+) -> npt.NDArray[np.float64]:
+    matrix = np.asarray(affine, dtype=np.float64)
+    if matrix.shape != (4, 4):
+        raise ContractError(f"expected 4x4 {role}, got {matrix.shape}")
+    if not np.isfinite(matrix).all():
+        raise ContractError(f"{role} matrix must contain finite values")
+    linear = matrix[:3, :3]
+    col_norms = np.linalg.norm(linear, axis=0)
+    if not np.all(col_norms > 0.0):
+        raise ContractError(f"{role} matrix has a zero-norm axis")
+    det = float(np.linalg.det(linear))
+    if not np.isfinite(det) or abs(det) <= 1e-12:
+        raise ContractError(f"{role} matrix is singular")
+    return matrix
 
 
 def canonicalize_xyz(
@@ -106,22 +161,25 @@ def canonicalize_xyz(
         raise ContractError("canonicalize_xyz requires at least one 3-D volume")
     nib = _nib()
     orient = _orientations()
-    orig_affine = np.asarray(affine, dtype=np.float64)
-    if orig_affine.shape != (4, 4):
-        raise ContractError(f"expected 4x4 affine, got {orig_affine.shape}")
+    orig_affine = _validated_affine_4x4(affine)
     first_shape = volumes_xyz[0].shape
     if len(first_shape) != 3:
         raise ContractError(f"SIAM v4 expects 3-D volumes, got shape {first_shape}")
     orig_shape = (int(first_shape[0]), int(first_shape[1]), int(first_shape[2]))
-    raw_axcodes = nib.aff2axcodes(orig_affine)
-    axcodes = (str(raw_axcodes[0]), str(raw_axcodes[1]), str(raw_axcodes[2]))
-    ornt = orient.io_orientation(orig_affine)
-    ras = orient.axcodes2ornt(("R", "A", "S"))
-    is_ras = axcodes == ("R", "A", "S")
-    xfm = None if is_ras else orient.ornt_transform(ornt, ras)
-    canon_affine = (
-        orig_affine.copy() if xfm is None else orig_affine @ orient.inv_ornt_aff(xfm, orig_shape)
-    )
+    try:
+        raw_axcodes = nib.aff2axcodes(orig_affine)
+        axcodes = (str(raw_axcodes[0]), str(raw_axcodes[1]), str(raw_axcodes[2]))
+        ornt = orient.io_orientation(orig_affine)
+        ras = orient.axcodes2ornt(("R", "A", "S"))
+        is_ras = axcodes == ("R", "A", "S")
+        xfm = None if is_ras else orient.ornt_transform(ornt, ras)
+        canon_affine = (
+            orig_affine.copy()
+            if xfm is None
+            else orig_affine @ orient.inv_ornt_aff(xfm, orig_shape)
+        )
+    except np.linalg.LinAlgError as error:
+        raise ContractError(f"affine matrix is singular: {error}") from error
     channels: list[npt.NDArray[np.float32]] = []
     canon_shape: tuple[int, int, int] | None = None
     for vol in volumes_xyz:
@@ -152,25 +210,61 @@ def canonicalize_xyz(
     return stacked, geom
 
 
-def load_nifti_xyz(path: Path) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float64]]:
-    """Load one 3-D NIfTI volume as ``(X, Y, Z)`` float32 and ``(4, 4)`` float64 affine."""
+def _load_3d_nifti_image(path: Path, *, kind: str) -> _NiftiImage:
     nib = _nib()
-    img = nib.load(path)
+    image_file_error = _image_file_error()
+    try:
+        img = nib.load(path)
+    except (OSError, EOFError, zlib.error, ValueError, image_file_error) as error:
+        raise InvalidInputError(f"Cannot read NIfTI image {path}: {error}") from error
     if int(img.ndim) != 3:
-        raise ContractError(f"SIAM v4 takes one 3-D NIfTI volume, got shape {img.shape}")
-    data = np.asarray(img.get_fdata(dtype=np.float32), dtype=np.float32)
-    affine = np.asarray(img.affine, dtype=np.float64)
+        raise ContractError(f"{kind}, got shape {img.shape}")
+    return img
+
+
+def _nifti_affine_mm(img: _NiftiImage) -> npt.NDArray[np.float64]:
+    """Return ``img.affine`` normalized to mm using header ``xyzt_units``.
+
+    Both linear voxel axes and translations live in the header's spatial unit.
+    ``mm`` and ``unknown`` preserve the NIfTI millimeter convention unchanged;
+    ``meter`` and ``micron`` scale rows 0..2 while keeping row 3 homogeneous.
+    """
+    try:
+        xyz_unit, _ = img.header.get_xyzt_units()
+    except KeyError as error:
+        raise ValueError(f"unsupported NIfTI spatial unit code {error}") from error
+    scale = _SPATIAL_UNIT_SCALE_TO_MM.get(xyz_unit)
+    if scale is None:
+        raise ValueError(f"unsupported NIfTI spatial unit {xyz_unit!r}")
+    affine = np.array(img.affine, dtype=np.float64, copy=True)
+    if affine.shape != (4, 4):
+        raise ValueError(f"expected 4x4 affine, got {affine.shape}")
+    if scale != 1.0:
+        affine[:3, :] *= scale
+    return affine
+
+
+def load_nifti_xyz(path: Path) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float64]]:
+    """Load one 3-D NIfTI volume as ``(X, Y, Z)`` float32 and ``(4, 4)`` float64 mm affine."""
+    image_file_error = _image_file_error()
+    img = _load_3d_nifti_image(path, kind="SIAM v4 takes one 3-D NIfTI volume")
+    try:
+        data = np.asarray(img.get_fdata(dtype=np.float32), dtype=np.float32)
+        affine = _nifti_affine_mm(img)
+    except (OSError, EOFError, zlib.error, ValueError, image_file_error) as error:
+        raise InvalidInputError(f"Cannot read NIfTI image {path}: {error}") from error
     return data, affine
 
 
 def load_label_nifti_xyz(path: Path) -> tuple[npt.NDArray[np.int32], npt.NDArray[np.float64]]:
-    """Load one 3-D integer label NIfTI volume as ``(X, Y, Z)`` int32 and float64 affine."""
-    nib = _nib()
-    img = nib.load(path)
-    if int(img.ndim) != 3:
-        raise ContractError(f"expected 3-D label NIfTI volume, got shape {img.shape}")
-    data = np.asarray(img.dataobj, dtype=np.int32)
-    affine = np.asarray(img.affine, dtype=np.float64)
+    """Load one 3-D integer label NIfTI volume as ``(X, Y, Z)`` int32 and float64 mm affine."""
+    image_file_error = _image_file_error()
+    img = _load_3d_nifti_image(path, kind="expected 3-D label NIfTI volume")
+    try:
+        data = np.asarray(img.dataobj, dtype=np.int32)
+        affine = _nifti_affine_mm(img)
+    except (OSError, EOFError, zlib.error, ValueError, image_file_error) as error:
+        raise InvalidInputError(f"Cannot read NIfTI image {path}: {error}") from error
     return data, affine
 
 
@@ -201,6 +295,31 @@ def canonical_seg_zyx_to_original_xyz(
     return np.ascontiguousarray(restored, dtype=np.int16)
 
 
+def mask_region_probabilities(
+    proba_czyx: npt.NDArray[np.float32],
+    tissue_mask_zyx: npt.NDArray[np.bool_],
+    *,
+    stage_key: str = "",
+) -> npt.NDArray[np.float32]:
+    """Zero foreground probabilities outside ``tissue_mask_zyx`` and set background to 1.0."""
+    if proba_czyx.ndim != 4 or int(proba_czyx.shape[0]) < 1:
+        label = f" for {stage_key}" if stage_key else ""
+        raise ContractError(
+            f"expected 4-D (C, Z, Y, X) probabilities{label}, got {proba_czyx.shape}"
+        )
+    if tissue_mask_zyx.shape != proba_czyx.shape[1:]:
+        label = f" for {stage_key}" if stage_key else ""
+        raise ContractError(
+            f"tissue mask shape {tissue_mask_zyx.shape} != probabilities shape "
+            f"{proba_czyx.shape[1:]}{label}"
+        )
+    # Modify in-place when writable to avoid doubling peak RSS on 133-class GM arrays.
+    masked = np.array(proba_czyx, dtype=np.float32, copy=not proba_czyx.flags.writeable)
+    masked *= tissue_mask_zyx[np.newaxis, ...]
+    masked[0] += (~tissue_mask_zyx).astype(np.float32)
+    return masked
+
+
 def canonical_proba_czyx_to_original_xyz1c(
     proba_czyx: npt.NDArray[np.float32],
     geom: CanonicalGeometry,
@@ -222,16 +341,13 @@ def canonical_proba_czyx_to_original_xyz1c(
     return np.ascontiguousarray(proba_xyzc[:, :, :, np.newaxis, :], dtype=np.float32)
 
 
-def validate_zoom(
+def validate_zoom_options(
     zoom: float,
     *,
     zoom_highres_only: bool,
     lowres: bool,
-    native_spacing_zyx: tuple[float, float, float],
-    final_tissue_spacing_zyx: tuple[float, float, float],
-    case_name: str = "",
-) -> None:
-    """Validate ``zoom`` and ``zoom_highres_only`` before running any stage."""
+) -> float:
+    """Validate ``zoom`` and ``zoom_highres_only`` without opening any image."""
     raw_zoom = cast(object, zoom)
     if (
         isinstance(raw_zoom, bool)
@@ -248,6 +364,20 @@ def validate_zoom(
         raise ContractError(
             "zoom_highres_only has no effect with single-resolution lowres mode; use zoom alone"
         )
+    return z
+
+
+def validate_zoom(
+    zoom: float,
+    *,
+    zoom_highres_only: bool,
+    lowres: bool,
+    native_spacing_zyx: tuple[float, float, float],
+    final_tissue_spacing_zyx: tuple[float, float, float],
+    case_name: str = "",
+) -> None:
+    """Validate ``zoom`` and ``zoom_highres_only`` before running any stage."""
+    z = validate_zoom_options(zoom, zoom_highres_only=zoom_highres_only, lowres=lowres)
     if z == -1.0:
         compute_auto_zoom_spacing(native_spacing_zyx, final_tissue_spacing_zyx, case_name=case_name)
 
@@ -377,14 +507,17 @@ def place_label_on_target_grid(
     nearest-neighbor resampling matching TorchIO ``Resample(target=ft)``.
     """
     src = np.asarray(src_xyz, dtype=np.int16)
-    sa = np.asarray(src_affine, dtype=np.float64)
-    da = np.asarray(dst_affine, dtype=np.float64)
+    sa = _validated_affine_4x4(src_affine, role="source affine")
+    da = _validated_affine_4x4(dst_affine, role="target affine")
     if src.shape == dst_shape and np.allclose(sa, da, atol=1e-4):
         return src.copy()
 
     # Check if src and dst share the exact voxel grid up to an integer shift.
     if np.allclose(sa[:3, :3], da[:3, :3], atol=1e-4):
-        inv_da = np.linalg.inv(da)
+        try:
+            inv_da = np.linalg.inv(da)
+        except np.linalg.LinAlgError as error:
+            raise ContractError(f"target affine matrix is singular: {error}") from error
         shift_f = (inv_da @ sa)[:, 3][:3]
         shift_i = np.rint(shift_f).astype(np.int64)
         if np.allclose(shift_f, shift_i, atol=1e-3):
@@ -406,14 +539,17 @@ def place_label_on_target_grid(
 
     # General nearest-neighbor affine resampling via SciPy affine_transform.
     ndimage = import_module("scipy.ndimage")
-    mapping = np.linalg.inv(sa) @ da
+    try:
+        mapping = np.linalg.inv(sa) @ da
+    except np.linalg.LinAlgError as error:
+        raise ContractError(f"source affine matrix is singular: {error}") from error
     resampled = ndimage.affine_transform(
         src,
         matrix=mapping[:3, :3],
         offset=mapping[:3, 3],
         output_shape=dst_shape,
         order=0,
-        mode="constant",
+        mode="grid-constant",
         cval=0,
     )
     return np.ascontiguousarray(resampled, dtype=np.int16)

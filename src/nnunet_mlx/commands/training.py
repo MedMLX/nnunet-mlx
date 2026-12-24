@@ -104,7 +104,9 @@ def train_command(
     initialize_from: Annotated[
         Path | None,
         typer.Option(
-            exists=True, file_okay=False, help="Initialize from a compatible MLX checkpoint."
+            exists=True,
+            file_okay=True,
+            help="Initialize from a compatible MLX or SafeTensors checkpoint.",
         ),
     ] = None,
 ) -> None:

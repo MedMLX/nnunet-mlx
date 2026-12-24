@@ -3,14 +3,10 @@
 from __future__ import annotations
 
 import json
-import os
 import pickle
-import platform
 import tempfile
-import zipfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from importlib.metadata import PackageNotFoundError, version
 from itertools import product
 from math import prod
 from pathlib import Path
@@ -22,12 +18,12 @@ import numpy.typing as npt
 from medmlx_core.timing import measure_stage
 from medmlx_core.volume_workspace import VolumeWorkspace
 
-from nnunet_mlx import __version__
 from nnunet_mlx.contracts import parse_mapping, parse_number
-from nnunet_mlx.data.labels import LabelSemantics
+from nnunet_mlx.data.labels import LabelSemantics, parse_dataset_label_semantics
 from nnunet_mlx.data.resampling import resample_probabilities_or_data
 from nnunet_mlx.errors import ContractError
 from nnunet_mlx.kernels.metal_restore import (
+    FusedRestoreRangeError,
     device_class_restore_supported,
     resample_class_logits_argmax_optimized,
     resample_device_logits_argmax,
@@ -47,6 +43,7 @@ from nnunet_mlx.prediction.sliding_window import (
     predict_labels,
     predict_restored_labels,
 )
+from nnunet_mlx.storage.filesystem import publish_files
 from nnunet_mlx.storage.imageio import (
     image_reader_output_sidecar,
     validate_segmentation_geometry,
@@ -61,8 +58,7 @@ if TYPE_CHECKING:
 type FloatArray = npt.NDArray[np.float32]
 
 # Bump only when prediction, export, or continuation equivalence changes.
-PREDICTION_CONTRACT_VERSION = 5
-COMPLETION_RECEIPT_SCHEMA_VERSION = 3
+PREDICTION_CONTRACT_VERSION = 6
 _PROBABILITY_CHUNK_BYTES = 16 * 1024 * 1024
 _ENSEMBLE_SLAB_BYTES = 256 << 20
 
@@ -184,7 +180,11 @@ def restore_prediction(
     """
 
     values = np.asarray(logits)
-    if values.ndim != 4 or int(values.shape[0]) != semantics.output_channels:
+    if (
+        values.ndim != 4
+        or any(dim < 1 for dim in values.shape)
+        or int(values.shape[0]) != semantics.output_channels
+    ):
         raise ContractError("prediction logits do not match the nnU-Net output contract")
     if not np.issubdtype(values.dtype, np.floating):
         raise ContractError("prediction logits must be finite floating-point values")
@@ -338,12 +338,15 @@ def predict_streaming_restored_segmentation(
         plans.configuration.probability_resampling, classes=semantics.output_channels,
     ):
         return None
-    cropped = predict_restored_labels(
-        predictor.models[0], data, patch_size=predictor.patch_size,
-        num_classes=predictor.num_outputs, target_shape=crop_shape,
-        mirroring_axes=predictor.mirroring_axes, step_fraction=predictor.step_fraction,
-        accumulation=predictor.accumulation, background_override=background_override,
-    )
+    try:
+        cropped = predict_restored_labels(
+            predictor.models[0], data, patch_size=predictor.patch_size,
+            num_classes=predictor.num_outputs, target_shape=crop_shape,
+            mirroring_axes=predictor.mirroring_axes, step_fraction=predictor.step_fraction,
+            accumulation=predictor.accumulation, background_override=background_override,
+        )
+    except FusedRestoreRangeError:
+        return None
     return RestoredPrediction(
         segmentation=_uncrop_segmentation(cropped, shape_before, bounding_box, plans),
         probabilities=None,
@@ -403,7 +406,17 @@ def predict_mapped_ensemble(
     *, background_override: float | None = None,
 ) -> tuple[RestoredPrediction, float]:
     """Restore a large class ensemble while the per-case score map is open."""
+    if semantics.has_regions:
+        raise ContractError("mapped ensemble restoration requires a class model")
+    if len(predictor.patch_size) != 3 or data.ndim != 4:
+        raise ContractError("mapped ensemble restoration requires 3-D volume data")
+    if (
+        semantics.output_channels != predictor.num_outputs
+        or semantics.output_channels > np.iinfo(np.uint16).max + 1
+    ):
+        raise ContractError("mapped ensemble restoration does not match output channels")
     shape_before, target, bounding_box = _crop_geometry(properties)
+    current, original = _prediction_resampling_spacings(properties, plans)
     labels = np.empty(target, dtype=np.uint16) if data.shape[1:] == target else None
     dtype = np.float16 if predictor.accumulation == "nnunet-fp16" else np.float32
     with VolumeWorkspace() as workspace:
@@ -413,7 +426,11 @@ def predict_mapped_ensemble(
         )
         restoring = perf_counter()
         if labels is None:
-            labels = restore_mapped_logits(totals, target, slab_bytes=_ENSEMBLE_SLAB_BYTES)
+            if device_class_restore_supported(
+                data.shape[1:], target, current, original,
+                plans.configuration.probability_resampling, classes=semantics.output_channels,
+            ):
+                labels = restore_mapped_logits(totals, target, slab_bytes=_ENSEMBLE_SLAB_BYTES)
             if labels is None:
                 restored = restore_prediction(
                     np.moveaxis(totals, -1, 0), properties, plans, semantics,
@@ -525,8 +542,9 @@ def export_prediction(
 ) -> ExportedFiles:
     """Write a prediction and its completion receipt using staged outputs.
 
-    Outputs are first written and read back in a temporary directory beside the
-    target; they replace the destination files only after that check passes. The
+    Outputs are first written and verified as non-empty files in a temporary
+    directory beside the target; they replace the destination files only after
+    that check passes. The
     previous receipt is removed before any existing output is replaced and the new
     one is written last, so ``prediction_is_complete`` is true only for a whole,
     matching generation. Replacement is per file, not an atomic group; an interruption
@@ -551,7 +569,7 @@ def export_prediction(
 
     Raises:
         ContractError: If outputs exist and ``overwrite`` is false, the identity is
-            not JSON-native, or a staged file does not read back as written.
+            not JSON-native, or a staged file is missing or empty.
     """
     prefix = Path(output_prefix)
     generation = prediction_output_files(
@@ -563,6 +581,20 @@ def export_prediction(
     inputs = (*_identity_inputs(completion_identity), *input_files)
     require_prediction_destination(generation, overwrite=overwrite, input_files=inputs,
                                    extra_paths=(completion_receipt_path(prefix),))
+    if completion_identity is not None and "labels" in completion_identity:
+        # Validate decoded uint16 values in memory, before replacing any previous
+        # generation. An ignore label belongs to training data, never to the mask.
+        semantics = parse_dataset_label_semantics(completion_identity)
+        allowed = {label.value for label in semantics.label_table}
+        maximum = int(prediction.segmentation.max(initial=0))
+        if maximum > max(allowed):
+            raise ContractError(f"Unmapped output label {maximum}; expected {sorted(allowed)}")
+        if len(allowed) != max(allowed) + 1:
+            # Only sparse region exports need a membership check below the maximum.
+            for plane in prediction.segmentation:
+                unknown = set(np.unique(plane).tolist()) - allowed
+                if unknown:
+                    raise ContractError(f"Unmapped output labels {sorted(unknown)}")
     prefix.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=f".{prefix.name}.", dir=prefix.parent) as staging:
         staged = prediction_output_files(
@@ -620,6 +652,9 @@ def require_prediction_destination(
 ) -> None:
     """Protect existing generation members and reject input aliases, including hardlinks."""
     paths = (*files.paths, *extra_paths)
+    directories = [path for path in paths if path.is_dir() and not path.is_symlink()]
+    if directories:
+        raise ContractError(f"prediction outputs cannot replace directories: {directories}")
     for target in paths:
         for source in input_files:
             image = Path(source)
@@ -642,10 +677,10 @@ def publish_prediction(
     """Publish validated staged files under final names, then commit their receipt.
 
     All entry points supply their complete generation, including optional artifacts
-    to retire on overwrite. No-clobber hardlinks enforce overwrite=False at each
-    publication, even when another process creates a target during inference.
+    to retire on overwrite. No-clobber publication enforces overwrite=False for each
+    file, even when another process creates a target during inference.
     Interrupted overwrites have no receipt; failed no-clobber publications remove
-    only links this call created. File replacement is atomic, the group is not.
+    only files this call created. File replacement is atomic, the group is not.
     """
     receipt_path = completion_receipt_path(output_prefix)
     if verify_destination:
@@ -658,9 +693,7 @@ def publish_prediction(
         with staged.properties.open("wb") as handle:
             pickle.dump(properties, handle)
     receipt = {
-        "schema_version": COMPLETION_RECEIPT_SCHEMA_VERSION,
         "prediction_contract_version": PREDICTION_CONTRACT_VERSION,
-        "execution_provenance": _execution_provenance(),
         "identity": canonical_prediction_identity(completion_identity or {}),
         "outputs": {target.name: file_signature(source) for source, target in pairs},
     }
@@ -677,16 +710,9 @@ def publish_prediction(
             path.unlink(missing_ok=True)
         staged_receipt.replace(receipt_path)
         return
-    published: list[tuple[Path, Path]] = []
-    try:
-        for source, target in (*pairs, (staged_receipt, receipt_path)):
-            os.link(source, target)
-            published.append((source, target))
-    except OSError as error:
-        for source, target in reversed(published):
-            if target.exists() and target.samefile(source):
-                target.unlink()
-        raise ContractError(f"cannot publish prediction without overwrite: {error}") from error
+    publish_files(
+        (*pairs, (staged_receipt, receipt_path)), overwrite=False, name="prediction",
+    )
 
 
 def _identity_inputs(identity: Mapping[str, object] | None) -> tuple[Path, ...]:
@@ -740,11 +766,8 @@ def prediction_is_complete(
             return False
         receipt = cast(dict[str, object], receipt)
         return (
-            type(receipt.get("schema_version")) is int
-            and receipt.get("schema_version") == COMPLETION_RECEIPT_SCHEMA_VERSION
-            and type(receipt.get("prediction_contract_version")) is int
+            type(receipt.get("prediction_contract_version")) is int
             and receipt.get("prediction_contract_version") == PREDICTION_CONTRACT_VERSION
-            and isinstance(receipt.get("execution_provenance"), dict)
             and receipt.get("identity") == canonical_prediction_identity(identity)
             and receipt.get("outputs") == {path.name: file_signature(path) for path in files.paths}
         )
@@ -756,22 +779,6 @@ def file_signature(path: Path) -> list[int]:
     """Return ``[size_bytes, mtime_ns]``; a change detector, not a content digest."""
     metadata = path.stat()
     return [metadata.st_size, metadata.st_mtime_ns]
-
-
-def _execution_provenance() -> dict[str, str | None]:
-    """Record versions, with null MLX metadata for host-only export environments.
-
-    This descriptive metadata does not invalidate semantically equivalent predictions.
-    """
-    try:
-        mlx_version = version("mlx")
-    except PackageNotFoundError:
-        mlx_version = None
-    return {
-        "package_version": __version__,
-        "mlx_distribution_version": mlx_version,
-        "python_version": platform.python_version(),
-    }
 
 
 def _validate_staged_prediction(
@@ -788,40 +795,12 @@ def _validate_staged_prediction(
         and (not files.probabilities.is_file() or files.probabilities.stat().st_size == 0)
     ):
         raise ContractError("staged probabilities file is missing")
-
-
-_COMPARE_BYTES = 16 << 20
-
-
-def npz_array_equals(path: Path, name: str, expected: npt.NDArray[np.generic]) -> bool:
-    """Return whether member ``name`` of ``path`` stores exactly ``expected``.
-
-    The member is decompressed and compared bit for bit in blocks instead of being
-    loaded as a second full array. ``expected`` is flattened in the stored memory
-    order, a view whenever ``np.save`` wrote it without reordering. Header shape
-    and dtype must match, and the stream must end with the data.
-    Floating-point expectations containing NaNs fail validation.
-    """
-    with zipfile.ZipFile(path) as archive, archive.open(f"{name}.npy") as stream:
-        version = np.lib.format.read_magic(stream)
-        if version == (1, 0):
-            shape, fortran, dtype = np.lib.format.read_array_header_1_0(stream)
-        elif version == (2, 0):
-            shape, fortran, dtype = np.lib.format.read_array_header_2_0(stream)
-        else:
-            return False
-        if tuple(shape) != expected.shape or dtype != expected.dtype or dtype.hasobject:
-            return False
-        flat = np.ravel(expected, order="F" if fortran else "C")
-        if dtype.kind in "fc":
-            values = cast(npt.NDArray[np.floating | np.complexfloating], flat)
-            if np.isnan(values.min(initial=0)):
-                return False
-        data = memoryview(flat.view(np.uint8))
-        for start in range(0, len(data), _COMPARE_BYTES):
-            if memoryview(stream.read(_COMPARE_BYTES)) != data[start : start + _COMPARE_BYTES]:
-                return False
-        return stream.read(1) == b""
+    if (
+        files.properties is not None
+        and prediction.probabilities is not None
+        and (not files.properties.is_file() or files.properties.stat().st_size == 0)
+    ):
+        raise ContractError("staged properties sidecar is missing")
 
 
 def _crop_geometry(

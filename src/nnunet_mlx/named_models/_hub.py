@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from medmlx_core.declarations import ImageInput, InputOption, ModelDeclaration
 from medmlx_core.errors import AssetNotReadyError
 from medmlx_core.files import PathLike, input_channels
+from medmlx_core.outputs import OutputLabel
 from medmlx_core.weights import model_folder
 
 from nnunet_mlx import medmlx
 from nnunet_mlx.contracts import parse_mapping
+from nnunet_mlx.data.labels import parse_dataset_label_semantics
 from nnunet_mlx.errors import ContractError
 from nnunet_mlx.medmlx_types import RunResult
 from nnunet_mlx.named_models import READINESS
@@ -21,19 +23,44 @@ from nnunet_mlx.plans import read_json_object
 from nnunet_mlx.storage.radnn_checkpoint import read_radnn_checkpoint_metadata
 
 type DatasetLabelValue = int | list[int]
+type NamedModel = HubModel | MultiChannelHubModel
 
 
-def _validate_hub_folder(
-    *,
-    model_id: str,
-    dataset_name: str,
-    channel_names: Mapping[str, str],
-    labels: Mapping[str, DatasetLabelValue],
-    regions_class_order: tuple[int, ...] | None,
-    weights_path: PathLike | None,
-) -> Path:
+def exported_labels(model: NamedModel, dataset: Mapping[str, object]) -> list[OutputLabel]:
+    """Bind anatomical names to *decoded values*, never to head indices or region names."""
+    expected = _expected_labels(model.foreground, model.dataset_labels, model.ignore_label)
+    semantics = parse_dataset_label_semantics(dataset)
+    raw = parse_mapping(dataset["labels"], name="dataset labels")
+    # Region insertion order binds each head to its training targets. Dictionary
+    # equality alone misses swaps, even when regions_class_order stays the same.
+    if (
+        raw != expected
+        or semantics.regions_class_order != model.regions_class_order
+        or (semantics.has_regions and list(raw) != list(expected))
+    ):
+        raise ContractError(
+            f"{model.model_id} requires the original {model.dataset} labels {expected} "
+            f"and region order {model.regions_class_order}"
+        )
+    names = _declared_labels(model.foreground, model.declared_labels)
+    values = sorted({label.value for label in semantics.label_table if label.value})
+    if set(names) != {str(value) for value in values}:
+        raise ContractError(
+            f"{model.model_id} declares labels {names} but the dataset exports {values}"
+        )
+    return [
+        {"value": 0, "name": "background"},
+        *({"value": value, "name": names[str(value)]} for value in values),
+    ]
+
+
+def _folder(model: NamedModel, weights_path: PathLike | None) -> Path:
     """Reject a swapped local model even when the networks have the same output count."""
-    folder = model_folder(model_id, weights_path)
+    folder = model_folder(model.model_id, weights_path)
+    channels = (
+        {"0": model.channel} if isinstance(model, HubModel)
+        else {str(i): name for i, (_, name) in enumerate(model.channels)}
+    )
     try:
         dataset = read_json_object(folder / "dataset.json")
         plans = read_json_object(folder / "plans.json")
@@ -43,21 +70,20 @@ def _validate_hub_folder(
             args = parse_mapping(metadata.get("init_args"), name="checkpoint init_args")
             if args.get("plans") != plans or args.get("dataset_json") != dataset:
                 raise ContractError(f"Plans or dataset do not match the checkpoint in {folder}")
+            if model.regions_class_order is not None:
+                # Check the embedded region sequence too. The equality above
+                # compares dictionaries without considering insertion order.
+                embedded = parse_mapping(args["dataset_json"], name="checkpoint dataset_json")
+                exported_labels(model, embedded)
+        exported_labels(model, dataset)
     except ContractError as error:
         raise AssetNotReadyError(str(error)) from error
-    regions_ok = (
-        regions_class_order is None
-        or dataset.get("regions_class_order") == list(regions_class_order)
-    )
     if (
-        dataset.get("name") != dataset_name or plans.get("dataset_name") != dataset_name
-        or dataset.get("channel_names") != dict(channel_names)
-        or dataset.get("labels") != dict(labels)
-        or not regions_ok
+        dataset.get("name") != model.dataset or plans.get("dataset_name") != model.dataset
+        or dataset.get("channel_names") != channels
     ):
         raise AssetNotReadyError(
-            f"{model_id} requires the {dataset_name} model folder with its original "
-            f"channels {dict(channel_names)} and labels {dict(labels)}.",
+            f"{model.model_id} requires the {model.dataset} folder with channels {channels}.",
             hint="Omit weights_path to download the matching checkpoint.",
         )
     return folder
@@ -94,6 +120,9 @@ class HubModel:
     model_id: str
     dataset: str
     channel: str
+    asset_note: str = field(kw_only=True)
+    checkpoint_label: str | None = field(default=None, kw_only=True)
+    channel_label: str | None = field(default=None, kw_only=True)
     # Publisher keys and searchable anatomical names, in voxel-value order.
     foreground: tuple[tuple[str, str], ...] = ()
     dataset_labels: Mapping[str, DatasetLabelValue] | None = None
@@ -113,20 +142,12 @@ class HubModel:
             "id": self.model_id, "label": label, "task": "segmentation",
             "readiness": READINESS, "run": f"{module}:run", "cohort": f"{module}:load_model",
             "input_requirements": options,
+            "validate_arguments": "nnunet_mlx.medmlx:validate_arguments",
+            "estimate_peak_bytes": "nnunet_mlx.medmlx:estimate_peak_bytes",
             "summary": summary, "peak_memory_gb": peak_memory_gb,
             "labels": _declared_labels(self.foreground, self.declared_labels),
             "example_arguments": {"image_path": example, "output_dir": f"{self.model_id}_out"},
         }
-
-    def _folder(self, weights_path: PathLike | None) -> Path:
-        return _validate_hub_folder(
-            model_id=self.model_id,
-            dataset_name=self.dataset,
-            channel_names={"0": self.channel},
-            labels=_expected_labels(self.foreground, self.dataset_labels, self.ignore_label),
-            regions_class_order=self.regions_class_order,
-            weights_path=weights_path,
-        )
 
     def run(
         self, *, image_path: PathLike, output_dir: PathLike, weights_path: PathLike | None = None,
@@ -142,7 +163,8 @@ class HubModel:
             use_mirroring: Average test-time flips as in the publisher's default prediction.
         """
         return medmlx.segment_case(
-            weights_path=lambda: self._folder(weights_path), configuration="3d_fullres",
+            named_model=self,
+            weights_path=lambda: _folder(self, weights_path), configuration="3d_fullres",
             folds=["all"], use_mirroring=use_mirroring, image_paths=[image_path],
             output_dir=output_dir, overwrite=overwrite, grid_of="image_path",
         )
@@ -152,9 +174,9 @@ class HubModel:
     ) -> SingleImageModel:
         """Load the same checkpoint once for a series of individual scans."""
         return SingleImageModel(medmlx.load_model(
-            weights_path=lambda: self._folder(weights_path), configuration="3d_fullres",
+            weights_path=lambda: _folder(self, weights_path), configuration="3d_fullres",
             folds=["all"], use_mirroring=use_mirroring,
-        ))
+        ), named_model=self)
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,6 +187,9 @@ class MultiChannelHubModel:
     dataset: str
     # (caller argument key, dataset.json channel name) in network channel order.
     channels: tuple[tuple[str, str], ...]
+    asset_note: str = field(kw_only=True)
+    checkpoint_label: str | None = field(default=None, kw_only=True)
+    channel_labels: Mapping[str, str] = field(default_factory=dict[str, str], kw_only=True)
     foreground: tuple[tuple[str, str], ...] = ()
     dataset_labels: Mapping[str, DatasetLabelValue] | None = None
     regions_class_order: tuple[int, ...] | None = None
@@ -188,6 +213,8 @@ class MultiChannelHubModel:
                 "images": {f"image_paths.{key}": images[key] for key in self.channel_keys},
                 "same_grid": True,
             }],
+            "validate_arguments": "nnunet_mlx.medmlx:validate_arguments",
+            "estimate_peak_bytes": "nnunet_mlx.medmlx:estimate_peak_bytes",
             "summary": summary, "peak_memory_gb": peak_memory_gb,
             "labels": _declared_labels(self.foreground, self.declared_labels),
             "example_arguments": {
@@ -195,16 +222,6 @@ class MultiChannelHubModel:
                 "output_dir": f"{self.model_id}_out",
             },
         }
-
-    def _folder(self, weights_path: PathLike | None) -> Path:
-        return _validate_hub_folder(
-            model_id=self.model_id,
-            dataset_name=self.dataset,
-            channel_names={str(i): name for i, (_, name) in enumerate(self.channels)},
-            labels=_expected_labels(self.foreground, self.dataset_labels, self.ignore_label),
-            regions_class_order=self.regions_class_order,
-            weights_path=weights_path,
-        )
 
     def run(
         self, *, image_paths: Mapping[str, PathLike], output_dir: PathLike,
@@ -221,9 +238,11 @@ class MultiChannelHubModel:
         """
         ordered = input_channels(image_paths, self.channel_keys)
         return medmlx.segment_case(
-            weights_path=lambda: self._folder(weights_path), configuration="3d_fullres",
+            named_model=self,
+            weights_path=lambda: _folder(self, weights_path), configuration="3d_fullres",
             folds=["all"], use_mirroring=use_mirroring, image_paths=list(ordered.values()),
-            output_dir=output_dir, overwrite=overwrite, grid_of="image_paths",
+            output_dir=output_dir, overwrite=overwrite,
+            grid_of=f"image_paths.{self.channel_keys[0]}",
         )
 
     def load_model(
@@ -231,6 +250,6 @@ class MultiChannelHubModel:
     ) -> MultiImageModel:
         """Load the same checkpoint once for a series of co-registered multi-channel cases."""
         return MultiImageModel(medmlx.load_model(
-            weights_path=lambda: self._folder(weights_path), configuration="3d_fullres",
+            weights_path=lambda: _folder(self, weights_path), configuration="3d_fullres",
             folds=["all"], use_mirroring=use_mirroring,
-        ), self.channel_keys)
+        ), self.channel_keys, named_model=self)

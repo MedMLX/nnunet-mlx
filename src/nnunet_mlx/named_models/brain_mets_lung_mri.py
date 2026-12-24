@@ -8,6 +8,11 @@ _model = MultiChannelHubModel(
     "nnunet-brain-mets-lung-mri", "Dataset326_Brain-Mets-Lung-MRI-Path-Segs",
     (("t1ce", "T1CE"), ("flair", "FLAIR")),
     (("whole tumor", "whole tumor"), ("tumor core", "tumor core")),
+    asset_note=(
+        "Brain metastasis whole tumor and core on co-registered T1ce and FLAIR MRI. Weights "
+        "use CC BY 4.0."
+    ),
+    checkpoint_label="Brain metastases lung MRI",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net brain metastases MRI",

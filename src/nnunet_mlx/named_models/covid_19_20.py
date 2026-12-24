@@ -9,6 +9,9 @@ _model = HubModel(
     "Dataset054_Covid-19-20_v2",
     "CT",
     (("covid", "COVID-19 pulmonary abnormality"),),
+    asset_note="COVID-19 pulmonary abnormalities on chest CT. Weights use CC BY 4.0.",
+    checkpoint_label="COVID-19-20 pulmonary abnormalities CT",
+    channel_label="Chest CT (HU)",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__,

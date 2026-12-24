@@ -7,6 +7,9 @@ from nnunet_mlx.named_models._hub import HubModel
 _model = HubModel(
     "nnunet-cc-tumor-heterogeneity", "Dataset098_cc_tumor_heterogeneity", "MRI",
     (("cervix", "cervix"), ("tumor", "cervical tumor")),
+    asset_note="Cervix and cervical tumor on MRI. Weights use CC BY 4.0.",
+    checkpoint_label="Cervical cancer MRI",
+    channel_label="Pelvic MRI",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net cervical cancer MRI",

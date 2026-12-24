@@ -93,9 +93,10 @@ def accumulate_paired_tiles(
         following = steps[0][band + 1] if band + 1 < len(steps[0]) else depth
         for row, y in enumerate(steps[1]):
             region = (slice(origin, origin + pd), slice(y, y + ph))
-            left = forward((*region, slice(0, pw)))[0]
+            # squeeze is a view; an integer index would copy each tile's scores.
+            left = forward((*region, slice(0, pw))).squeeze(0)
             mx.eval(left)
-            right = forward((*region, slice(width - pw, width)))[0]
+            right = forward((*region, slice(width - pw, width))).squeeze(0)
             mx.eval(right)
 
             # Later rows still touch the whole band. Only the last row can emit planes.

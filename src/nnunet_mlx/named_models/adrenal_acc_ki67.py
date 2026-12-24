@@ -7,6 +7,9 @@ from nnunet_mlx.named_models._hub import HubModel
 _model = HubModel(
     "nnunet-adrenal-acc-ki67", "Dataset138_Adrenal-ACC-Ki67-Seg", "CT",
     (("lesion", "adrenocortical carcinoma"),),
+    asset_note="Adrenocortical carcinoma on CT. Weights use CC BY 4.0.",
+    checkpoint_label="Adrenal ACC-Ki67 carcinoma CT",
+    channel_label="Abdominal CT (HU)",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net Adrenal ACC-Ki67",

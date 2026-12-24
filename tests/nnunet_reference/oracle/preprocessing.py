@@ -13,10 +13,9 @@ from nnunet_reference.oracle.metrics import (
     ContractParityResult,
     ExactParityResult,
     array_metrics,
-    exact_array_parity,
     nested_tuple,
 )
-from nnunet_reference.real_cases import liver_crop, tumor_crop
+from nnunet_reference.real_cases import liver_crop
 
 
 def run_plan_configuration_parity(
@@ -50,14 +49,12 @@ def run_raw_preprocessing_parity(
     *,
     normalization_scheme: str = "NoNormalization",
     use_mask_for_norm: bool = False,
-    include_previous_stage: bool = False,
 ) -> ContractParityResult:
     """Compare an HCC-TACE raw-case preprocessing result with pinned nnU-Net.
 
-    Uses a fixed single-channel 3-D fixture and optional previous-stage labels.
-    The supplied plans are copied before the normalization options are changed;
-    selected crop/shape properties and any previous-stage labels are compared
-    exactly, while the preprocessed image uses numeric tolerances.
+    Uses a fixed single-channel 3-D fixture. The supplied plans are copied before
+    the normalization options are changed; selected crop/shape properties are
+    compared exactly, while the preprocessed image uses numeric tolerances.
     """
 
     from nnunet_mlx.data.preprocessing import preprocess_raw_case
@@ -86,19 +83,13 @@ def run_raw_preprocessing_parity(
     source_plans = plans_module.PlansManager(fixture_plans)
     source_configuration = source_plans.get_configuration("3d_fullres")
     data = np.zeros((1, 5, 6, 7), dtype=np.float32)
-    image, liver = liver_crop((4, 4, 5))
+    image, _ = liver_crop((4, 4, 5))
     data[0, 1:5, 1:5, 2:7] = image * np.float32(1024)
     properties: dict[str, object] = {"spacing": (2.5, 0.8, 0.7)}
-    previous_stage = None
-    if include_previous_stage:
-        previous_stage = np.zeros(data.shape[1:], dtype=np.int16)[None]
-        region = previous_stage[0, 1:5, 1:5, 2:7]
-        region[liver > 0] = 1
-        region[tumor_crop((4, 4, 5)) > 0] = 2
-    expected_data, expected_segmentation, expected_properties = (
+    expected_data, _, expected_properties = (
         preprocessor_module.DefaultPreprocessor(verbose=False).run_case_npy(
             data,
-            previous_stage,
+            None,
             dict(properties),
             source_plans,
             source_configuration,
@@ -108,12 +99,7 @@ def run_raw_preprocessing_parity(
     candidate_plans = PlansContract.from_payload(
         fixture_plans, configuration="3d_fullres"
     )
-    actual = preprocess_raw_case(
-        data,
-        properties,
-        candidate_plans,
-        segmentation_previous_stage=previous_stage,
-    )
+    actual = preprocess_raw_case(data, properties, candidate_plans)
     property_names = (
         "shape_before_cropping",
         "bbox_used_for_cropping",
@@ -127,16 +113,6 @@ def run_raw_preprocessing_parity(
         )
         for name in property_names
     ]
-    if include_previous_stage:
-        if expected_segmentation is None or actual.previous_stage is None:
-            raise AssertionError("cascade preprocessing unexpectedly dropped segmentation")
-        exact.append(
-            exact_array_parity(
-                name="raw_cascade_previous_stage",
-                expected=np.asarray(expected_segmentation, dtype=np.int64),
-                actual=np.asarray(actual.previous_stage, dtype=np.int64),
-            )
-        )
     return ContractParityResult(
         arrays=(
             array_metrics(

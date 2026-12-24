@@ -1,4 +1,4 @@
-"""Regression evidence recorded directly from nnU-Net's selected 17cb295 source."""
+"""Regression tests for 17cb295 Torch resampling, preprocessing, and Metal kernels."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import numpy.typing as npt
 import pytest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
+from nnunet_reference.real_cases import recording_path
 
 from nnunet_mlx.data.labels import parse_dataset_label_semantics
 from nnunet_mlx.data.preprocessing import preprocess_raw_case
@@ -51,8 +52,7 @@ with np.load(RECORDING, allow_pickle=False) as _saved:
 @pytest.fixture(scope="module")
 def recording() -> dict[str, NumericArray]:
     """Load the real-image recording produced by the selected upstream source."""
-    path = Path(__file__).resolve().parents[1] / "work/real-reference/torch_resampling.npz"
-    with np.load(path, allow_pickle=False) as saved:
+    with np.load(recording_path("torch_resampling.npz"), allow_pickle=False) as saved:
         return {name: saved[name] for name in saved.files if name != "metadata"}
 
 
@@ -90,7 +90,13 @@ def test_torch_resampling_matches_selected_source(
     assert actual.flags.c_contiguous
 
 
-@pytest.mark.parametrize("prefer_mlx", [False, True])
+@pytest.mark.parametrize(
+    "prefer_mlx",
+    [
+        pytest.param(False, id="host"),
+        pytest.param(True, marks=pytest.mark.metal, id="metal"),
+    ],
+)
 @pytest.mark.parametrize("case", PIPELINE, ids=[row["name"] for row in PIPELINE])
 def test_torch_plan_preprocessing_cascade_and_restoration(
     recording: dict[str, NumericArray],
@@ -223,3 +229,30 @@ def test_torch_linear_metal_preserves_float32_range(
     # Subnormal storage and the constant maximum must survive exactly.
     np.testing.assert_array_equal(np.asarray(actual, dtype=np.float32)[0], expected[0])
     np.testing.assert_allclose(np.asarray(actual, dtype=np.float32), expected, rtol=1e-5, atol=5e-6)
+
+
+@pytest.mark.metal
+def test_torch_resize_ignores_zero_weight_extreme_stencil_corners() -> None:
+    """Zero-weight neighbor corners must not inflate exponent and flush contributing samples."""
+    from nnunet_mlx.kernels.metal_torch_resample import torch_resize
+    from nnunet_mlx.runtime import import_mlx
+
+    mx, _ = import_mlx()
+    values = mx.array(np.array([[[[1.0, 3e38]]]], dtype=np.float32))
+    out = torch_resize(values, (1, 1, 4), "linear", is_seg=False, tiebreak="nearest")
+    mx.eval(out)
+    actual = np.asarray(out, dtype=np.float32)
+    assert actual[0, 0, 0, 0] == 1.0
+    assert actual[0, 0, 0, 3] == 3e38
+
+    labels = mx.array(np.array([[[[5, 2]]]], dtype=np.int32))
+    seg_out = torch_resize(labels, (1, 1, 4), "linear", is_seg=True, tiebreak="lowest")
+    mx.eval(seg_out)
+    assert int(np.asarray(seg_out)[0, 0, 0, 0]) == 5
+
+    other = torch_resize(
+        mx.array(np.array([[[[2.0, 3e38]]]], dtype=np.float32)),
+        (1, 2, 5), "linear", is_seg=False, tiebreak="nearest",
+    )
+    mx.eval(other)
+    assert np.asarray(other, dtype=np.float32)[0, 0, 0, 0] == 2.0

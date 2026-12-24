@@ -7,6 +7,8 @@ from nnunet_mlx.named_models._hub import HubModel
 _model = HubModel(
     "nnunet-fedbca", "Dataset277_BladderCancerMRI_semantic", "MRI",
     (("tumor", "bladder tumor"),),
+    asset_note="Bladder tumor segmentation on MRI. Weights use CC BY 4.0.",
+    channel_label="Pelvic MRI",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net FedBCa bladder tumor MRI",

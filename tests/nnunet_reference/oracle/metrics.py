@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from typing import cast
 
 import numpy as np
@@ -23,11 +23,6 @@ class ForwardParityMetrics:
     relative_l2_error: float
     argmax_agreement: float
     passed: bool
-
-    def to_payload(self) -> dict[str, object]:
-        """Serialize the measured raw-logit parity metrics."""
-        return asdict(self)
-
 
 @dataclass(frozen=True, slots=True)
 class ForwardParityResult:
@@ -57,11 +52,6 @@ class ExactParityResult:
         """Report whether expected and actual values are equal."""
         return self.actual == self.expected
 
-    def to_payload(self) -> dict[str, object]:
-        """Serialize the exact comparison and its verdict."""
-        return {**asdict(self), "passed": self.passed}
-
-
 @dataclass(frozen=True, slots=True)
 class ContractParityResult:
     arrays: tuple[ArrayParityMetrics, ...]
@@ -73,15 +63,6 @@ class ContractParityResult:
         return all(metric.passed for metric in self.arrays) and all(
             result.passed for result in self.exact
         )
-
-    def to_payload(self) -> dict[str, object]:
-        """Serialize comparison results and their combined verdict."""
-        return {
-            "arrays": [asdict(metric) for metric in self.arrays],
-            "exact": [result.to_payload() for result in self.exact],
-            "passed": self.passed,
-        }
-
 
 def nested_tuple(value: object) -> object:
     """Convert nested arrays, lists and NumPy scalars into comparable Python values."""
@@ -128,8 +109,6 @@ def array_metrics(
         tolerance_atol=atol,
         passed=bool(np.allclose(actual, expected, rtol=rtol, atol=atol)),
     )
-
-
 
 
 def measure_forward_parity(

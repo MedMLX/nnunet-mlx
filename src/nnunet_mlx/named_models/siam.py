@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import zlib
 from collections.abc import Callable
 from pathlib import Path
 from typing import cast
@@ -15,9 +16,21 @@ from medmlx_core.weights import model_folder
 from nnunet_mlx import medmlx
 from nnunet_mlx.errors import ContractError
 from nnunet_mlx.medmlx_types import RunResult
-from nnunet_mlx.named_models import READINESS
+from nnunet_mlx.named_models import READINESS, CheckpointSource
 from nnunet_mlx.named_models._cohort import SingleImageModel
 from nnunet_mlx.prediction.source import SIAM_SOURCE_PROFILE
+
+SOURCE = CheckpointSource(
+    id="siam-hf",
+    label="SIAM v0.3 head tissue segmentation",
+    dataset="SIAM v0.3 (model 3, 17 head tissue and anomaly classes)",
+    input_channels=("Head MRI or CT",),
+    asset_hint=(
+        "Omit weights_path to download the pinned five-fold SIAM v0.3 safetensors "
+        "checkpoint (revision {revision}); medmlx setup siam pre-downloads it. Verify "
+        "upstream weight terms before redistribution."
+    ),
+)
 
 MODEL: ModelDeclaration = {
     "id": "siam", "label": "SIAM head tissue segmentation", "task": "segmentation",
@@ -27,6 +40,8 @@ MODEL: ModelDeclaration = {
         {"images": {"image_path": {"modality": "MRI"}}},
         {"images": {"image_path": {"modality": "CT"}}},
     ],
+    "validate_arguments": "nnunet_mlx.named_models.siam:validate_arguments",
+    "estimate_peak_bytes": "nnunet_mlx.medmlx:estimate_peak_bytes",
     "cohort": "nnunet_mlx.named_models.siam:load_model",
     "summary": "Contrast-agnostic full-head tissue segmentation of one MRI or CT volume "
                "(SIAM v0.3, with an anomaly label).",
@@ -44,6 +59,24 @@ MODEL: ModelDeclaration = {
 }
 
 
+def _check_precision(precision: str) -> None:
+    if precision not in {"fast-fp32", "fast-fp16"}:
+        raise InvalidInputError(f"unsupported precision {precision!r}")
+
+
+def validate_arguments(
+    *, voxel_size: float | None, precision: str, fold: int | None, **_: object,
+) -> None:
+    """Check spacing, fold and precision before resolving SIAM assets."""
+    _check_precision(precision)
+    if voxel_size is not None and not (
+        isinstance(cast(object, voxel_size), int | float)
+        and not isinstance(cast(object, voxel_size), bool) and 0 < voxel_size < 10
+    ):
+        raise InvalidInputError("voxel_size must be a spacing in mm between 0 and 10")
+    medmlx.validate_arguments(precision=precision, fold=fold)
+
+
 def run(
     *, image_path: PathLike, output_dir: PathLike, weights_path: PathLike | None = None,
     overwrite: bool = False, voxel_size: float | None = None, fold: int | None = None,
@@ -51,12 +84,13 @@ def run(
 ) -> RunResult:
     """Segment head tissues of one MRI or CT volume as SIAM v0.3 does.
 
-    Reproduces ``siam-pred -m 0`` (github.com/romainVala/SIAM): the network sees the
-    volume in closest-canonical RAS voxel order, every fold is ensembled with
-    Gaussian 0.5-step sliding windows and no mirroring, and the label map is returned
-    on the input grid. SIAM writes the reoriented label map back with nearest-neighbor
-    resampling onto the input; for a pure axis permutation and flip that is the exact
-    inverse reorientation used here.
+    Reproduces ``siam-pred -m 3`` (formerly ``-m 0`` before SIAM v0.4 made model 4
+    the default; github.com/romainVala/SIAM): the network sees the volume in
+    closest-canonical RAS voxel order, every fold is ensembled with Gaussian
+    0.5-step sliding windows and no mirroring, and the label map is returned on
+    the input grid. SIAM writes the reoriented label map back with
+    nearest-neighbor resampling onto the input; for a pure axis permutation and
+    flip that is the exact inverse reorientation used here.
 
     Args:
         image_path: One 3-D NIfTI head volume of any contrast.
@@ -68,7 +102,7 @@ def run(
             Upstream uses it to scale small heads, such as newborns (about 1.4 times the
             true spacing), towards adult size. The mask keeps the input geometry.
         fold: Optional single fold; by default every fold in the model folder is used.
-        precision: ``"fast-fp32"`` (default), or opt-in ``"fast-fp16"`` / ``"source-fp32"``.
+        precision: ``"fast-fp32"`` (default) or opt-in ``"fast-fp16"``.
     """
     def predict(image: Path, destination: Path, replace: bool) -> RunResult:
         return medmlx.segment_case(
@@ -102,6 +136,7 @@ def load_model(
     precision: str = "fast-fp32",
 ) -> SiamModel:
     """Load SIAM v0.3 for repeated head MRI or CT segmentation."""
+    _check_precision(precision)
     return SiamModel(medmlx.load_model(
         weights_path=lambda: model_folder("siam", weights_path),
         folds=None if fold is None else [fold],
@@ -129,17 +164,16 @@ def _segment(
         require_prediction_destination,
     )
 
-    if voxel_size is not None and not (
-        isinstance(cast(object, voxel_size), int | float)
-        and not isinstance(cast(object, voxel_size), bool) and 0 < voxel_size < 10
-    ):
-        raise InvalidInputError("voxel_size must be a spacing in mm between 0 and 10")
+    validate_arguments(voxel_size=voxel_size, precision=precision, fold=fold)
     (source_path,), _ = medmlx.check_request(
         [image_path], output_dir=output_dir, overwrite=overwrite,
         folds=None if fold is None else [fold], precision=precision, use_mirroring=False,
     )
     nibabel = import_module("nibabel")
     orientations = import_module("nibabel.orientations")
+    image_file_error = cast(
+        type[Exception], import_module("nibabel.filebasedimages").ImageFileError
+    )
     output = Path(output_dir).expanduser()
     target = output / "mask.nii.gz"
     generation = ExportedFiles(target, probabilities=output / medmlx.PROBABILITIES,
@@ -150,18 +184,44 @@ def _segment(
                                        extra_paths=(completion_receipt_path(output / "mask"),))
     except ContractError as error:
         raise InvalidInputError(str(error)) from error
-    source = nibabel.load(str(source_path))
+    try:
+        source = nibabel.load(str(source_path))
+    except (OSError, EOFError, zlib.error, ValueError, image_file_error) as error:
+        raise InvalidInputError(f"Cannot read NIfTI image {source_path}: {error}") from error
     if int(source.ndim) != 3:
         raise InvalidInputError(f"SIAM takes one 3-D volume, got shape {source.shape}")
     source_affine = np.asarray(source.affine, dtype=np.float64)
-    ornt = orientations.io_orientation(source_affine)
-    ras = orientations.axcodes2ornt("RAS")
+    if source_affine.shape != (4, 4) or not np.isfinite(source_affine).all():
+        raise InvalidInputError(f"SIAM input affine must be a finite 4x4 matrix: {source_path}")
+    linear = source_affine[:3, :3]
+    if not np.all(np.linalg.norm(linear, axis=0) > 0.0):
+        raise InvalidInputError(f"SIAM input affine has a zero-norm axis: {source_path}")
+    det = float(np.linalg.det(linear))
+    if not np.isfinite(det) or abs(det) <= 1e-12:
+        raise InvalidInputError(f"SIAM input affine matrix is singular: {source_path}")
+    try:
+        ornt = orientations.io_orientation(source_affine)
+        ras = orientations.axcodes2ornt("RAS")
+    except (ValueError, np.linalg.LinAlgError) as error:
+        raise InvalidInputError(f"Invalid NIfTI affine in {source_path}: {error}") from error
     if voxel_size is None and np.array_equal(ornt, ras):
         # Upstream predicts RAS inputs directly, without rewriting them.
         return predict(source_path, output, overwrite)
     # torchio.ToCanonical, used upstream, is this nibabel reorientation: voxels are
     # permuted and flipped, never interpolated, and saved as float32.
-    canonical = source.as_reoriented(ornt)
+    try:
+        canonical = source.as_reoriented(ornt)
+        canonical_data = np.asarray(canonical.get_fdata(), dtype=np.float32)
+        zooms = tuple(float(v) for v in source.header.get_zooms()[::-1])
+    except (
+        OSError,
+        EOFError,
+        zlib.error,
+        ValueError,
+        np.linalg.LinAlgError,
+        image_file_error,
+    ) as error:
+        raise InvalidInputError(f"Cannot read NIfTI image {source_path}: {error}") from error
     affine = np.array(canonical.affine, dtype=np.float64)
     if voxel_size is not None:
         # Upstream overwrites only the diagonal of the canonical affine.
@@ -169,10 +229,8 @@ def _segment(
     output.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".siam-", dir=output) as staging:
         staged_input = Path(staging) / "canonical.nii.gz"
-        save_nifti(
-            nibabel.Nifti1Image(np.asarray(canonical.get_fdata(), dtype=np.float32), affine),
-            staged_input,
-        )
+        save_nifti(nibabel.Nifti1Image(canonical_data, affine), staged_input)
+        del canonical_data
         result = predict(staged_input, Path(staging) / "out", False)
         staged = nibabel.load(result["outputs"]["mask"])
         labels = np.asarray(staged.dataobj)
@@ -186,8 +244,7 @@ def _segment(
         staged_files = export_prediction(
             RestoredPrediction(np.ascontiguousarray(restored.transpose(2, 1, 0),
                                                      dtype=np.uint16), None),
-            {"nibabel_stuff": {"original_affine": source_affine},
-             "spacing": tuple(float(v) for v in source.header.get_zooms()[::-1])},
+            {"nibabel_stuff": {"original_affine": source_affine}, "spacing": zooms},
             Path(staging) / "restored",
             file_ending=".nii.gz", image_reader_writer="NibabelIO", overwrite=False,
             completion_identity=identity,

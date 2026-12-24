@@ -18,6 +18,9 @@ _model = HubModel(
         ("sigmoid_colon", "sigmoid colon"),
         ("rectum", "rectum"),
     ),
+    asset_note="10 gastrointestinal tract structures on MR enterography. Weights use CC BY 4.0.",
+    checkpoint_label="MRE Bowel GI tract MRI",
+    channel_label="MR enterography",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net MRE Bowel",

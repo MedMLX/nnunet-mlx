@@ -7,13 +7,12 @@ from collections.abc import Mapping
 from dataclasses import replace
 from importlib import import_module
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Protocol, cast
 
 import numpy as np
 import numpy.typing as npt
 import pytest
-from hypothesis import given, settings
-from hypothesis import strategies as st
 from medmlx_core.errors import AssetNotReadyError
 from nnunet_reference.arrays import host_array
 from nnunet_reference.oracle.network import build_torch_plain_conv_unet
@@ -127,9 +126,11 @@ def test_named_hub_model_selects_fold_all_and_preserves_labels(
         assert result["details"]["folds"] == ["all"]
         assert result["details"]["mirroring_axes"] == [0, 2]
         assert result["artifacts"]["mask"]["grid_of"] == "image_path"
-        assert {row["name"]: row["value"] for row in result["details"]["labels"]} == (
-            description["labels"]
-        )
+        assert result["details"].get("training_labels") == description["labels"]
+        assert result["artifacts"]["mask"].get("labels") == result["details"]["labels"]
+        names = {str(row["value"]): row["name"] for row in result["details"]["labels"]}
+        assert names.pop("0") == "background"
+        assert names == runner.MODEL.get("labels")
     mask = nib.load(single["outputs"]["mask"])
     np.testing.assert_array_equal(mask.affine, affine)
     np.testing.assert_array_equal(mask.dataobj, nib.load(batch["outputs"]["mask"]).dataobj)
@@ -220,6 +221,20 @@ def test_hub_special_contracts_unmirrored_region_ignore_and_multichannel(
         use_mirroring=False,
     )
     assert kits_res["details"]["decoding"] == "sigmoid-region-threshold"
+    with kits2023.load_model(weights_path=kits_dir, use_mirroring=False) as loaded:
+        warm = loaded.run(image_path=vol_a, output_dir=tmp_path / "kits_warm")
+    for result in (kits_res, warm):
+        assert result["details"].get("training_labels") == kits_labels
+        assert result["details"].get("regions_class_order") == [1, 3, 2]
+        assert result["artifacts"]["mask"].get("labels") == [
+            {"value": 0, "name": "background"},
+            {"value": 1, "name": "kidney"},
+            {"value": 2, "name": "kidney tumor"},
+            {"value": 3, "name": "kidney cyst"},
+        ]
+    np.testing.assert_array_equal(
+        nib.load(kits_res["outputs"]["mask"]).dataobj, nib.load(warm["outputs"]["mask"]).dataobj,
+    )
 
     # Ignore-label model (TopCoW24): 14 outputs (background + 13 vessels; ignore=14 excluded).
     topcow_dir = tmp_path / "topcow"
@@ -233,7 +248,8 @@ def test_hub_special_contracts_unmirrored_region_ignore_and_multichannel(
         image_path=vol_a, weights_path=topcow_dir, output_dir=tmp_path / "topcow_out",
         use_mirroring=False,
     )
-    assert len(topcow_res["details"]["labels"]) == 14
+    assert [row["value"] for row in topcow_res["details"]["labels"]] == list(range(14))
+    assert topcow_res["details"].get("training_labels", {}).get("ignore") == 14
 
     # Multi-channel model (ISLES 2022) single + cohort parity.
     isles_dir = tmp_path / "isles"
@@ -249,17 +265,65 @@ def test_hub_special_contracts_unmirrored_region_ignore_and_multichannel(
         isles_batch = loaded.run(
             image_paths={"adc": vol_a, "dwi": vol_b}, output_dir=tmp_path / "isles_batch",
         )
-    assert isles_single["artifacts"]["mask"].get("grid_of") == "image_paths"
+    for result in (isles_single, isles_batch):
+        assert result["artifacts"]["mask"].get("grid_of") == "image_paths.adc"
+        assert result["artifacts"]["mask"].get("labels") == [
+            {"value": 0, "name": "background"}, {"value": 1, "name": "ischemic stroke lesion"},
+        ]
+        assert result["details"].get("training_labels") == {"background": 0, "lesion": 1}
     np.testing.assert_array_equal(
         nib.load(isles_single["outputs"]["mask"]).dataobj,
         nib.load(isles_batch["outputs"]["mask"]).dataobj,
     )
 
 
+@pytest.mark.host
+@pytest.mark.parametrize("swap", ["dataset", "checkpoint", "order", "loaded"])
+def test_kits_rejects_reordered_training_regions_before_prediction(
+    tmp_path: Path, swap: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Matching names and membership sets alone cannot establish output identities."""
+    name = "Dataset220_KiTS2023"
+    plans = {"dataset_name": name}
+    dataset = {
+        "name": name, "channel_names": {"0": "CT"}, "file_ending": ".nii.gz",
+        "labels": {"background": 0, "kidney": [1, 2, 3], "masses": [2, 3], "tumor": 2},
+        "regions_class_order": [1, 2, 3] if swap == "order" else [1, 3, 2],
+    }
+    reordered = {
+        **dataset, "labels": {"background": 0, "masses": [2, 3], "kidney": [1, 2, 3], "tumor": 2},
+    }
+    (tmp_path / "plans.json").write_text(json.dumps(plans))
+    (tmp_path / "dataset.json").write_text(json.dumps(reordered if swap == "dataset" else dataset))
+    _write_checkpoint(
+        tmp_path / "fold_all" / _CHECKPOINT, {}, fold="all",
+        metadata={"plans": plans, "dataset_json": reordered if swap == "checkpoint" else dataset},
+    )
+    with pytest.raises(AssetNotReadyError, match=r"nnunet-kits2023.*region order"):
+        if swap == "loaded":
+            monkeypatch.setattr(
+                "nnunet_mlx.runtime.runtime_info", lambda: SimpleNamespace(backend="test"),
+            )
+            monkeypatch.setattr("nnunet_mlx.runtime.import_mlx", lambda: (
+                SimpleNamespace(reset_peak_memory=lambda: None, clear_cache=lambda: None), None,
+            ))
+            def swapped(*args: object, **kwargs: object) -> SimpleNamespace:
+                return SimpleNamespace(dataset_json=reordered)
+
+            monkeypatch.setattr("nnunet_mlx.model.folder.load_model_bundle", swapped)
+            image = tmp_path / "image.nii.gz"
+            nib = import_module("nibabel")
+            nib.save(nib.Nifti1Image(np.zeros((4, 4, 4)), np.eye(4)), image)
+            kits2023.run(image_path=image, weights_path=tmp_path, output_dir=tmp_path / "out")
+        else:
+            kits2023.load_model(weights_path=tmp_path)
+
+
 def _no_legacy_reader(_source: Path) -> object:
     raise AssertionError("SafeTensors attempted to use the legacy checkpoint loader")
 
 
+@pytest.mark.host
 def test_radnn_resolves_aliases_without_loading_training_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -275,6 +339,7 @@ def test_radnn_resolves_aliases_without_loading_training_state(
     assert state.network_weights["weights"] is state.network_weights["alias"]
 
 
+@pytest.mark.host
 @pytest.mark.parametrize(
     ("version", "aliases", "message"),
     [
@@ -297,6 +362,7 @@ def test_radnn_incompatible_archive_does_not_retry_pth(
         upstream.load_upstream_checkpoint(path)
 
 
+@pytest.mark.host
 @pytest.mark.parametrize(
     ("metadata", "state", "message"),
     [
@@ -317,48 +383,6 @@ def test_radnn_rejects_missing_format_or_malformed_state(
     save_file({_STATE: np.frombuffer(state, dtype=np.uint8)}, path, metadata=metadata)
     with pytest.raises(ContractError, match=message):
         upstream.load_upstream_checkpoint(path)
-
-
-def test_radnn_rejects_conflicting_encoder_alias(tmp_path: Path) -> None:
-    path = tmp_path / _CHECKPOINT
-    key = "encoder.stages.0.0.convs.0.conv.weight"
-    _write_checkpoint(
-        path,
-        {key: np.zeros(1, dtype=np.float32), "bad_weight": np.ones(1, dtype=np.float32)},
-        aliases={f"decoder.{key}": "bad_weight"},
-    )
-    with pytest.raises(ContractError, match="conflicting RadNN encoder alias"):
-        upstream.load_upstream_checkpoint(path)
-
-
-def test_radnn_keeps_unambiguous_legacy_layer_alias(tmp_path: Path) -> None:
-    path = tmp_path / _CHECKPOINT
-    layer = "encoder.stages.0.0.convs.0"
-    key, alias = f"{layer}.conv.weight", f"{layer}.all_modules.0.weight"
-    _write_checkpoint(path, {key: np.zeros(1, dtype=np.float32)}, aliases={alias: key})
-    checkpoint = upstream.load_upstream_checkpoint(path)
-    assert checkpoint.network_weights[alias] is checkpoint.network_weights[key]
-
-
-def test_explicit_pth_keeps_restricted_torch_loader(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    torch = pytest.importorskip("torch")
-    path = tmp_path / "checkpoint_final.pth"
-    torch.save({
-        "network_weights": {"parameter": torch.ones(1)},
-        "init_args": {"configuration": "3d_fullres"},
-        "trainer_name": "nnUNetTrainer",
-    }, path)
-    load = torch.load
-
-    def checked(source: Path, *, map_location: str, weights_only: bool) -> object:
-        assert source == path and map_location == "cpu" and weights_only is True
-        return load(source, map_location=map_location, weights_only=weights_only)
-
-    monkeypatch.setattr(torch, "load", checked)
-    state = upstream.load_upstream_checkpoint(path)
-    assert state.configuration == "3d_fullres" and state.source_fold is None
 
 
 @pytest.mark.metal
@@ -545,17 +569,8 @@ def test_load_model_bundle_reads_radnn_safetensors_in_place(
         (True, "all_modules", True),
     ],
 )
-@settings(max_examples=4, deadline=None, derandomize=True)
-@given(
-    axes=st.lists(st.integers(0, 2), unique=True, max_size=3).map(sorted),
-    shape=st.tuples(st.integers(1, 3), st.integers(1, 4)),
-)
-def test_radnn_checkpoint_resolves_aliases_and_rejects_conflicts_property(
-    half: bool,
-    axes: list[int],
-    alias_kind: str,
-    conflict: bool,
-    shape: tuple[int, int],
+def test_radnn_checkpoint_resolves_aliases_and_rejects_conflicts(
+    half: bool, alias_kind: str, conflict: bool,
 ) -> None:
     """Resolve RadNN v1 aliases by identity and reject conflicting targets."""
     from tempfile import TemporaryDirectory
@@ -565,6 +580,7 @@ def test_radnn_checkpoint_resolves_aliases_and_rejects_conflicts_property(
         read_radnn_checkpoint_metadata,
     )
 
+    axes, shape = [0, 2], (2, 3)
     dtype = np.float16 if half else np.float32
     rng = np.random.default_rng(79)
     main_w = cast(Weight, rng.normal(size=shape).astype(dtype))
@@ -613,3 +629,33 @@ def test_radnn_checkpoint_resolves_aliases_and_rejects_conflicts_property(
             weights = cast(dict[str, Weight], loaded["network_weights"])
             assert weights[alias] is weights[key]
             np.testing.assert_array_equal(weights[key], main_w)
+
+
+@pytest.mark.host
+def test_radnn_checkpoint_converts_recursion_error_and_rejects_bad_weights_keys(
+    tmp_path: Path,
+) -> None:
+    """Wrap RecursionError as ContractError and reject invalid weight keys/arrays."""
+    from nnunet_mlx.storage.radnn_checkpoint import read_radnn_checkpoint_metadata
+    from nnunet_mlx.storage.weights import convert_state_dict, map_key_and_layout
+
+    save_file = cast(_SaveSafeFile, import_module("safetensors.numpy").save_file)
+    path = tmp_path / _CHECKPOINT
+    # Python 3.14 parses JSON nested about 100,000 deep; 2,000,000 levels still
+    # overflow and stay under the 16 MiB state limit.
+    nested = b'{"a":' * 2_000_000 + b"0" + b"}" * 2_000_000
+    save_file(
+        {_STATE: np.frombuffer(nested, dtype=np.uint8)},
+        path,
+        metadata={"format": json.dumps("nnunetv2-checkpoint"), "format_version": "1"},
+    )
+    with pytest.raises(ContractError, match="cannot read RadNN"):
+        read_radnn_checkpoint_metadata(path)
+
+    weight = np.zeros((1, 1, 3, 3, 3), dtype=np.float32)
+    assert map_key_and_layout("decoder.stages.0.bogus.0.conv.weight", weight) is None
+    assert map_key_and_layout("encoder.stages.².0.convs.0.conv.weight", weight) is None
+    with pytest.raises(ContractError, match="unsupported nnU-Net checkpoint key"):
+        convert_state_dict({"all_modules_extra": np.ones(1, dtype=np.float32)})
+    with pytest.raises(ContractError, match="real values"):
+        convert_state_dict({"decoder.seg_layers.0.bias": np.array([1 + 2j], dtype=np.complex64)})

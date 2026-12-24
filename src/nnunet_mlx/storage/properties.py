@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from copy import deepcopy
 from io import BytesIO
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal, Self, cast
 
 import numpy as np
 import numpy.typing as npt
@@ -21,6 +21,7 @@ _MAX_PROPERTIES_DEPTH = 64
 _NUMPY_ARRAY_SENTINEL = object()
 _MISSING = object()
 _UNSAFE_PICKLE_OPCODES = frozenset({"BINPERSID", "EXT1", "EXT2", "EXT4", "PERSID"})
+_PLAIN_SCALAR_BYTEORDERS = frozenset({"<", ">", "=", "|"})
 
 
 def _as_object(value: object) -> object:
@@ -38,29 +39,121 @@ def _reject_unsafe_opcodes(serialized: bytes) -> None:
             )
 
 
+def is_unsupported_numpy_dtype(dtype: np.dtype[np.generic]) -> bool:
+    """Return whether ``dtype`` uses void, structured, subarray, object, flagged, or huge layout."""
+    return (
+        dtype.hasobject
+        or dtype.kind == "V"
+        or dtype.names is not None
+        or dtype.subdtype is not None
+        or dtype.flags != 0
+        or dtype.itemsize > _MAX_PROPERTIES_BYTES
+    )
+
+
 def _safe_numpy_dtype(
     descriptor: object,
     align: object = False,
     copy: object = False,
 ) -> np.dtype[np.generic]:
-    """Build a NumPy dtype for unpickling, rejecting object and oversized dtypes."""
+    """Build a NumPy dtype for unpickling, rejecting void, structured, object, and huge dtypes."""
     if not isinstance(align, bool) or not isinstance(copy, bool):
         raise pickle.UnpicklingError("NumPy dtype flags must be booleans")
     try:
         dtype = np.dtype(cast(npt.DTypeLike, descriptor), align=align, copy=copy)
-    except (TypeError, ValueError, OverflowError, MemoryError) as error:
+    except (TypeError, ValueError, OverflowError, MemoryError, RecursionError) as error:
         raise pickle.UnpicklingError("NumPy dtype is invalid") from error
-    if dtype.hasobject or dtype.itemsize > _MAX_PROPERTIES_BYTES:
-        raise pickle.UnpicklingError("object or oversized NumPy dtypes are not supported")
+    if is_unsupported_numpy_dtype(dtype):
+        raise pickle.UnpicklingError("unsupported or oversized NumPy dtype")
     # np.dtype(..., copy=True) can still return the same mutable dtype object.
     # Arrays must not share one that a later pickle BUILD can change in place.
     try:
         snapshot = cast(np.dtype[np.generic], deepcopy(dtype))
     except (TypeError, ValueError, OverflowError, MemoryError, RecursionError) as error:
         raise pickle.UnpicklingError("NumPy dtype is invalid") from error
-    if snapshot.hasobject or snapshot.itemsize > _MAX_PROPERTIES_BYTES:
-        raise pickle.UnpicklingError("object or oversized NumPy dtypes are not supported")
+    if is_unsupported_numpy_dtype(snapshot):
+        raise pickle.UnpicklingError("unsupported or oversized NumPy dtype")
     return snapshot
+
+
+class _PendingNumpyDtype:
+    """Restrict NumPy dtype pickle BUILD state to a plain scalar 8-tuple."""
+
+    _dtype: np.dtype[np.generic]
+    _state_applied: bool
+
+    def __new__(
+        cls,
+        descriptor: object,
+        align: object = False,
+        copy: object = False,
+    ) -> Self:
+        """Validate the initial dtype descriptor before any pickle BUILD runs."""
+        instance = super().__new__(cls)
+        instance._dtype = _safe_numpy_dtype(descriptor, align=align, copy=copy)
+        instance._state_applied = False
+        return instance
+
+    def __setstate__(self, state: object) -> None:
+        """Accept only one plain scalar 8-tuple state update from pickle BUILD."""
+        if self._state_applied or not isinstance(state, tuple):
+            raise pickle.UnpicklingError("NumPy dtype state is invalid")
+        state_values = cast(tuple[object, ...], state)
+        if len(state_values) != 8:
+            raise pickle.UnpicklingError("NumPy dtype state is invalid")
+        version, byteorder, subdtype, names, fields, elsize, alignment, flags = state_values
+        if (
+            isinstance(version, bool)
+            or version != 3
+            or not isinstance(byteorder, str)
+            or byteorder not in _PLAIN_SCALAR_BYTEORDERS
+            or subdtype is not None
+            or names is not None
+            or fields is not None
+            or isinstance(elsize, bool)
+            or elsize != -1
+            or isinstance(alignment, bool)
+            or alignment != -1
+            or isinstance(flags, bool)
+            or flags != 0
+        ):
+            raise pickle.UnpicklingError("NumPy dtype state is invalid")
+        try:
+            updated = self._dtype.newbyteorder(cast(Literal["<", ">", "=", "|"], byteorder))
+        except (TypeError, ValueError) as error:
+            raise pickle.UnpicklingError("NumPy dtype byteorder is invalid") from error
+        if is_unsupported_numpy_dtype(updated):
+            raise pickle.UnpicklingError("unsupported or oversized NumPy dtype")
+        self._dtype = updated
+        self._state_applied = True
+
+    def materialize(self) -> np.dtype[np.generic]:
+        """Return the validated plain scalar NumPy dtype."""
+        if is_unsupported_numpy_dtype(self._dtype):
+            raise pickle.UnpicklingError("unsupported or oversized NumPy dtype")
+        return self._dtype
+
+
+def safe_numpy_scalar(
+    dtype: object,
+    data: object,
+    *,
+    budget: _ArrayBudget | None = None,
+) -> np.generic:
+    """Validate and reconstruct a bounded plain NumPy scalar from bytes."""
+    if not isinstance(data, (bytes, bytearray)):
+        raise pickle.UnpicklingError("NumPy scalar payload must contain bytes")
+    parsed_dtype = (
+        dtype.materialize() if isinstance(dtype, _PendingNumpyDtype) else _safe_numpy_dtype(dtype)
+    )
+    if len(data) != parsed_dtype.itemsize:
+        raise pickle.UnpicklingError("NumPy scalar length does not match its dtype")
+    if budget is not None:
+        budget.consume(parsed_dtype.itemsize)
+    scalar = cast(np.generic, np.frombuffer(data, dtype=parsed_dtype, count=1)[0])
+    if isinstance(scalar, np.void) or is_unsupported_numpy_dtype(scalar.dtype):
+        raise pickle.UnpicklingError("void or structured NumPy scalars are not supported")
+    return scalar
 
 
 def _safe_numpy_shape(value: object) -> tuple[int, ...]:
@@ -123,9 +216,12 @@ class _PendingNumpyArray:
         if isinstance(version, bool) or version not in (0, 1):
             raise pickle.UnpicklingError("NumPy array state version is unsupported")
         parsed_shape = _safe_numpy_shape(shape)
-        if not isinstance(dtype, np.dtype):
+        if isinstance(dtype, _PendingNumpyDtype):
+            parsed_dtype = dtype.materialize()
+        elif isinstance(dtype, np.dtype):
+            parsed_dtype = _safe_numpy_dtype(cast(np.dtype[np.generic], dtype))
+        else:
             raise pickle.UnpicklingError("NumPy array dtype is invalid")
-        parsed_dtype = _safe_numpy_dtype(cast(np.dtype[np.generic], dtype))
         if not isinstance(is_fortran, bool):
             raise pickle.UnpicklingError("NumPy array order flag must be boolean")
         if not isinstance(buffer, (bytes, bytearray)):
@@ -144,7 +240,10 @@ class _PendingNumpyArray:
         """Return the validated array, rejecting missing pickle state."""
         if self._value is None:
             raise pickle.UnpicklingError("NumPy array state is missing")
-        if self._value.dtype.hasobject or self._value.nbytes > _MAX_PROPERTIES_BYTES:
+        if (
+            is_unsupported_numpy_dtype(self._value.dtype)
+            or self._value.nbytes > _MAX_PROPERTIES_BYTES
+        ):
             raise pickle.UnpicklingError("NumPy array is unsafe")
         return self._value
 
@@ -156,15 +255,12 @@ class _PropertiesUnpickler(pickle.Unpickler):
         """Create a restricted unpickler with a shared NumPy allocation budget."""
         super().__init__(file)
         self._array_budget = _ArrayBudget()
-        self._dtypes: list[np.dtype[np.generic]] = []
+        self._dtypes: list[_PendingNumpyDtype] = []
 
     def validate_dtypes(self) -> None:
-        """Reject dtype objects mutated after an array or scalar was rebuilt."""
-        if any(
-            dtype.hasobject or dtype.itemsize > _MAX_PROPERTIES_BYTES
-            for dtype in self._dtypes
-        ):
-            raise pickle.UnpicklingError("object or oversized NumPy dtypes are not supported")
+        """Reject dtype objects invalidated after an array or scalar was rebuilt."""
+        for pending in self._dtypes:
+            pending.materialize()
 
     def find_class(self, module: str, name: str) -> object:
         """Resolve only the small allowlist of NumPy reconstruction globals.
@@ -201,11 +297,11 @@ class _PropertiesUnpickler(pickle.Unpickler):
         descriptor: object,
         align: object = False,
         copy: object = False,
-    ) -> np.dtype[np.generic]:
-        """Build a dtype through the restricted NumPy dtype validator."""
-        dtype = _safe_numpy_dtype(descriptor, align=align, copy=copy)
-        self._dtypes.append(dtype)
-        return dtype
+    ) -> _PendingNumpyDtype:
+        """Build a dtype through the restricted NumPy dtype proxy."""
+        pending = _PendingNumpyDtype(descriptor, align=align, copy=copy)
+        self._dtypes.append(pending)
+        return pending
 
     def _numpy_frombuffer(
         self,
@@ -220,7 +316,11 @@ class _PropertiesUnpickler(pickle.Unpickler):
         """
         if not isinstance(buffer, (bytes, bytearray)):
             raise pickle.UnpicklingError("NumPy array buffer must contain bytes")
-        parsed_dtype = _safe_numpy_dtype(dtype)
+        parsed_dtype = (
+            dtype.materialize()
+            if isinstance(dtype, _PendingNumpyDtype)
+            else _safe_numpy_dtype(dtype)
+        )
         parsed_shape = _safe_numpy_shape(shape)
         if order not in ("C", "F"):
             raise pickle.UnpicklingError("NumPy array order must be C or F")
@@ -246,18 +346,15 @@ class _PropertiesUnpickler(pickle.Unpickler):
         if subtype is not _NUMPY_ARRAY_SENTINEL:
             raise pickle.UnpicklingError("only plain NumPy arrays are supported")
         _safe_numpy_shape(shape)
-        _safe_numpy_dtype(dtype)
+        if isinstance(dtype, _PendingNumpyDtype):
+            dtype.materialize()
+        else:
+            _safe_numpy_dtype(dtype)
         return _PendingNumpyArray(self._array_budget)
 
     def _numpy_scalar(self, dtype: object, data: object) -> np.generic:
         """Validate and reconstruct a bounded NumPy scalar from bytes."""
-        if not isinstance(data, (bytes, bytearray)):
-            raise pickle.UnpicklingError("NumPy scalar payload must contain bytes")
-        parsed_dtype = _safe_numpy_dtype(dtype)
-        if len(data) != parsed_dtype.itemsize:
-            raise pickle.UnpicklingError("NumPy scalar length does not match its dtype")
-        self._array_budget.consume(parsed_dtype.itemsize)
-        return cast(np.generic, np.frombuffer(data, dtype=parsed_dtype, count=1)[0])
+        return safe_numpy_scalar(dtype, data, budget=self._array_budget)
 
 
 def _materialize_value(
@@ -274,16 +371,22 @@ def _materialize_value(
         return value
     if isinstance(value, _PendingNumpyArray):
         return value.materialize()
+    if isinstance(value, _PendingNumpyDtype):
+        return _as_object(value.materialize())
     if isinstance(value, np.dtype):
-        if value.hasobject:
-            raise ContractError(f"{source} contains an object NumPy dtype")
+        dtype = cast(np.dtype[np.generic], value)
+        if is_unsupported_numpy_dtype(dtype):
+            raise ContractError(f"{source} contains an unsupported NumPy dtype")
         return plain_value
     if isinstance(value, np.ndarray):
         array = cast(npt.NDArray[np.generic], value)
-        if array.dtype.hasobject or array.nbytes > _MAX_PROPERTIES_BYTES:
+        if is_unsupported_numpy_dtype(array.dtype) or array.nbytes > _MAX_PROPERTIES_BYTES:
             raise ContractError(f"{source} contains an unsafe NumPy array")
         return array
     if isinstance(value, np.generic):
+        scalar = cast(np.generic, plain_value)
+        if isinstance(value, np.void) or is_unsupported_numpy_dtype(scalar.dtype):
+            raise ContractError(f"{source} contains an unsupported NumPy scalar")
         return plain_value
     if depth >= _MAX_PROPERTIES_DEPTH:
         raise ContractError(f"{source} exceeds the properties nesting limit")
@@ -391,6 +494,7 @@ def load_properties_pickle(path: str | Path) -> dict[str, object]:
         ValueError,
         OverflowError,
         MemoryError,
+        RecursionError,
     ) as error:
         raise ContractError(f"properties file could not be loaded safely: {source}") from error
     try:
@@ -413,5 +517,7 @@ def load_properties_pickle(path: str | Path) -> dict[str, object]:
         result[key] = value
     return result
 
+
+PendingNumpyDtype = _PendingNumpyDtype
 
 __all__ = ["load_properties_pickle"]

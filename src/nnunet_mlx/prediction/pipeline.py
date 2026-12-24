@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import tempfile
 from collections import deque
-from collections.abc import Callable, Generator, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence, Set
 from concurrent.futures import Future, ProcessPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
@@ -18,8 +19,9 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from nnunet_mlx.contracts import parse_integer, parse_string
-from nnunet_mlx.data.cases import RawInputCase, discover_input_cases
+from nnunet_mlx.data.cases import RawInputCase, discover_input_cases, matches_file_ending
 from nnunet_mlx.errors import ContractError
+from nnunet_mlx.host import default_inflight_bytes
 from nnunet_mlx.model.folder import ModelBundle
 from nnunet_mlx.prediction.export import (
     ExportedFiles,
@@ -29,6 +31,7 @@ from nnunet_mlx.prediction.export import (
     infer_prediction,
     prediction_is_complete,
     prediction_output_files,
+    publish_prediction,
     require_prediction_destination,
     restore_inference,
 )
@@ -45,10 +48,16 @@ from nnunet_mlx.prediction.io import (
 )
 from nnunet_mlx.prediction.sliding_window import compute_steps
 from nnunet_mlx.runtime import compile_inference_model
+from nnunet_mlx.storage.filesystem import publish_files, require_distinct_outputs
+from nnunet_mlx.storage.imageio import (
+    image_reader_input_sidecars,
+    segmentation_reader_input_sidecar,
+)
 
 if TYPE_CHECKING:
     from nibabel.nifti1 import Nifti1Image
 
+    from nnunet_mlx.medmlx_types import CaseAdapter
     from nnunet_mlx.prediction.nifti import NiftiPrediction
 
 
@@ -150,6 +159,7 @@ class _PredictionCasePlan:
     output_prefix: Path
     previous_stage_file: Path | None
     identity: dict[str, object]
+    input_files: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -294,15 +304,16 @@ class ModelFolderPredictor:
             save_probabilities=True,
             probability_stem=probability_stem,
         )
-        inputs = (*image_files,
-                  *((previous_stage_file,) if previous_stage_file is not None else ()))
+        inputs = _case_input_files(
+            self.bundle.image_reader_writer, image_files, previous_stage_file,
+        )
         require_prediction_destination(
             expected, overwrite=overwrite, input_files=inputs,
             extra_paths=(completion_receipt_path(output_prefix),),
         )
         logits_path = None if logits_file is None else Path(logits_file)
         if logits_path is not None:
-            forbidden = {Path(path).resolve() for path in image_files}
+            forbidden = {Path(path).resolve() for path in inputs}
             for destination in (
                 expected.segmentation,
                 expected.probabilities,
@@ -312,8 +323,6 @@ class ModelFolderPredictor:
             ):
                 if destination is not None:
                     forbidden.add(destination.resolve())
-            if previous_stage_file is not None:
-                forbidden.add(Path(previous_stage_file).resolve())
             if logits_path.resolve() in forbidden or any(
                 logits_path.exists() and Path(path).exists() and logits_path.samefile(path)
                 for path in inputs
@@ -321,7 +330,9 @@ class ModelFolderPredictor:
                 raise ContractError(
                     "logits destination overlaps a prediction input or segmentation"
                 )
-            if logits_path.exists() and not overwrite:
+            if logits_path.is_dir() and not logits_path.is_symlink():
+                raise ContractError(f"logits destination is a directory: {logits_path}")
+            if not overwrite and (logits_path.exists() or logits_path.is_symlink()):
                 raise ContractError(f"logits destination already exists: {logits_path}")
         identity = self._prediction_identity(image_files, previous_stage_file, save_probabilities)
         if self.bundle.fold_plans:
@@ -354,7 +365,8 @@ class ModelFolderPredictor:
             output, properties, output_prefix,
             file_ending=self.bundle.file_ending,
             image_reader_writer=self.bundle.image_reader_writer,
-            overwrite=overwrite, completion_identity=identity, probability_stem=probability_stem,
+            overwrite=overwrite, completion_identity=identity, input_files=inputs,
+            probability_stem=probability_stem,
         )
         del output
         restoration_export_s = perf_counter() - export_started + device_restoration_s
@@ -362,8 +374,69 @@ class ModelFolderPredictor:
             if isinstance(inference, RestoredPrediction):
                 raise ContractError("requested logits export lacks host logits")
             logits_path.parent.mkdir(parents=True, exist_ok=True)
-            with logits_path.open("wb") as stream:
-                np.save(stream, inference)
+            with tempfile.TemporaryDirectory(
+                prefix=f".{logits_path.name}.", dir=logits_path.parent
+            ) as staging:
+                staged = Path(staging) / logits_path.name
+                # Passing a stream preserves the exact filename, even without .npy.
+                with staged.open("wb") as stream:
+                    np.save(stream, inference)
+                publish_files(((staged, logits_path),), overwrite=overwrite, name="logits")
+        return self._case_result(
+            files, shape, preprocessing_s, tile_inference_s, restoration_export_s, started,
+            save_probabilities=save_probabilities,
+        )
+
+    def predict_checked_case(
+        self, source: Path, prefix: Path, generation: ExportedFiles, adapter: CaseAdapter, *,
+        overwrite: bool,
+    ) -> tuple[RawPredictionResult, tuple[int, ...], str]:
+        """Run a single NIfTI adapter before replacing any generation members."""
+        from nnunet_mlx.prediction.nifti import CaseTiming, predict_nifti
+
+        started = perf_counter()
+        identity = self._prediction_identity([source], None, False)
+        identity["tensor_adapter"] = adapter.__name__
+        files = ExportedFiles(generation.segmentation)
+        timing = CaseTiming()
+        attempts = 0
+        completed = False
+
+        def predict(image: Nifti1Image) -> Nifti1Image:
+            nonlocal attempts, completed
+            attempts += 1
+            if attempts > 1:
+                raise ContractError("A case adapter may predict only once")
+            labels = predict_nifti(self, image, timing=timing)
+            completed = True
+            return labels
+
+        prefix.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=f".{prefix.name}.", dir=prefix.parent) as folder:
+            staged = ExportedFiles(Path(folder) / files.segmentation.name)
+            shape, dtype = adapter.predict_case(source, staged.segmentation, predict)
+            if (
+                not completed or attempts > 1 or not timing.shape
+                or staged.segmentation.is_symlink()
+                or not staged.segmentation.is_file() or not staged.segmentation.stat().st_size
+            ):
+                raise ContractError("Case adapter did not produce a prediction")
+            publish_prediction(
+                staged, files, generation=generation, output_prefix=prefix, overwrite=overwrite,
+                input_files=[source], completion_identity=identity,
+            )
+        result = self._case_result(
+            files, timing.shape, timing.preprocessing_s, timing.inference_s,
+            perf_counter() - started - timing.preprocessing_s - timing.inference_s,
+            started, save_probabilities=False,
+        )
+        return result, shape, dtype
+
+    def _case_result(
+        self, files: ExportedFiles, shape: tuple[int, ...], preprocessing_s: float,
+        tile_inference_s: float, restoration_export_s: float, started: float, *,
+        save_probabilities: bool,
+    ) -> RawPredictionResult:
         patch = self.predictor.patch_size
         padded = tuple(
             max(size, tile)
@@ -414,7 +487,7 @@ class ModelFolderPredictor:
         part_id: int = 0,
         preprocessing_processes: int = 0,
         export_processes: int = 0,
-        max_inflight_bytes: int = 2 * 1024**3,
+        max_inflight_bytes: int | None = None,
     ) -> FolderPredictionResult:
         """Discover and predict one deterministic partition of a raw-data folder.
 
@@ -425,7 +498,11 @@ class ModelFolderPredictor:
         exclusive with ``overwrite``. File matching uses size and modification time,
         not contents. ``preprocessing_processes`` and
         ``export_processes`` set spawned CPU workers (0 runs inline), and
-        ``max_inflight_bytes`` bounds the prepared and queued payloads shared by them.
+        ``max_inflight_bytes`` bounds the prepared and queued payloads shared by them;
+        the default is a quarter of physical memory. A case larger than a worker's share
+        runs alone after the queues drain, and is rejected only when it exceeds the
+        whole budget while workers are enabled. Inline runs (no preprocessing workers)
+        never reject a case on size.
         """
 
         if overwrite and continue_existing:
@@ -433,16 +510,21 @@ class ModelFolderPredictor:
         _validate_prediction_partition(part_id=part_id, num_parts=num_parts)
         _validate_process_count(preprocessing_processes, name="preprocessing processes")
         _validate_process_count(export_processes, name="export processes")
-        if parse_integer(max_inflight_bytes, name="max-inflight-bytes") < 1:
+        if max_inflight_bytes is None:
+            max_inflight_bytes = default_inflight_bytes()
+        elif parse_integer(max_inflight_bytes, name="max-inflight-bytes") < 1:
             raise ContractError("max-inflight-bytes must be positive")
         cases = discover_input_cases(input_folder, self.bundle.file_ending)
         selected = cases[part_id::num_parts]
         destination = _prepare_prediction_folder(output_folder)
+        require_distinct_outputs((case.identifier for case in cases), destination)
+        input_identities = {_file_identity(file) for case in cases for file in case.image_files}
         previous = _previous_stage_folder(previous_stage_folder)
         plans, skipped = self._prediction_case_plans(
             selected,
             destination,
             previous,
+            input_identities=input_identities,
             save_probabilities=save_probabilities,
             continue_existing=continue_existing,
             overwrite=overwrite or continue_existing,
@@ -471,6 +553,7 @@ class ModelFolderPredictor:
         destination: Path,
         previous_stage_folder: Path | None,
         *,
+        input_identities: Set[tuple[int, int]],
         save_probabilities: bool,
         continue_existing: bool,
         overwrite: bool,
@@ -479,15 +562,27 @@ class ModelFolderPredictor:
 
         With ``continue_existing`` a case whose receipt matches the current prediction
         identity is skipped; otherwise existing outputs raise unless ``overwrite``.
+        ``input_identities`` covers the whole input folder, so no partition can
+        replace an image that another one reads.
         """
         plans: list[_PredictionCasePlan] = []
         skipped: list[str] = []
+        previous_entries = (
+            ()
+            if previous_stage_folder is None
+            else tuple(path for path in previous_stage_folder.iterdir() if path.is_file())
+        )
         for case in cases:
             prefix = destination / case.identifier
             previous_file = (
                 None
                 if previous_stage_folder is None
-                else previous_stage_folder / f"{case.identifier}{self.bundle.file_ending}"
+                else _resolve_previous_stage_file(
+                    previous_entries,
+                    previous_stage_folder,
+                    case.identifier,
+                    self.bundle.file_ending,
+                )
             )
             identity = self._prediction_identity(
                 case.image_files, previous_file, save_probabilities
@@ -496,16 +591,21 @@ class ModelFolderPredictor:
                 prefix, file_ending=self.bundle.file_ending,
                 image_reader_writer=self.bundle.image_reader_writer, save_probabilities=True,
             )
-            inputs = (*case.image_files, *((previous_file,) if previous_file is not None else ()))
+            inputs = _case_input_files(
+                self.bundle.image_reader_writer, case.image_files, previous_file,
+            )
             require_prediction_destination(generation, overwrite=overwrite, input_files=inputs,
                                            extra_paths=(completion_receipt_path(prefix),))
+            _require_unshared_inputs(generation, input_identities)
             if continue_existing:
                 expected = (generation if save_probabilities
                             else replace(generation, probabilities=None, properties=None))
                 if prediction_is_complete(prefix, expected, identity):
                     skipped.append(case.identifier)
                     continue
-            plans.append(_PredictionCasePlan(case, prefix, previous_file, identity))
+            plans.append(
+                _PredictionCasePlan(case, prefix, previous_file, identity, inputs)
+            )
         return tuple(plans), tuple(skipped)
 
     def _run_prediction_pipeline(
@@ -535,6 +635,9 @@ class ModelFolderPredictor:
         allowance = max_inflight_bytes // (preparation_slots + export_slots)
         if allowance < 1:
             raise ContractError("max-inflight-bytes is too small for the requested workers")
+        # Inline preparation is resident regardless of the budget, so only worker
+        # runs have a whole-budget limit to enforce.
+        case_limit = max_inflight_bytes if preprocessing_processes > 0 else None
         predictions: list[CasePredictionResult] = []
         pending_exports: deque[
             tuple[_PredictionCasePlan, tuple[int, ...], Future[ExportedFiles]]
@@ -560,6 +663,7 @@ class ModelFolderPredictor:
                 file_ending=self.bundle.file_ending,
                 image_reader_writer=self.bundle.image_reader_writer,
                 overwrite=overwrite, completion_identity=plan.identity,
+                input_files=plan.input_files,
             )
             output_bytes = output.segmentation.nbytes
             if output.probabilities is not None:
@@ -581,7 +685,7 @@ class ModelFolderPredictor:
                 inference, properties, shape, _ = self._predict_per_fold_logits(
                     plan.case.image_files,
                     plan.previous_stage_file,
-                    max_output_bytes=max_inflight_bytes,
+                    max_output_bytes=case_limit,
                 )
                 restore_and_export(plan, inference, properties, shape)
                 del inference
@@ -594,14 +698,14 @@ class ModelFolderPredictor:
                 if size > allowance:
                     # Inline input is already resident. Worker notices carry no input data.
                     finish_exports()
-                    if size > max_inflight_bytes:
+                    if case_limit is not None and size > case_limit:
                         raise ContractError(
                             "preprocessed case exceeds max-inflight-bytes; "
                             "increase the total budget"
                         )
                 if isinstance(prepared, _DeferredPreparation):
                     prepared = self._prepare_input(plan.case.image_files, plan.previous_stage_file,
-                                                   max_output_bytes=max_inflight_bytes)
+                                                   max_output_bytes=case_limit)
                 inference, _ = infer_prediction(
                     self.predictor, prepared.data, prepared.properties, self.bundle.plans,
                     self.bundle.semantics, host_logits=save_probabilities,
@@ -884,3 +988,56 @@ def _previous_stage_folder(folder: str | Path | None) -> Path | None:
     if not result.is_dir():
         raise ContractError(f"previous-stage prediction folder does not exist: {result}")
     return result
+
+
+def _resolve_previous_stage_file(
+    entries: Sequence[Path], folder: Path, identifier: str, file_ending: str,
+) -> Path:
+    """Find the one previous-stage label file named exactly for this case."""
+    matches = [
+        path for path in entries
+        if matches_file_ending(path.name, file_ending)
+        and path.name[: -len(file_ending)] == identifier
+    ]
+    if len(matches) > 1:
+        raise ContractError(
+            f"ambiguous previous-stage file for case {identifier!r}: {matches}"
+        )
+    if not matches:
+        raise ContractError(
+            f"previous-stage prediction {identifier}{file_ending} is missing from {folder}"
+        )
+    return matches[0]
+
+
+def _require_unshared_inputs(files: ExportedFiles, inputs: Set[tuple[int, int]]) -> None:
+    """Keep one case's outputs from replacing another case's input image."""
+    for path in files.paths:
+        if path.exists() and _file_identity(path) in inputs:
+            raise ContractError(f"prediction output would replace an input image: {path}")
+
+
+def _file_identity(path: Path) -> tuple[int, int]:
+    """Identify a file by device and inode, so links and case variants compare equal."""
+    metadata = path.stat()
+    return metadata.st_dev, metadata.st_ino
+
+
+def _case_input_files(
+    image_reader_writer: str,
+    image_files: Sequence[str | Path],
+    previous_stage_file: str | Path | None,
+) -> tuple[Path, ...]:
+    """Return case inputs and reader-consumed sidecars protected from output aliases."""
+    sidecars = image_reader_input_sidecars(image_reader_writer, image_files)
+    previous_sidecar = (
+        None
+        if previous_stage_file is None
+        else segmentation_reader_input_sidecar(image_reader_writer, previous_stage_file)
+    )
+    return (
+        *(Path(path) for path in image_files),
+        *sidecars,
+        *((Path(previous_stage_file),) if previous_stage_file is not None else ()),
+        *((previous_sidecar,) if previous_sidecar is not None else ()),
+    )

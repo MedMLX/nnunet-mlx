@@ -23,7 +23,7 @@ _FoldOption = Annotated[
     typer.Option(
         "--fold",
         help="Fold number or 'all' for fold_all; repeat for an ensemble. "
-        "Omit to detect numeric folds.",
+        "Omit to detect numeric folds, or 'all' when only fold_all exists.",
     ),
 ]
 _CheckpointOption = Annotated[
@@ -210,9 +210,10 @@ def model_predict_folder_command(
         ),
     ] = 0,
     max_inflight_bytes: Annotated[
-        int, typer.Option("--max-inflight-bytes", min=1,
-                          help="Shared prepared-input and queued-export payload budget in bytes.")
-    ] = 2 * 1024**3,
+        int | None, typer.Option("--max-inflight-bytes", min=1,
+                          help=("Shared prepared-input and queued-export payload budget in bytes; "
+                          "default a quarter of physical memory."))
+    ] = None,
     step_fraction: _StepFractionOption = 0.5,
     disable_mirroring: _DisableMirroringOption = False,
     json_output: Annotated[bool, typer.Option("--json")] = False,

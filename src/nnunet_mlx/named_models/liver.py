@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Literal
+from importlib.metadata import entry_points
+from typing import TYPE_CHECKING, Literal, cast
 
 from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import InvalidInputError
@@ -12,8 +13,8 @@ from medmlx_core.files import PathLike
 from medmlx_core.weights import model_folder
 
 from nnunet_mlx import medmlx
-from nnunet_mlx.medmlx_types import RunResult
-from nnunet_mlx.named_models import READINESS
+from nnunet_mlx.medmlx_types import CaseAdapter, RunResult
+from nnunet_mlx.named_models import READINESS, CheckpointSource
 from nnunet_mlx.named_models._cohort import SingleImageModel
 
 if TYPE_CHECKING:
@@ -21,6 +22,19 @@ if TYPE_CHECKING:
 
 
 _CONFIGURATION = "3d_fullres"
+
+# Research source from nnunet_liver at 55db0359be8295ca6b88a5031568e669eba0b9dd.
+SOURCE = CheckpointSource(
+    id="liver-zenodo-18807203",
+    label="CT liver and liver tumor",
+    dataset="Dataset003_Liver",
+    source_url="https://zenodo.org/records/18807203",
+    input_channels=("CT (HU)",),
+    asset_hint=(
+        "Omit weights_path to download the named liver model automatically; a local model "
+        "folder can override it. No checkpoint qualification is implied."
+    ),
+)
 
 MODEL: ModelDeclaration = {
     "id": "nnunet-liver", "label": "nnU-Net liver CT", "task": "segmentation",
@@ -41,6 +55,27 @@ MODEL: ModelDeclaration = {
 }
 
 
+def _case_adapter() -> CaseAdapter | None:
+    entries = entry_points(group="nnunet_mlx.case_adapters", name=MODEL["id"])
+    if not entries:
+        return None
+    if len(entries) != 1:
+        raise ValueError("Multiple case adapters registered for nnunet-liver")
+    (entry,) = entries
+    adapter: object = entry.load()
+    if not isinstance(getattr(adapter, "TENSORS", None), Mapping) or not callable(
+        getattr(adapter, "predict_case", None)
+    ):
+        raise TypeError("Expected a tensor declaration and a predict_case callback")
+    return cast(CaseAdapter, adapter)
+
+
+_ADAPTER = _case_adapter()
+if _ADAPTER is not None:
+    # Core 0.3.9's published type predates this optional declaration field.
+    cast(dict[str, object], MODEL)["tensor_contract"] = _ADAPTER.TENSORS
+
+
 def _patch(edge: object, precision: object) -> tuple[int, int, int] | None:
     """The released liver encoder downsamples five times, with a 3D bottleneck."""
     if precision not in ("fast-fp32", "fast-fp16"):
@@ -52,9 +87,14 @@ def _patch(edge: object, precision: object) -> tuple[int, int, int] | None:
     return (edge, edge, edge)
 
 
-def validate_arguments(*, patch_size: object, precision: object, **_: object) -> None:
+def validate_arguments(*, patch_size: object, precision: str, **options: object) -> None:
     """Validate the tiling and arithmetic options before resolving model weights."""
     _patch(patch_size, precision)
+    medmlx.validate_arguments(
+        step_fraction=options.get("step_fraction", 0.5),
+        use_mirroring=options.get("use_mirroring", True),
+        overwrite=options.get("overwrite", False), precision=precision,
+    )
 
 
 def estimate_peak_bytes(
@@ -122,12 +162,22 @@ def run(
         image_paths=[image_path], output_dir=output_dir,
         configuration=_CONFIGURATION, overwrite=overwrite,
         patch_size=tile, precision=precision,
-        grid_of="image_path", use_mirroring=use_mirroring, step_fraction=step_fraction,
+        grid_of="image_path", case_adapter=_ADAPTER,
+        use_mirroring=use_mirroring, step_fraction=step_fraction,
     )
 
 
 class LiverModel(SingleImageModel):
     """The liver model loaded once for a series of CTs."""
+
+    def run(
+        self, *, image_path: PathLike, output_dir: PathLike, overwrite: bool = False,
+    ) -> RunResult:
+        """Apply the same optional checks as a one-shot run."""
+        return self._model.segment_case(
+            image_paths=[image_path], output_dir=output_dir, overwrite=overwrite,
+            grid_of="image_path", case_adapter=_ADAPTER,
+        )
 
 
 def load_model(

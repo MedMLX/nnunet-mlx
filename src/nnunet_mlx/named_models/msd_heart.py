@@ -9,6 +9,8 @@ _model = HubModel(
     "Dataset002_Heart",
     "MRI",
     (("left atrium", "left atrium"),),
+    asset_note="Left atrium segmentation on cardiac MRI. Weights use CC BY-SA 4.0.",
+    channel_label="Cardiac MRI",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__,

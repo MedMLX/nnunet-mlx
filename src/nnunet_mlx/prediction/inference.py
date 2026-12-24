@@ -92,23 +92,46 @@ def combine_fold_logits(
     """Average already-predicted per-fold logits in nnU-Net accumulation order."""
     if count < 1:
         raise ContractError("fold inference requires at least one model")
+    if accumulation not in {"float32", "nnunet-fp16"}:
+        raise ContractError(f"unsupported sliding-window accumulation {accumulation!r}")
     stream = iter(folds)
     fp16 = accumulation == "nnunet-fp16"
-    first = next(stream)
+    first = next(stream, None)
+    if first is None:
+        raise ContractError("fold inference yielded fewer folds than expected")
     # The source adds already rounded folds, including the first fold.
-    total: LogitArray = np.asarray(first, dtype=np.float16) if fp16 else first
+    if fp16:
+        total: LogitArray = np.asarray(first, dtype=np.float16)
+        if count > 1 and not total.flags.writeable:
+            total = total.copy()
+    elif count > 1:
+        total = np.array(first, dtype=np.float32, copy=True)
+    else:
+        total = np.asarray(first, dtype=np.float32)
     del first
     if count == 1:
+        if next(stream, None) is not None:
+            raise ContractError("fold inference yielded more folds than expected")
         if not np.isfinite(total).all():
             raise ContractError("fold averaging produced non-finite logits")
         return total
+    seen = 1
     for values in stream:
+        seen += 1
+        if seen > count:
+            raise ContractError("fold inference yielded more folds than expected")
         term = np.asarray(values, dtype=np.float16) if fp16 else values
         del values
+        if term.shape != total.shape:
+            raise ContractError(
+                f"fold logits disagree on shape: {total.shape} vs {term.shape}"
+            )
         # Leave overflow to the finite check, independent of caller NumPy settings.
         with np.errstate(over="ignore"):
             total += term
         del term
+    if seen != count:
+        raise ContractError("fold inference yielded fewer folds than expected")
     # A finite half-precision mean may round below the smallest subnormal.
     with np.errstate(under="ignore"):
         total /= np.float32(count)
@@ -219,12 +242,17 @@ def accumulate_mapped_folds(
         last = index + 1 == folds
         if last:
             total = divide(total, count)
+            total_finite = mx.all(mx.isfinite(total))
             if background_override is not None:
                 total[..., 0] = background_override
-        mx.eval(finite, total)
+                total_finite = total_finite & mx.all(mx.isfinite(total[..., 0]))
+            mx.eval(finite, total, total_finite)
+        else:
+            total_finite = mx.array(True)
+            mx.eval(finite, total)
         if not bool(finite.item()):
             raise ContractError("sliding-window inference produced non-finite logits")
-        if last and not bool(mx.all(mx.isfinite(total)).item()):
+        if last and not bool(total_finite.item()):
             raise ContractError("fold averaging produced non-finite logits")
         if last and labels is not None:
             shape = (total.shape[0], total.shape[1], total.shape[2])
@@ -308,8 +336,16 @@ def logits_to_probabilities(logits: HostArray, *, has_regions: bool) -> FloatArr
     retaining the input's memory order for the float32 class reduction.
     Malformed rank or non-finite values raise ``ContractError``.
     """
-    values = np.asarray(logits, dtype=np.float32)
-    if values.ndim not in (3, 4) or not np.isfinite(values).all():
+    raw = np.asarray(logits)
+    if (
+        raw.dtype.hasobject
+        or raw.dtype.kind not in "biuf"
+        or raw.ndim not in (3, 4)
+        or any(dim < 1 for dim in raw.shape)
+    ):
+        raise ContractError(f"expected finite channel-first 2-D/3-D logits, got {raw.shape}")
+    values = np.asarray(raw, dtype=np.float32)
+    if not np.isfinite(values).all():
         raise ContractError(f"expected finite channel-first 2-D/3-D logits, got {values.shape}")
     if has_regions:
         probabilities = _stable_sigmoid(values)
@@ -348,8 +384,18 @@ def probabilities_to_segmentation(
     channels overwrite earlier labels on overlap. Unselected voxels stay zero.
     Scores must be finite, and every class or region label must fit in uint16.
     """
-    values = np.asarray(probabilities, dtype=np.float32)
-    if values.ndim not in (3, 4) or not np.isfinite(values).all():
+    raw = np.asarray(probabilities)
+    if (
+        raw.dtype.hasobject
+        or raw.dtype.kind not in "biuf"
+        or raw.ndim not in (3, 4)
+        or any(dim < 1 for dim in raw.shape)
+    ):
+        raise ContractError(
+            f"expected finite channel-first 2-D/3-D probabilities, got {raw.shape}"
+        )
+    values = np.asarray(raw, dtype=np.float32)
+    if not np.isfinite(values).all():
         raise ContractError(
             f"expected finite channel-first 2-D/3-D probabilities, got {values.shape}"
         )

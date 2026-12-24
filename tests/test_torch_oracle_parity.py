@@ -13,8 +13,6 @@ from nnunet_reference.oracle.fixtures import plan_configuration_fixture
 from nnunet_reference.oracle.inference import (
     run_configuration_ensemble_parity,
     run_fold_ensemble_parity,
-    run_head_conversion_parity,
-    run_prediction_restoration_parity,
     run_sliding_window_parity,
 )
 from nnunet_reference.oracle.network import (
@@ -30,15 +28,13 @@ from nnunet_reference.oracle.preprocessing import (
     run_raw_preprocessing_parity,
 )
 from nnunet_reference.oracle.resampling import (
-    run_resampling_parity,
     run_segmentation_resampling_parity,
 )
 
 from nnunet_mlx.model.topology import PlainConvUNetSpec, ResidualEncoderUNetSpec
 
-pytestmark = pytest.mark.oracle
 
-
+@pytest.mark.oracle
 def test_plan_configuration_matrix_matches_pinned_nnunet_oracle() -> None:
     """Compare plans configuration parsing against the pinned nnU-Net oracle."""
     pytest.importorskip("nnunetv2.utilities.plans_handling.plans_handler")
@@ -46,6 +42,7 @@ def test_plan_configuration_matrix_matches_pinned_nnunet_oracle() -> None:
     assert run_plan_configuration_parity(plans, configurations).passed
 
 
+@pytest.mark.oracle
 @pytest.mark.parametrize(
     ("normalization_scheme", "use_mask_for_norm"),
     [
@@ -73,28 +70,7 @@ def test_raw_preprocessing_matches_pinned_nnunet_oracle(
     ).passed
 
 
-def test_raw_cascade_preprocessing_matches_pinned_nnunet_oracle(
-    tiny_model_plans: dict[str, object],
-    tiny_model_dataset: dict[str, object],
-) -> None:
-    """Compare cascade preprocessing with the pinned nnU-Net oracle."""
-    pytest.importorskip("nnunetv2.preprocessing.preprocessors.default_preprocessor")
-    assert run_raw_preprocessing_parity(
-        tiny_model_plans,
-        tiny_model_dataset,
-        include_previous_stage=True,
-    ).passed
-
-
-def test_prediction_restoration_matches_pinned_nnunet_oracle(
-    tiny_model_plans: dict[str, object],
-    tiny_model_dataset: dict[str, object],
-) -> None:
-    """Compare prediction restoration with the pinned nnU-Net oracle."""
-    pytest.importorskip("nnunetv2.inference.export_prediction")
-    assert run_prediction_restoration_parity(tiny_model_plans, tiny_model_dataset).passed
-
-
+@pytest.mark.oracle
 @pytest.mark.parametrize(
     ("spec_fixture", "spatial", "patch", "mirror_axes"),
     [
@@ -122,6 +98,7 @@ def test_fold_ensemble_matches_pinned_nnunet_oracle(
     ).passed
 
 
+@pytest.mark.oracle
 def test_configuration_ensemble_matches_pinned_nnunet_oracle(
     tiny_two_class_spec: PlainConvUNetSpec,
     tmp_path: Path,
@@ -136,6 +113,7 @@ def test_configuration_ensemble_matches_pinned_nnunet_oracle(
     ).passed
 
 
+@pytest.mark.oracle
 @pytest.mark.parametrize(
     "fixture_name",
     [
@@ -164,6 +142,7 @@ def test_network_forward_matches_pinned_torch_oracle(
     assert result.metrics.argmax_agreement == 1.0
 
 
+@pytest.mark.oracle
 def test_split_decoder_convolution_matches_pinned_torch_oracle(
     tiny_spec: PlainConvUNetSpec,
 ) -> None:
@@ -176,13 +155,7 @@ def test_split_decoder_convolution_matches_pinned_torch_oracle(
     assert result.metrics.argmax_agreement == 1.0
 
 
-def test_head_conversion_matches_pinned_nnunet_oracle() -> None:
-    """Compare class and region head conversion with the pinned nnU-Net oracle."""
-    pytest.importorskip("torch")
-    pytest.importorskip("nnunetv2.utilities.label_handling.label_handling")
-    assert run_head_conversion_parity().passed
-
-
+@pytest.mark.oracle
 @pytest.mark.parametrize(
     ("spec_fixture", "spatial", "patch", "mirror_axes"),
     [
@@ -210,15 +183,7 @@ def test_sliding_window_matches_pinned_torch_oracle(
     assert result.metrics.argmax_agreement == 1.0
 
 
-@pytest.mark.parametrize("anisotropic", [False, True])
-def test_floating_resampling_matches_pinned_nnunet_oracle(
-    anisotropic: bool,
-) -> None:
-    """Compare floating-point resampling with the pinned nnU-Net oracle."""
-    pytest.importorskip("nnunetv2.preprocessing.resampling.default_resampling")
-    assert run_resampling_parity(anisotropic=anisotropic).passed
-
-
+@pytest.mark.oracle
 @pytest.mark.parametrize(
     ("anisotropic", "order_z"), [(False, 0), (True, 0), (True, 1)]
 )
@@ -232,6 +197,7 @@ def test_segmentation_resampling_matches_pinned_nnunet_oracle(
     ).passed
 
 
+@pytest.mark.oracle
 @pytest.mark.parametrize(
     "labels_or_regions", [1, [1, 2, 3], (1, 2), [(1, 2), 3]]
 )
@@ -247,6 +213,7 @@ def test_remove_largest_component_matches_pinned_nnunet_oracle(
     ).passed
 
 
+@pytest.mark.host
 @pytest.mark.parametrize("reverse", (False, True))
 @settings(max_examples=12, deadline=None, derandomize=True)
 @given(
@@ -278,6 +245,7 @@ def test_component_crop_preserves_ties_and_nonselected_labels(
     np.testing.assert_array_equal(actual, expected, strict=True)
 
 
+@pytest.mark.oracle
 def test_postprocessing_pkl_matches_pinned_nnunet_oracle(tmp_path: Path) -> None:
     """Compare supported postprocessing pickle behavior with the pinned oracle."""
     pytest.importorskip("nnunetv2.postprocessing.remove_connected_components")

@@ -28,27 +28,12 @@ class RunnerFixture(TypedDict):
     options: list[RunnerOption]
 
 
-class LabelCase(TypedDict):
-    name: str
-    dataset_json: dict[str, object]
-
-
-class FixtureInputs(TypedDict):
-    schema_version: str
-    reference: dict[str, ReferenceVersion]
-    label_cases: list[LabelCase]
-    runner: RunnerFixture
-
-
 class RunnerRecording(TypedDict):
-    schema_version: str
     runner: RunnerFixture
     reference: dict[str, ReferenceVersion]
     framework: str
     platform: dict[str, str]
     dependencies: dict[str, str]
-    image_properties: dict[str, object]
-    preprocessed_properties: dict[str, object]
 
 
 type RecordedArrays = dict[str, NumericArray]

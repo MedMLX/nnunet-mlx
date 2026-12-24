@@ -27,12 +27,11 @@ if TYPE_CHECKING:
     from mlx.nn import Parameters
 
 type History = list[dict[str, object]]
-_SCHEMA = "nnunet-mlx.training-checkpoint.v1"
 _mx, _ = import_mlx()
 
 
 def save_training_state(
-    path: Path, model: Network, optimizer: AdamW, history: History, *, run_id: str | None,
+    path: Path, model: Network, optimizer: AdamW, history: History, *, run_id: str,
 ) -> None:
     """Replace the resume file only after all weights, moments and metrics are written."""
     weights = model.parameters()
@@ -40,9 +39,7 @@ def save_training_state(
     assert_finite(weights, name="model")
     assert_finite(state, name="optimizer")
     arrays = dict(tree_flatten({"model": weights, "optimizer": state}))
-    metadata = {"schema": _SCHEMA, "history": json.dumps(history, allow_nan=False)}
-    if run_id is not None:
-        metadata["run_id"] = run_id
+    metadata = {"history": json.dumps(history, allow_nan=False), "run_id": run_id}
     with TemporaryDirectory(dir=path.parent, prefix=".training-") as temporary:
         staged = Path(temporary) / path.name
         _mx.save_safetensors(staged, arrays, metadata=metadata)
@@ -50,7 +47,7 @@ def save_training_state(
 
 
 def load_training_state(
-    path: Path, model: Network, optimizer: AdamW, *, run_id: str | None, steps_per_epoch: int,
+    path: Path, model: Network, optimizer: AdamW, *, run_id: str, steps_per_epoch: int,
 ) -> History:
     """Verify provenance and completed steps before restoring both state trees."""
     if not path.is_file():
@@ -64,9 +61,8 @@ def load_training_state(
         ):
             raise
         raise ContractError(f"cannot read training checkpoint {path}: {error}") from error
-    if metadata.get("schema") != _SCHEMA or "history" not in metadata:
-        raise ContractError("unsupported training checkpoint schema")
-    # An old run stays unbound only if both its manifest and checkpoint lack an ID.
+    if "history" not in metadata:
+        raise ContractError(f"not an nnunet-mlx training checkpoint: {path}")
     if metadata.get("run_id") != run_id:
         raise ContractError("training checkpoint run ID does not match training.json")
     expected = dict(tree_flatten({"model": model.parameters(), "optimizer": optimizer.state}))

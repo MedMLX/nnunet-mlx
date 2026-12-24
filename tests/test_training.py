@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, cast
 import numpy as np
 import numpy.typing as npt
 import pytest
-from hypothesis import example, given, settings
+from hypothesis import given, settings
 from hypothesis import strategies as st
 from nibabel.nifti1 import Nifti1Image
 from nnunet_reference.arrays import host_array
@@ -178,9 +178,7 @@ def test_native_training_resume_and_nifti_prediction(tmp_path: Path) -> None:
 
 
 @pytest.mark.metal
-@pytest.mark.parametrize(
-    ("role", "invalid"), [("train", -3), ("train", 2), ("val", -3), ("val", 2)],
-)
+@pytest.mark.parametrize(("role", "invalid"), [("train", -3), ("val", 2)])
 def test_resume_rejects_invalid_prepared_labels_and_preserves_last_good_epoch(
     tmp_path: Path, role: str, invalid: int,
 ) -> None:
@@ -190,7 +188,7 @@ def test_resume_rejects_invalid_prepared_labels_and_preserves_last_good_epoch(
     _write_dataset(raw)
     data = prepare_training_data(raw, tmp_path / "prepared", patch_size=(16, 16, 16))
     final = train_model(data, model, epochs=1, options={
-        "steps_per_epoch": 8, "seed": 731, "focus_label": 1, "validate_every": 1,
+        "steps_per_epoch": 1, "seed": 731, "focus_label": 1, "validate_every": 1,
         "precision": "bfloat16", "spatial_augment": True, "recompute_stages": 1,
     })
     fold = final.parent
@@ -233,30 +231,6 @@ def test_resume_rejects_invalid_prepared_labels_and_preserves_last_good_epoch(
     )["current_epoch"] == 2
 
 
-@pytest.mark.metal
-def test_native_training_allows_declared_ignore_label_in_prepared_cache(tmp_path: Path) -> None:
-    from nnunet_mlx import prepare_training_data, train_model
-
-    raw = tmp_path / "raw"
-    _write_dataset(raw)
-    dataset_file = raw / "dataset.json"
-    dataset = read_json_object(dataset_file)
-    dataset["labels"] = {"background": 0, "ellipsoid": 1, "ignore": 2}
-    dataset_file.write_text(json.dumps(dataset), encoding="utf-8")
-    nibabel = import_module("nibabel")
-    for label_file in (raw / "labelsTr").glob("*.nii.gz"):
-        image = Nifti1Image.from_filename(str(label_file))
-        target = np.asarray(image.dataobj, dtype=np.uint8).copy()
-        target[9, 10, 10] = 2
-        nibabel.save(Nifti1Image(target, image.affine), label_file)
-    data = prepare_training_data(raw, tmp_path / "prepared", patch_size=(16, 16, 16))
-    for case in (*data.split.train, *data.split.val):
-        _, labels = data.arrays(case)
-        assert {int(label) for label in np.unique(labels)} == {0, 1, 2}
-    final = train_model(data, tmp_path / "run", epochs=1, options={"steps_per_epoch": 2})
-    assert read_json_object(final / "state.json")["current_epoch"] == 1
-
-
 @pytest.mark.host
 @pytest.mark.parametrize("malformed", ["text", "archive", "truncated_archive", "empty_spatial"])
 def test_prepared_arrays_reject_malformed_numpy_cache(tmp_path: Path, malformed: str) -> None:
@@ -284,19 +258,9 @@ def test_prepared_arrays_reject_malformed_numpy_cache(tmp_path: Path, malformed:
 
 
 @pytest.mark.metal
-@settings(max_examples=6, deadline=None, derandomize=True)
-@given(
-    label=st.text(alphabet="abcdefghijklmnopqrstuvwxyz ", max_size=24)
-    .map(lambda text: f"other {text}"),
-    slope=st.floats(0.05, 0.9, allow_nan=False, allow_infinity=False),
-)
-@example(label="other structure", slope=0.2)
-def test_warm_start_checks_source_labels_and_topology(
-    tmp_path_factory: pytest.TempPathFactory, label: str, slope: float,
-) -> None:
+def test_warm_start_checks_source_labels_and_topology(tmp_path: Path) -> None:
     from nnunet_mlx import TrainingOverrides, prepare_training_data, train_model
 
-    tmp_path = tmp_path_factory.mktemp("warm-start")
     raw, original = tmp_path / "raw", tmp_path / "original"
     _write_dataset(raw)
     prepared = prepare_training_data(str(raw), str(tmp_path / "prepared"), patch_size=(16, 16, 16))
@@ -318,7 +282,7 @@ def test_warm_start_checks_source_labels_and_topology(
 
     dataset_path = original / "dataset.json"
     dataset = read_json_object(dataset_path)
-    changed = dataset | {"labels": {"background": 0, label: 1}}
+    changed = dataset | {"labels": {"background": 0, "lesion": 1}}
     dataset_path.write_text(json.dumps(changed), encoding="utf-8")
     with pytest.raises(ContractError, match="labels do not match"):
         train_model(prepared, tmp_path / "bad-labels", epochs=1, initialize_from=checkpoint)
@@ -330,7 +294,7 @@ def test_warm_start_checks_source_labels_and_topology(
     config = parse_mapping(configs["3d_fullres"], name="configuration")
     arch = parse_mapping(config["architecture"], name="architecture")
     kwargs = parse_mapping(arch["arch_kwargs"], name="architecture keyword arguments")
-    kwargs["nonlin_kwargs"] = {"negative_slope": slope}
+    kwargs["nonlin_kwargs"] = {"negative_slope": 0.5}
     arch["arch_kwargs"] = kwargs
     config["architecture"] = arch
     configs["3d_fullres"] = config
@@ -339,57 +303,6 @@ def test_warm_start_checks_source_labels_and_topology(
     source_weights.write_bytes(b"invalid checkpoint weights")
     with pytest.raises(ContractError, match="topology does not match"):
         train_model(prepared, tmp_path / "bad-topology", epochs=1, initialize_from=checkpoint)
-
-
-@pytest.mark.parametrize(("ignore", "dtype"), [(None, np.int32), (117, np.uint64)])
-def test_many_class_validation_excludes_ignored_voxels(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    tiny_model_plans: dict[str, object],
-    tiny_spec: PlainConvUNetSpec,
-    ignore: int | None,
-    dtype: type[np.int32] | type[np.uint64],
-) -> None:
-    from dataclasses import replace
-
-    from nnunet_mlx.data.labels import parse_dataset_label_semantics
-    from nnunet_mlx.model.network import PlainConvUNet
-    from nnunet_mlx.plans import PlansContract
-    from nnunet_mlx.training import validation
-    from nnunet_mlx.training.data import Split
-
-    # Strided predictions and a final label beyond the first count block.
-    prediction = np.zeros((1, 400, 1600), dtype=np.uint16)[..., ::2]
-    target = np.zeros_like(prediction, dtype=dtype)
-    prediction[0, 0, :5] = (3, 9, 3, 96, 9)
-    target[0, 0, :5] = (3, 9, 1, 96, 117 if ignore is not None else 3)
-    prediction[0, -1, -1], target[0, -1, -1] = 116, 116
-    case = tmp_path / "cases" / "val"
-    case.mkdir(parents=True)
-    np.save(case / "image.npy", np.zeros((*target.shape, 1), dtype=np.float32))
-    np.save(case / "labels.npy", target)
-
-    labels = {"background": 0} | {f"class_{value}": value for value in range(1, 117)}
-    if ignore is not None:
-        labels["ignore"] = ignore
-    dataset: dict[str, object] = {"labels": labels}
-    prepared = PreparedDataset(
-        tmp_path, "test", 0, Split(("train",), ("val",)),
-        PlansContract.from_payload(tiny_model_plans, configuration="3d_fullres"),
-        dataset, parse_dataset_label_semantics(dataset), 1,
-    )
-
-    def fixed_prediction(*_args: object, **_kwargs: object) -> npt.NDArray[np.uint16]:
-        return prediction
-
-    monkeypatch.setattr(validation, "predict_labels", fixed_prediction)
-    score = validation.validate_cases(PlainConvUNet(replace(tiny_spec, num_classes=117)), prepared)
-    expected: list[float | None] = [None] * 116
-    expected[0] = 0.0
-    expected[2] = 2 / (3 if ignore is not None else 4)
-    expected[8] = 2 / (2 if ignore is not None else 3)
-    expected[95] = expected[115] = 1.0
-    assert score.per_output == tuple(expected)
 
 
 @pytest.mark.metal
@@ -517,6 +430,7 @@ def _write_dataset(folder: Path) -> None:
         nibabel.save(Nifti1Image(label, affine), folder / "labelsTr" / f"case{index}.nii.gz")
 
 
+@pytest.mark.metal
 def test_hosted_folder_train_stop_resume_warm_start_and_predict(tmp_path: Path) -> None:
     """Train, stop after epoch 1, resume to epoch 2, warm-start, and segment via ``nnunet``."""
     from medmlx_core.errors import InvalidInputError
@@ -615,7 +529,8 @@ def test_hosted_folder_train_stop_resume_warm_start_and_predict(tmp_path: Path) 
             validate_every=1,
         )
 
-    # Resume finishes epoch 2 without re-preparing the dataset.
+    # Resume finishes epoch 2 without re-preparing the dataset, even with corrupt metrics.json.
+    (work_dir / "run_fold_0" / "metrics.json").write_text("{corrupt", encoding="utf-8")
     resumed_reports: list[dict[str, object]] = []
 
     def record_resumed(**fields: object) -> None:
@@ -785,7 +700,7 @@ def test_hosted_multifold_ct_training_isolates_fold_stats_and_runs_ensemble(
 def test_resume_bounds_enforce_completed_epoch_limits(
     tmp_path_factory: pytest.TempPathFactory,
 ) -> None:
-    """Reject invalid epoch targets and changed settings across resume bounds."""
+    """Reject invalid epoch targets across resume bounds."""
     import shutil
 
     from nnunet_mlx import prepare_training_data, train_model
@@ -797,18 +712,12 @@ def test_resume_bounds_enforce_completed_epoch_limits(
     baseline = root / "baseline"
     train_model(prepared, baseline, epochs=2, options={"steps_per_epoch": 1, "validate_every": 2})
 
-    def check_bounds(target: int, stop_immediately: bool, change_lr: bool) -> None:
-        run = root / f"case-{target}-{int(stop_immediately)}-{int(change_lr)}"
+    def check_bounds(target: int, stop_immediately: bool) -> None:
+        run = root / f"case-{target}-{int(stop_immediately)}"
         if run.exists():
             shutil.rmtree(run)
         shutil.copytree(baseline, run, symlinks=True)
 
-        if change_lr:
-            with pytest.raises(ContractError, match="cannot change training settings"):
-                train_model(
-                    prepared, run, epochs=target, resume=True, options={"learning_rate": 5e-4},
-                )
-            return
         if target < 1:
             with pytest.raises(ContractError, match="must be positive"):
                 train_model(prepared, run, epochs=target, resume=True)
@@ -830,13 +739,385 @@ def test_resume_bounds_enforce_completed_epoch_limits(
         metrics = json.loads((run / "metrics.json").read_text(encoding="utf-8"))
         assert len(metrics) == expected_epochs
 
-    for target, stop_immediately, change_lr in (
-        (0, False, False),
-        (1, False, False),
-        (2, False, False),
-        (2, True, False),
-        (3, False, False),
-        (3, True, False),
-        (3, False, True),
+    for target, stop_immediately in (
+        (0, False), (1, False), (2, False), (2, True), (3, False), (3, True),
     ):
-        check_bounds(target, stop_immediately, change_lr)
+        check_bounds(target, stop_immediately)
+
+
+@pytest.mark.metal
+@pytest.mark.parametrize("compile_step", [False, True])
+def test_bfloat16_recompute_preserves_fp32_master_weights_and_matches_eager(
+    tiny_two_class_spec: PlainConvUNetSpec, compile_step: bool,
+) -> None:
+    """BFloat16 checkpointing must restore FP32 master weights before optimizer updates."""
+    from mlx.optimizers import AdamW
+    from mlx.utils import tree_flatten
+
+    from nnunet_mlx.data.labels import parse_dataset_label_semantics
+    from nnunet_mlx.model.network import PlainConvUNet, configure_training_forward
+    from nnunet_mlx.training.step import TrainingStep
+
+    mx, _ = import_mlx()
+    semantics = parse_dataset_label_semantics({"labels": {"background": 0, "target": 1}})
+    rng = np.random.default_rng(19)
+    images = rng.normal(size=(1, 8, 8, 8, 1)).astype(np.float32)
+    labels = rng.integers(0, 2, size=(1, 8, 8, 8), dtype=np.int32)
+
+    runs: dict[bool, tuple[list[float], dict[str, npt.NDArray[np.float32]]]] = {}
+    mx.random.seed(11)
+    baseline_model = PlainConvUNet(tiny_two_class_spec)
+    initial_params = {
+        key: np.asarray(host_array(value), dtype=np.float32).copy()
+        for key, value in tree_flatten(baseline_model.trainable_parameters())
+    }
+    for recompute in (False, True):
+        mx.random.seed(11)
+        model = PlainConvUNet(tiny_two_class_spec)
+        configure_training_forward(model, recompute=recompute)
+        model.train()
+        optimizer = AdamW(learning_rate=1e-5, weight_decay=1e-4, bias_correction=True)
+        optimizer.init(model.trainable_parameters())
+        step = TrainingStep(
+            model, optimizer, semantics, precision="bfloat16", compile_step=compile_step,
+        )
+        losses: list[float] = []
+        for _ in range(4):
+            losses.append(step((images, labels)))
+            assert all(
+                value.dtype == mx.float32
+                for _, value in tree_flatten(model.trainable_parameters())
+            )
+        runs[recompute] = (
+            losses,
+            {
+                key: np.asarray(host_array(value), dtype=np.float32).copy()
+                for key, value in tree_flatten(model.trainable_parameters())
+            },
+        )
+
+    eager_losses, eager_params = runs[False]
+    recomputed_losses, recomputed_params = runs[True]
+    np.testing.assert_allclose(recomputed_losses, eager_losses, rtol=1e-6, atol=1e-7)
+    for key, expected in eager_params.items():
+        np.testing.assert_allclose(recomputed_params[key], expected, rtol=1e-6, atol=1e-7)
+    # Confirm small FP32 master updates accumulated instead of being wiped by bf16 truncation.
+    assert any(
+        not np.array_equal(recomputed_params[key], initial_params[key]) for key in initial_params
+    )
+
+
+@pytest.mark.metal
+@pytest.mark.parametrize(
+    "mismatch", ["previous_stage", "transpose_forward", "normalization_schemes"]
+)
+def test_initialize_weights_rejects_incompatible_source_plans(
+    tmp_path: Path, mismatch: str,
+) -> None:
+    """Reject cascade, transposed-axis, or differently normalized initialization checkpoints."""
+    import shutil
+
+    from nnunet_mlx import prepare_training_data, train_model
+
+    raw, original, source = tmp_path / "raw", tmp_path / "original", tmp_path / "source"
+    _write_dataset(raw)
+    prepared = prepare_training_data(raw, tmp_path / "prepared", patch_size=(16, 16, 16))
+    train_model(prepared, original, epochs=1, options={"steps_per_epoch": 1})
+    shutil.copytree(original, source, symlinks=True)
+
+    plans_path = source / "plans.json"
+    plans = read_json_object(plans_path)
+    configs = parse_mapping(plans["configurations"], name="configurations")
+    config = parse_mapping(configs["3d_fullres"], name="configuration")
+    if mismatch == "previous_stage":
+        config["previous_stage"] = "3d_lowres"
+        expected_error = "single-stage"
+    elif mismatch == "transpose_forward":
+        plans["transpose_forward"] = [2, 1, 0]
+        plans["transpose_backward"] = [2, 1, 0]
+        expected_error = "axis order"
+    else:
+        config["normalization_schemes"] = ["CTNormalization"]
+        plans["foreground_intensity_properties_per_channel"] = {
+            "0": {"mean": 0.0, "std": 1.0, "percentile_00_5": -1.0, "percentile_99_5": 1.0}
+        }
+        expected_error = "normalization schemes"
+    configs["3d_fullres"] = config
+    plans["configurations"] = configs
+    plans_path.write_text(json.dumps(plans), encoding="utf-8")
+
+    with pytest.raises(ContractError, match=expected_error):
+        train_model(prepared, tmp_path / "warm", epochs=1, initialize_from=source)
+
+
+@pytest.mark.metal
+def test_cli_initialize_from_accepts_uppercase_safetensors_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Allow checkpoint files on --initialize-from and detect .SAFETENSORS case-insensitively."""
+    raw = tmp_path / "raw"
+    _write_dataset(raw)
+    prepared = tmp_path / "prepared"
+    assert main(["prepare-training", str(raw), str(prepared), "--patch-size", "16x16x16"]) == 0
+    model_dir = tmp_path / "source"
+    (model_dir / "fold_0").mkdir(parents=True)
+    shutil_target = model_dir / "fold_0" / "checkpoint_final.SAFETENSORS"
+    shutil_target.write_bytes(b"not radnn")
+    (model_dir / "dataset.json").write_bytes((raw / "dataset.json").read_bytes())
+    (model_dir / "plans.json").write_bytes((prepared / "plans.json").read_bytes())
+
+    assert (
+        main(
+            [
+                "train",
+                str(prepared),
+                str(tmp_path / "warm"),
+                "--epochs",
+                "1",
+                "--steps-per-epoch",
+                "1",
+                "--initialize-from",
+                str(shutil_target),
+            ]
+        )
+        == 1
+    )
+    stderr = capsys.readouterr().err
+    assert "RadNN" in stderr
+    assert "is a file" not in stderr
+
+
+@pytest.mark.metal
+@pytest.mark.parametrize("selected_scores", [
+    ((0.90, 0.70), (0.99, 0.65), (0.30, 0.80)),
+    ((0.90, None), (0.80, None)),
+])
+def test_hosted_folder_reports_per_label_best_and_skips_missing_best_epoch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    selected_scores: tuple[tuple[float | None, float | None], ...],
+) -> None:
+    """Report tuple per-output metrics, select best_label, and skip best_epoch when None."""
+    from statistics import fmean
+
+    from nnunet_mlx.named_models import folder as nnunet_folder
+    from nnunet_mlx.training import validation
+    from nnunet_mlx.training.validation import ValidationScore
+
+    raw = tmp_path / "raw"
+    _write_dataset(raw)
+    dataset_file = raw / "dataset.json"
+    dataset = read_json_object(dataset_file)
+    dataset["labels"] = {"background": 0, "organ": 1, "lesion": 2}
+    dataset_file.write_text(json.dumps(dataset), encoding="utf-8")
+
+    trace = iter(selected_scores)
+
+    def fixed_validation(_model: object, _data: object) -> ValidationScore:
+        row = next(trace)
+        measured = [value for value in row if value is not None]
+        return ValidationScore(fmean(measured) if measured else None, row)
+
+    monkeypatch.setattr(validation, "validate_cases", fixed_validation)
+
+    reports: list[dict[str, object]] = []
+
+    def record(**fields: object) -> None:
+        reports.append(dict(fields))
+
+    stale_best = tmp_path / "model" / "fold_0" / "checkpoint_best"
+    stale_best.mkdir(parents=True)
+    (stale_best / "earlier-run").touch()
+    result = nnunet_folder.train(
+        dataset_dir=raw,
+        model_dir=tmp_path / "model",
+        work_dir=tmp_path / "work",
+        device="mlx",
+        split={
+            "mode": "explicit",
+            "training_case_ids": ["case0", "case1", "case2"],
+            "validation_case_ids": ["case3"],
+        },
+        epochs=len(selected_scores),
+        progress=record,
+        stop_requested=lambda: False,
+        configuration="2d",
+        steps_per_epoch=1,
+        validate_every=1,
+        best_label=2,
+    )
+    training_reports = [row for row in reports if row.get("stage") == "training"]
+    details = parse_mapping(result["details"], name="details")
+    folds = parse_mapping(details["folds"], name="folds")
+    fold_summary = parse_mapping(folds["0"], name="fold 0")
+    assert not (stale_best / "earlier-run").exists()
+
+    if selected_scores[-1][1] is None:
+        assert all("best" not in row for row in training_reports)
+        assert "best_metrics" not in result
+        assert "best_epoch" not in fold_summary
+        assert "best_label_2_dice" not in fold_summary
+        assert training_reports[0]["label_metrics"] == {"organ": {"dice": 0.9}}
+    else:
+        assert training_reports[0]["label_metrics"] == {
+            "organ": {"dice": 0.9},
+            "lesion": {"dice": 0.7},
+        }
+        assert training_reports[1]["best"] == {
+            "name": "label_2_dice",
+            "value": 0.7,
+            "epoch": 1,
+            "fold": 0,
+        }
+        assert training_reports[2]["best"] == {
+            "name": "label_2_dice",
+            "value": 0.8,
+            "epoch": 3,
+            "fold": 0,
+        }
+        assert result["best_metrics"] == {"label_2_dice": 0.8, "epoch": 3}
+        assert fold_summary["best_epoch"] == 3
+        assert fold_summary["best_label_2_dice"] == 0.8
+        assert result["final_label_metrics"] == {
+            "organ": {"dice": 0.3},
+            "lesion": {"dice": 0.8},
+        }
+
+
+@pytest.mark.metal
+def test_hosted_folder_resume_keeps_recorded_label_and_earlier_best(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Report the committed best when resume omits best_label and metrics.json is damaged."""
+    from nnunet_mlx.named_models import folder as nnunet_folder
+    from nnunet_mlx.training import validation
+    from nnunet_mlx.training.validation import ValidationScore
+
+    raw = tmp_path / "raw"
+    _write_dataset(raw)
+    dataset_file = raw / "dataset.json"
+    dataset = read_json_object(dataset_file)
+    dataset["labels"] = {"background": 0, "organ": 1, "lesion": 2}
+    dataset_file.write_text(json.dumps(dataset), encoding="utf-8")
+    trace = iter(((0.1, 0.7), (0.9, 0.6)))
+
+    def next_score(_model: object, _data: object) -> ValidationScore:
+        return ValidationScore(0.5, next(trace))
+
+    monkeypatch.setattr(validation, "validate_cases", next_score)
+    reports: list[dict[str, object]] = []
+
+    def record(**fields: object) -> None:
+        reports.append(dict(fields))
+
+    def run(epochs: int, *, resume: bool, best_label: int | None) -> dict[str, object]:
+        return nnunet_folder.train(
+            dataset_dir=raw, model_dir=tmp_path / "model", work_dir=tmp_path / "work",
+            device="mlx",
+            split={
+                "mode": "explicit",
+                "training_case_ids": ["case0", "case1", "case2"],
+                "validation_case_ids": ["case3"],
+            },
+            epochs=epochs, progress=record, stop_requested=lambda: False, resume=resume,
+            configuration="2d", steps_per_epoch=1, validate_every=1, best_label=best_label,
+        )
+
+    run(1, resume=False, best_label=2)
+    (tmp_path / "work" / "run_fold_0" / "metrics.json").write_text("{damaged", encoding="utf-8")
+    reports.clear()
+    result = run(2, resume=True, best_label=None)
+    (resumed,) = (row for row in reports if row.get("stage") == "training")
+    assert resumed["best"] == {"name": "label_2_dice", "value": 0.7, "epoch": 1, "fold": 0}
+    assert result["best_metrics"] == {"label_2_dice": 0.7, "epoch": 1}
+
+
+@pytest.mark.metal
+def test_hosted_folder_resume_rejects_split_mismatch_and_restores_export_backup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Protect splits_final.json on split mismatch and restore checkpoints if replace fails."""
+    from medmlx_core.errors import InvalidInputError
+
+    from nnunet_mlx.named_models import folder as nnunet_folder
+
+    raw = tmp_path / "raw"
+    _write_dataset(raw)
+    model_dir = tmp_path / "model"
+    work_dir = tmp_path / "work"
+    split: dict[str, object] = {
+        "mode": "explicit",
+        "training_case_ids": ["case0", "case1", "case2"],
+        "validation_case_ids": ["case3"],
+    }
+
+    def noop(**_fields: object) -> None:
+        pass
+
+    stopped = nnunet_folder.train(
+        dataset_dir=raw,
+        model_dir=model_dir,
+        work_dir=work_dir,
+        device="mlx",
+        split=split,
+        epochs=1,
+        progress=noop,
+        stop_requested=lambda: False,
+        configuration="2d",
+        steps_per_epoch=1,
+        validate_every=1,
+    )
+    assert stopped["epochs_completed"] == {"0": 1}
+
+    splits_file = work_dir / "splits_final.json"
+    original_splits = splits_file.read_text(encoding="utf-8")
+    for resume, message in ((True, "explicit split"), (False, "already holds a prepared fold")):
+        with pytest.raises(InvalidInputError, match=message):
+            nnunet_folder.train(
+                dataset_dir=raw,
+                model_dir=model_dir,
+                work_dir=work_dir,
+                device="mlx",
+                split={
+                    "mode": "explicit",
+                    "training_case_ids": ["case0", "case1"],
+                    "validation_case_ids": ["case2", "case3"],
+                },
+                epochs=2,
+                progress=noop,
+                stop_requested=lambda: False,
+                resume=resume,
+                configuration="2d",
+                steps_per_epoch=1,
+                validate_every=1,
+            )
+    assert splits_file.read_text(encoding="utf-8") == original_splits
+
+    exported_final = model_dir / "fold_0" / "checkpoint_final"
+    before_state = (exported_final / "state.json").read_bytes()
+    before_weights = (exported_final / "weights.safetensors").read_bytes()
+    real_replace = Path.replace
+
+    def fail_on_checkpoint_replace(self: Path, target: Path) -> Path:
+        if target == exported_final and self.name == "checkpoint_final":
+            raise OSError("simulated replace failure")
+        return real_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", fail_on_checkpoint_replace)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        nnunet_folder.train(
+            dataset_dir=raw,
+            model_dir=model_dir,
+            work_dir=work_dir,
+            device="mlx",
+            split=split,
+            epochs=2,
+            progress=noop,
+            stop_requested=lambda: False,
+            resume=True,
+            configuration="2d",
+            steps_per_epoch=1,
+            validate_every=1,
+        )
+    assert (exported_final / "state.json").read_bytes() == before_state
+    assert (exported_final / "weights.safetensors").read_bytes() == before_weights

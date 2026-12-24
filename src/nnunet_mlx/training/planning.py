@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import struct
 from collections.abc import Sequence
 from importlib import import_module
 from math import ceil, prod
 from pathlib import Path
-from typing import cast
+from typing import SupportsFloat, SupportsInt, cast
+from zlib import error as ZlibError
 
 import numpy as np
 
@@ -163,28 +165,88 @@ def _kernel(spacing: tuple[float, ...]) -> tuple[int, ...]:
 def _image_geometry(path: Path, reader: str) -> tuple[tuple[int, ...], tuple[float, ...]]:
     """Read geometry in array order, from headers for the default volume readers."""
     if reader == "SimpleITKIO":
-        header = import_module("SimpleITK").ImageFileReader()
-        header.SetFileName(str(path))
-        header.ReadImageInformation()
-        shape = cast(tuple[int, ...], header.GetSize())[::-1]
-        spacing = cast(tuple[float, ...], header.GetSpacing())[::-1]
-        if len(shape) == 2:
-            return (1, *shape), (max(spacing) * 999, *spacing)
-        if len(shape) == 4:
+        try:
+            header = import_module("SimpleITK").ImageFileReader()
+            header.SetFileName(str(path))
+            header.ReadImageInformation()
+            raw_shape = cast(tuple[object, ...], header.GetSize())[::-1]
+            raw_spacing = cast(tuple[object, ...], header.GetSpacing())[::-1]
+        except (OSError, RuntimeError, TypeError, ValueError) as error:
+            raise ContractError(f"cannot read image header {path.name}: {error}") from error
+        if len(raw_shape) == 2 and len(raw_spacing) == 2:
+            shape = (1, *_positive_int_tuple(raw_shape, name=f"{path.name} shape"))
+            xy_spacing = _positive_float_tuple(raw_spacing, name=f"{path.name} spacing")
+            spacing = _positive_float_tuple(
+                (max(xy_spacing) * 999, *xy_spacing), name=f"{path.name} spacing"
+            )
+        elif len(raw_shape) == 4 and len(raw_spacing) == 4:
+            full_shape = _positive_int_tuple(raw_shape, name=f"{path.name} shape")
+            full_spacing = _positive_float_tuple(raw_spacing, name=f"{path.name} spacing")
             # The reader exposes the fourth SimpleITK axis as channels in CZYX order.
-            return shape[1:], spacing[1:]
-        if len(shape) == 3:
-            return shape, spacing
+            shape, spacing = full_shape[1:], full_spacing[1:]
+        elif len(raw_shape) == 3 and len(raw_spacing) == 3:
+            shape = _positive_int_tuple(raw_shape, name=f"{path.name} shape")
+            spacing = _positive_float_tuple(raw_spacing, name=f"{path.name} spacing")
+        else:
+            raise ContractError(f"unsupported spatial dimensions in {path.name}")
     elif reader == "NibabelIO":
-        image = import_module("nibabel").load(str(path))
-        shape = cast(tuple[int, ...], image.shape)[::-1]
-        if len(shape) == 3:
-            return shape, cast(tuple[float, ...], image.header.get_zooms())[::-1]
+        from nibabel.filebasedimages import ImageFileError
+        from nibabel.spatialimages import HeaderDataError
+
+        try:
+            image = import_module("nibabel").load(str(path))
+            raw_shape = cast(tuple[object, ...], image.shape)[::-1]
+            raw_spacing = cast(tuple[object, ...], image.header.get_zooms())[::-1]
+        except (
+            OSError,
+            EOFError,
+            ValueError,
+            TypeError,
+            ZlibError,
+            struct.error,
+            ImageFileError,
+            HeaderDataError,
+        ) as error:
+            raise ContractError(f"cannot read image header {path.name}: {error}") from error
+        if len(raw_shape) != 3:
+            raise ContractError(f"unsupported spatial dimensions in {path.name}")
+        shape = _positive_int_tuple(raw_shape, name=f"{path.name} shape")
+        spacing = _positive_float_tuple(raw_spacing, name=f"{path.name} spacing")
     else:
         data, properties = read_images(reader, (path,))
-        spacing = tuple(
-            parse_number(value, name="image spacing")
-            for value in parse_sequence(properties.get("spacing"), name="image spacing")
+        shape = _positive_int_tuple(data.shape[1:], name=f"{path.name} shape")
+        spacing = _positive_float_tuple(
+            parse_sequence(properties.get("spacing"), name="image spacing"),
+            name=f"{path.name} spacing",
         )
-        return data.shape[1:], spacing
-    raise ContractError(f"unsupported spatial dimensions in {path.name}")
+    if len(shape) != 3:
+        raise ContractError(f"unsupported spatial dimensions in {path.name}")
+    if len(spacing) != 3:
+        raise ContractError(f"{path.name} spacing must contain three values")
+    return shape, spacing
+
+
+def _positive_int_tuple(values: Sequence[object], *, name: str) -> tuple[int, ...]:
+    result: list[int] = []
+    for value in values:
+        if isinstance(value, bool) or not isinstance(value, int | np.integer):
+            raise ContractError(f"{name} must contain integers")
+        dim = int(cast(SupportsInt, value))
+        if dim < 1:
+            raise ContractError(f"{name} must contain positive integers")
+        result.append(dim)
+    return tuple(result)
+
+
+def _positive_float_tuple(values: Sequence[object], *, name: str) -> tuple[float, ...]:
+    result: list[float] = []
+    for value in values:
+        if isinstance(value, bool) or not isinstance(
+            value, int | float | np.integer | np.floating
+        ):
+            raise ContractError(f"{name} must contain numbers")
+        number = parse_number(float(cast(SupportsFloat, value)), name=name)
+        if number <= 0:
+            raise ContractError(f"{name} must contain positive numbers")
+        result.append(number)
+    return tuple(result)

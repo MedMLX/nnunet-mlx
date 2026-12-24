@@ -1,8 +1,9 @@
 # Third-party notices
 
 This repository implements compatibility with the following upstream projects.
-Their licenses apply to upstream code and dependencies; the repository's own
-license remains in `LICENSE`.
+Their licenses apply to upstream code and dependencies; this package's own
+license is Apache-2.0 AND MIT (see `LICENSE` and the derived Metal kernel
+notices below).
 
 ## nnU-Net
 
@@ -125,7 +126,7 @@ checkpoints directly. Each model card lists the dataset citations and weight ter
 - Source: <https://github.com/ml-explore/mlx>
 - Historical MLX reference recorded for this port: v0.32.3,
   `64ea011cb65f14d9ce2737e60db9a4ae91ed7441`
-- Declared runtime dependency: `mlx==0.32.5` (see `pyproject.toml`).
+- Declared runtime dependency: `mlx>=0.32.5,<0.33` (see `pyproject.toml`).
   This runtime version is separate from the historical source reference above.
 - Derived kernels retain Apple copyright and MIT terms.
 - License: MIT
@@ -134,14 +135,21 @@ checkpoints directly. Each model card lists the dataset citations and weight ter
 
 - Project: SIAM (Segment It All Model)
 - Source: <https://github.com/romainVala/SIAM>
-- Compatibility pin (v0.4): commit
-  `0d3e032a8bd74ceb56683d9defab696406284abd` (with upstream nnU-Net v2.9.0
+- Compatibility pin (v0.4): tag `v0.4`
+  (`44c72643424f19cadc41885b7871830929d6bec9`, with upstream nnU-Net v2.9.0
   safetensors checkpoint format at commit
   `9920db74331c3a8a6813357c9ba4fde5e5104998`)
 - Code license: Apache License 2.0
-- Bundled label tables: `src/nnunet_mlx/siam_v4/labels/All_lab_Allen_remaps.csv`
-  and `src/nnunet_mlx/siam_v4/labels/All_lab_AssN_remaps.csv` are copied verbatim
-  from SIAM commit `0d3e032a8bd74ceb56683d9defab696406284abd` under Apache 2.0.
+- Bundled label tables and Slicer assets:
+  `src/nnunet_mlx/siam_v4/labels/All_lab_Allen_remaps.csv`,
+  `src/nnunet_mlx/siam_v4/labels/All_lab_AssN_remaps.csv`,
+  `src/nnunet_mlx/siam_v4/labels/All_lab_Allen_remaps_colormap1.ctbl`,
+  `src/nnunet_mlx/siam_v4/labels/All_lab_AssN_remaps_colormap1.ctbl`,
+  `src/nnunet_mlx/siam_v4/labels/tissue_V04_colormap1.ctbl`,
+  `src/nnunet_mlx/siam_v4/labels/vascular_Lobes_colormap1.ctbl`, and
+  `src/nnunet_mlx/siam_v4/labels/open_scene.py.template` (extracted from
+  `SIAMpred/slicer_scene.py`'s `OPEN_SCRIPT`) match upstream SIAM `v0.4`
+  (`44c72643424f19cadc41885b7871830929d6bec9`) verbatim under Apache 2.0.
 - Pretrained v0.4 weights:
   <https://huggingface.co/RomainValabregue/siam-model-v04> at pinned revision
   `e8f482dbae230d2b7276cfd1f9ec5942cb6ab781`. That Hugging Face repository
@@ -157,11 +165,9 @@ weights.
 nnU-Net MLX
 
 This product includes software developed by Joseph Sandoval and is licensed
-under the Apache License, Version 2.0 (see LICENSE).
-
-Kernels in src/nnunet_mlx/kernels/ are derived in part from Apple MLX,
-Copyright 2023 Apple Inc., licensed under the MIT License
-(see THIRD_PARTY_NOTICES.md).
+under the Apache License, Version 2.0 (see LICENSE), with derived Metal kernels
+in src/nnunet_mlx/kernels/ derived in part from Apple MLX, Copyright 2023 Apple Inc.,
+licensed under the MIT License (reproduced below).
 
 See THIRD_PARTY_NOTICES.md for the upstream projects this software is
 compatible with.

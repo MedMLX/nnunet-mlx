@@ -3,15 +3,14 @@
 from __future__ import annotations
 
 import copy
+import io
 import json
+import zipfile
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import pytest
-from hypothesis import example, given, settings
-from hypothesis import strategies as st
 from nnunet_reference.arrays import host_array
 from nnunet_reference.oracle.fixtures import raw_inference_fixture
 from nnunet_reference.oracle.network import real_image_input
@@ -148,62 +147,93 @@ def test_legacy_plans_match_upstream_reconstruction(
 
 @pytest.mark.metal
 @pytest.mark.parametrize(
-    ("missing", "fold"),
+    ("missing", "fold", "spacing", "label"),
     [
-        ("weights.safetensors", 0),
-        ("state.json", 1),
-        ("plans.json", 0),
-        ("dataset.json", 1),
+        ("weights.safetensors", 0, (2, 2, 2), "updated"),
+        ("state.json", 1, (3, 4, 5), "changed"),
+        ("plans.json", 0, (2, 4, 6), "liver"),
+        ("dataset.json", 1, (2, 5, 4), "tumor"),
     ],
 )
-@settings(max_examples=4, deadline=None, derandomize=True)
-@given(
-    spacing=st.tuples(st.integers(2, 8), st.integers(2, 8), st.integers(2, 8)),
-    label=st.text(alphabet="abcdefghijklmnopqrstuvwxyz", min_size=1, max_size=12),
-)
-@example(spacing=(2, 2, 2), label="updated")
-@example(spacing=(3, 4, 5), label="changed")
-@example(spacing=(2, 4, 6), label="liver")
-@example(spacing=(2, 5, 4), label="tumor")
 def test_cache_tracks_metadata_and_repairs_missing_payloads(
-    spacing: tuple[int, int, int], label: str, missing: str, fold: int,
+    tmp_path: Path,
+    missing: str,
+    fold: int,
+    spacing: tuple[int, int, int],
+    label: str,
 ) -> None:
     """Admit a cache generation only while its metadata and every fold payload agree."""
     from nnunet_mlx.plans import read_json_object
     from nnunet_mlx.storage.upstream import cached_conversion
 
-    with TemporaryDirectory() as directory:
-        root = Path(directory)
-        source = root / "Dataset999" / "trained"
-        source.parent.mkdir()
-        plans, dataset = copy.deepcopy(raw_inference_fixture())
-        _write_trained_folder(
-            source, _tiny_plans(plans), dataset, trainer="nnUNetTrainer", mirroring_axes=None,
-        )
-        cache = root / "cache"
-        converted = cached_conversion(source, folds=None, cache=cache)
-        sentinel = converted / "reuse"
-        sentinel.touch()
-        assert cached_conversion(source, folds=None, cache=cache) == converted
-        assert sentinel.exists()
-        for name in ("plans.json", "dataset.json"):
-            payload = read_json_object(source / name)
-            if name == "plans.json":
-                configurations = cast(dict[str, dict[str, object]], payload["configurations"])
-                configurations["base"]["spacing"] = list(spacing)
-            else:
-                payload["labels"] = {"background": 0, f"updated_{label}": 1}
-            (source / name).write_text(json.dumps(payload))
-            cached_conversion(source, folds=None, cache=cache)
-            assert read_json_object(converted / name) == payload
-            assert not sentinel.exists()
-        relative = Path(f"fold_{fold}", "checkpoint_final", missing) if missing in (
-            "weights.safetensors", "state.json",
-        ) else Path(missing)
-        payload_file = converted / relative
-        payload_file.unlink()
+    source = tmp_path / "Dataset999" / "trained"
+    source.parent.mkdir()
+    plans, dataset = copy.deepcopy(raw_inference_fixture())
+    _write_trained_folder(
+        source, _tiny_plans(plans), dataset, trainer="nnUNetTrainer", mirroring_axes=None,
+    )
+    cache = tmp_path / "cache"
+    converted = cached_conversion(source, folds=None, cache=cache)
+    sentinel = converted / "reuse"
+    sentinel.touch()
+    assert cached_conversion(source, folds=None, cache=cache) == converted
+    assert sentinel.exists()
+    for name in ("plans.json", "dataset.json"):
+        payload = read_json_object(source / name)
+        if name == "plans.json":
+            configurations = cast(dict[str, dict[str, object]], payload["configurations"])
+            configurations["base"]["spacing"] = list(spacing)
+        else:
+            payload["labels"] = {"background": 0, f"updated_{label}": 1}
+        (source / name).write_text(json.dumps(payload))
         cached_conversion(source, folds=None, cache=cache)
-        assert payload_file.is_file()
+        assert read_json_object(converted / name) == payload
+        assert not sentinel.exists()
+    relative = Path(f"fold_{fold}", "checkpoint_final", missing) if missing in (
+        "weights.safetensors", "state.json",
+    ) else Path(missing)
+    payload_file = converted / relative
+    payload_file.unlink()
+    cached_conversion(source, folds=None, cache=cache)
+    assert payload_file.is_file()
+
+
+@pytest.mark.metal
+def test_cache_survives_upgrade_and_remount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reuse v0.12.0 records and remounted sources."""
+    from nnunet_mlx.model.residency import CheckpointFileStamp, checkpoint_file_stamp
+    from nnunet_mlx.storage import upstream
+
+    source = tmp_path / "Dataset999" / "trained"
+    source.parent.mkdir()
+    plans, dataset = copy.deepcopy(raw_inference_fixture())
+    _write_trained_folder(
+        source, _tiny_plans(plans), dataset, trainer="nnUNetTrainer", mirroring_axes=None,
+    )
+    cache = tmp_path / "cache"
+    converted = upstream.cached_conversion(source, folds=None, cache=cache)
+    sentinel = converted / "reuse"
+    sentinel.touch()
+
+    def remounted_stamp(path: Path) -> CheckpointFileStamp:
+        stamp = checkpoint_file_stamp(path)
+        return stamp._replace(device=stamp.device + 1)
+
+    monkeypatch.setattr(upstream, "checkpoint_file_stamp", remounted_stamp)
+    upstream.cached_conversion(source, folds=None, cache=cache)
+    assert sentinel.exists()
+    monkeypatch.undo()
+
+    manifest_file = converted / "conversion.json"
+    manifest = json.loads(manifest_file.read_text())
+    manifest["schema_version"] = "nnunet-mlx.conversion.v1"
+    for entry in manifest["folds"]:
+        del entry["source_inode"], entry["source_ctime_ns"]
+    manifest_file.write_text(json.dumps(manifest))
+    upstream.cached_conversion(source, folds=None, cache=cache)
+    assert sentinel.exists()
 
 
 @pytest.mark.metal
@@ -232,3 +262,140 @@ def test_predict_cli_selects_sole_fold_all(
                  "--json"]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["predictions"][0]["prediction"]["folds"] == ["all"]
+
+
+def test_legacy_pth_rejects_crafted_void_and_build_dtypes(tmp_path: Path) -> None:
+    """Reject V8/void scalars and crafted BUILD mutations inside .pth checkpoints."""
+    torch = pytest.importorskip("torch")
+
+    from nnunet_mlx.errors import ContractError
+    from nnunet_mlx.storage.upstream import load_upstream_checkpoint
+
+    # Valid checkpoint with multiple plain scalar dtypes loads cleanly.
+    ok_path = tmp_path / "ok.pth"
+    torch.save({
+        "network_weights": {"w": torch.ones(1)},
+        "init_args": {"configuration": "3d_fullres"},
+        "trainer_name": "nnUNetTrainer",
+        "logging": {"a": np.float16(1.0), "b": np.int64(3), "c": np.float64(0.5)},
+    }, ok_path)
+    assert load_upstream_checkpoint(ok_path).trainer_name == "nnUNetTrainer"
+
+    # Replace data.pkl in a Torch zip archive with a crafted dtype("V8") payload.
+    buf = io.BytesIO()
+    torch.save({"d": np.dtype("V8")}, buf)
+    bad_v8 = tmp_path / "bad_v8.pth"
+    bad_v8.write_bytes(buf.getvalue())
+    with pytest.raises(ContractError, match="cannot read upstream checkpoint"):
+        load_upstream_checkpoint(bad_v8)
+
+    # Craft a Torch zip checkpoint whose data.pkl applies a BUILD mutation to np.dtype("i8").
+    base_buf = io.BytesIO()
+    torch.save({"d": np.dtype("i8")}, base_buf)
+    crafted = tmp_path / "crafted_build.pth"
+    with (
+        zipfile.ZipFile(io.BytesIO(base_buf.getvalue()), "r") as zin,
+        zipfile.ZipFile(crafted, "w") as zout,
+    ):
+        for info in zin.infolist():
+            data = zin.read(info.filename)
+            if info.filename.endswith("data.pkl"):
+                # Append a second BUILD with flags=1 on memoized dtype (memo index 1).
+                assert data.endswith(b"s.")
+                suffix = (
+                    b"q\x01(K\x03X\x01\x00\x00\x00<q\x02NNNJ\xff\xff\xff\xff"
+                    b"J\xff\xff\xff\xffK\x01tq\x03bs."
+                )
+                data = data[:-2] + suffix
+            zout.writestr(info, data)
+    with pytest.raises(ContractError, match="cannot read upstream checkpoint"):
+        load_upstream_checkpoint(crafted)
+
+
+@pytest.mark.metal
+def test_convert_and_predict_cli_options(
+    tmp_path: Path,
+    tiny_model_plans: dict[str, object],
+    tiny_model_dataset: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Exercise convert CLI and predict -d/-c, -f, -device, -step_size, and fold_all precedence."""
+    from importlib import import_module
+
+    from nnunet_mlx.cli import main
+
+    results_root = tmp_path / "results"
+    dataset_dir = results_root / "Dataset003_Liver"
+    source = dataset_dir / "nnUNetTrainer__nnUNetPlans__3d_fullres"
+    dataset_dir.mkdir(parents=True)
+    _write_trained_folder(
+        source,
+        _tiny_plans(tiny_model_plans),
+        tiny_model_dataset,
+        trainer="nnUNetTrainer",
+        mirroring_axes=None,
+    )
+    # Add fold_all alongside fold_0/fold_1 to verify default prediction never mixes fold_all.
+    import shutil
+
+    shutil.copytree(source / "fold_0", source / "fold_all")
+
+    converted_dest = tmp_path / "converted_out"
+    assert main(["convert", str(source), str(converted_dest), "--fold", "0", "--json"]) == 0
+    convert_payload = json.loads(capsys.readouterr().out)
+    assert convert_payload["folds"] == [0]
+    assert convert_payload["configuration"] == "3d_fullres"
+    assert convert_payload["trainer"] == "nnUNetTrainer"
+
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    nib = import_module("nibabel")
+    nib.save(
+        nib.Nifti1Image(np.ones((8, 8, 8), dtype=np.float32), np.eye(4)),
+        inputs / "case_0000.nii.gz",
+    )
+    monkeypatch.setenv("NNUNET_MLX_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("nnUNet_results", str(results_root))
+
+    # Auto-detect with both numeric folds and fold_all selects only numeric folds [0, 1].
+    assert main([
+        "predict", "-m", str(source), "-i", str(inputs),
+        "-o", str(tmp_path / "out_no_mix"), "--json",
+    ]) == 0
+    assert json.loads(capsys.readouterr().out)["predictions"][0]["prediction"]["folds"] == [0, 1]
+
+    # Repeated -f and space-separated -f both parse all requested folds.
+    assert main([
+        "predict", "-m", str(source), "-i", str(inputs),
+        "-o", str(tmp_path / "out_rep"), "-f", "0", "-f", "1", "-device", "metal", "--json",
+    ]) == 0
+    assert json.loads(capsys.readouterr().out)["predictions"][0]["prediction"]["folds"] == [0, 1]
+
+    assert main([
+        "predict", "-m", str(source), "-i", str(inputs),
+        "-o", str(tmp_path / "out_seq"), "-f", "0", "1", "--json",
+    ]) == 0
+    assert json.loads(capsys.readouterr().out)["predictions"][0]["prediction"]["folds"] == [0, 1]
+
+    # -d / -c lookup through $nnUNet_results.
+    assert main([
+        "predict", "-d", "3", "-c", "3d_fullres", "-i", str(inputs),
+        "-o", str(tmp_path / "out_dc"), "-f", "0", "-device", "mps", "--json",
+    ]) == 0
+    assert json.loads(capsys.readouterr().out)["predictions"][0]["prediction"]["folds"] == [0]
+
+    # Reject non-MLX devices, invalid step sizes and fold lists whose order is lost.
+    for bad_args in (
+        ["-device", "cpu"],
+        ["-f", "0", "1", "-f", "2"],
+        ["-step_size", "0"],
+        ["-step_size", "nan"],
+    ):
+        assert main([
+            "predict", "-m", str(source), "-i", str(inputs),
+            "-o", str(tmp_path / "out_bad"), *bad_args,
+        ]) == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert json.loads(captured.err)["error"]["message"]

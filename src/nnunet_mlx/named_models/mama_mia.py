@@ -8,6 +8,13 @@ _model = MultiChannelHubModel(
     "nnunet-mama-mia", "Dataset094_MAMA_MIA",
     (("baseline", "MRI baseline"), ("post1", "MRI after CE"), ("post2", "MRI after CE 2")),
     (("lesion", "breast tumor"),),
+    asset_note="Three co-registered breast DCE-MRI phases. Weights use CC BY-NC 4.0.",
+    checkpoint_label="MAMA-MIA breast DCE-MRI tumor",
+    channel_labels={
+        "baseline": "Pre-contrast T1",
+        "post1": "Post-contrast T1 phase 1",
+        "post2": "Post-contrast T1 phase 2",
+    },
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net MAMA-MIA breast DCE-MRI",

@@ -44,9 +44,13 @@ def resample_class_logits_argmax_parallel(
     """
 
     values = np.asarray(logits)
-    if values.ndim != 4 or values.shape[0] < 1:
+    if values.ndim != 4 or any(dim < 1 for dim in values.shape):
         raise ContractError("class-logit restoration requires non-empty CXYZ logits")
-    if not np.issubdtype(values.dtype, np.floating) or not np.isfinite(values).all():
+    if (
+        values.dtype.kind == "c"
+        or not np.issubdtype(values.dtype, np.floating)
+        or not np.isfinite(values).all()
+    ):
         raise ContractError("class-logit restoration requires finite floating-point values")
     if values.shape[0] > np.iinfo(np.uint16).max + 1:
         raise ContractError("class-logit restoration exceeds the uint16 label range")
@@ -88,8 +92,17 @@ def separate_plane_argmax(
     resized with spline ``order``. Returns uint16 argmax labels of shape ``target_shape``.
     """
 
+    raw = np.asarray(values)
+    if raw.ndim != 4 or any(dim < 1 for dim in raw.shape):
+        raise ContractError("class-logit restoration requires non-empty CXYZ logits")
+    if raw.dtype.kind == "c" or not np.issubdtype(raw.dtype, np.floating):
+        raise ContractError("class-logit restoration requires finite floating-point values")
+    if len(target_shape) != 3 or any(dim < 1 for dim in target_shape):
+        raise ContractError("class-logit restoration requires three positive target dimensions")
+    if not 0 <= axis < 3:
+        raise ContractError(f"invalid separate restoration axis {axis}")
     in_plane_shape = target_shape[:axis] + target_shape[axis + 1 :]
-    source_planes = np.moveaxis(values, axis + 1, 0)
+    source_planes = np.moveaxis(raw, axis + 1, 0)
     runs = nearest_axis_runs(len(source_planes), target_shape[axis])
     output = np.empty(target_shape, dtype=np.uint16)
     output_planes = np.moveaxis(output, axis, 0)
@@ -101,7 +114,7 @@ def separate_plane_argmax(
             resize_plane(plane, in_plane_shape, order=order) for plane in source_planes[source]
         )
 
-    working_set = (24 * (values[0].size // values.shape[axis + 1])
+    working_set = (24 * (raw[0].size // raw.shape[axis + 1])
                    + 64 * int(np.prod(in_plane_shape)))
     worker_count = min(PARALLEL_SEPARATE_Z_WORKERS,
                        resize_worker_count(len(runs), working_set,

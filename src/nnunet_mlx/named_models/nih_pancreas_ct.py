@@ -9,6 +9,8 @@ _model = HubModel(
     "Dataset062_NIHPancreas",
     "CT",
     (("pancreas", "pancreas"),),
+    asset_note="Pancreas segmentation on abdominal CT. Weights use CC BY 3.0.",
+    channel_label="Abdominal CT (HU)",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__,

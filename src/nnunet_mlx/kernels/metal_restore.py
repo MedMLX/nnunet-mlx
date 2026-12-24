@@ -196,6 +196,10 @@ inline float half_score(uint ordered) {
 """
 
 
+class FusedRestoreRangeError(Exception):
+    """Raised when finite logits exceed the stable fused-restoration magnitude bound."""
+
+
 @dataclass(frozen=True, slots=True)
 class FusedRestoreSupport:
     """Whether the fused path is admitted and, if not, the reason it was declined."""
@@ -414,7 +418,10 @@ def restore_mapped_logits(
     the source planes its linear taps touch, including the upper boundary tap.
     The caller handles float32 magnitudes outside the fused arithmetic range.
     """
-    if logits.dtype == np.float32 and not _within_fused_range(logits):
+    if (
+        logits.dtype not in (np.dtype(np.float32), np.dtype(np.float16))
+        or not _within_fused_range(logits)
+    ):
         return None
     mx, _ = import_mlx()
     depth, height, width, classes = logits.shape
@@ -559,7 +566,9 @@ class StreamingDeviceRestorer:
             if not bool(mx.all(mx.isfinite(slab)).item()):
                 raise ContractError("sliding-window inference produced non-finite logits")
             if not bool(mx.all(core.abs(slab) <= _MAXIMUM_FUSED_MAGNITUDE).item()):
-                raise ContractError("fused restoration logits exceed the stable magnitude range")
+                raise FusedRestoreRangeError(
+                    "fused restoration logits exceed the stable magnitude range"
+                )
 
         if self._carry_plane is not None and self._carry_start == s0 - 1:
             combined = mx.concatenate((self._carry_plane, slab), axis=0)
@@ -638,7 +647,7 @@ def _within_fused_range(values: HostArray) -> bool:
                 np.bitwise_and(block, np.uint16(0x7fff)).max() >= _HALF_INFINITY_BITS
                 for block in blocks
             ):
-                raise ContractError("fused restoration requires finite float32 logits")
+                raise ContractError("fused restoration requires finite float16 logits")
         return True
     float_scores = np.asarray(values, dtype=np.float32)
     minimum, maximum = float(float_scores.min()), float(float_scores.max())

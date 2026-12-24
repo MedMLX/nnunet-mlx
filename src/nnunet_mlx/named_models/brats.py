@@ -11,12 +11,26 @@ from medmlx_core.weights import model_folder
 
 from nnunet_mlx import medmlx
 from nnunet_mlx.medmlx_types import RunResult
-from nnunet_mlx.named_models import READINESS
+from nnunet_mlx.named_models import READINESS, CheckpointSource
 from nnunet_mlx.named_models._cohort import MultiImageModel
 
 _CONFIGURATION = "3d_fullres"
 # Network channel order, as named in the checkpoint's dataset.json.
 CHANNELS = ("t1", "t1ce", "t2", "flair")
+
+SOURCE = CheckpointSource(
+    id="brats19-zenodo-11582627",
+    label="BraTS19 released BAMF checkpoint",
+    dataset="Dataset002_BRATS19",
+    source_url="https://zenodo.org/records/11582627",
+    input_channels=tuple(
+        {"t1": "T1", "t1ce": "T1ce", "t2": "T2", "flair": "FLAIR"}[key] for key in CHANNELS
+    ),
+    asset_hint=(
+        "Optional local folder: 3d_fullres plans and the released BAMF labels, plus four "
+        "co-registered NIfTI inputs."
+    ),
+)
 
 MODEL: ModelDeclaration = {
     "id": "nnunet-brats2021", "label": "nnU-Net BraTS 2021", "task": "segmentation",
@@ -28,6 +42,8 @@ MODEL: ModelDeclaration = {
     }],
     "readiness": READINESS,
     "run": "nnunet_mlx.named_models.brats:run",
+    "validate_arguments": "nnunet_mlx.named_models.brats:validate_arguments",
+    "estimate_peak_bytes": "nnunet_mlx.medmlx:estimate_peak_bytes",
     "cohort": "nnunet_mlx.named_models.brats:load_model",
     # Measured MLX peak for a 240x240x155 four-sequence MRI; larger inputs need more.
     "peak_memory_gb": 7.5,
@@ -50,6 +66,11 @@ def _folds(fold: int | None) -> list[int]:
     if fold is not None and (type(fold) is not int or fold not in range(5)):
         raise InvalidInputError("BraTS fold must be between 0 and 4")
     return list(range(5)) if fold is None else [fold]
+
+
+def validate_arguments(*, fold: int | None, **_: object) -> None:
+    """Check the selected fold before resolving the four input channels."""
+    _folds(fold)
 
 
 def run(
@@ -77,7 +98,7 @@ def run(
         weights_path=lambda: model_folder("nnunet-brats2021", weights_path),
         image_paths=list(channels.values()), output_dir=output_dir,
         configuration=_CONFIGURATION, folds=folds, overwrite=overwrite,
-        grid_of="image_paths", use_mirroring=use_mirroring,
+        grid_of=f"image_paths.{CHANNELS[0]}", use_mirroring=use_mirroring,
     )
 
 

@@ -602,7 +602,10 @@ def _slab_normalizer(dtype: Dtype) -> Callable[[array, array], array]:
     mx, _ = import_mlx()
 
     def normalize(logits: array, weights: array) -> array:
-        return (logits.astype(mx.float32) / weights.astype(mx.float32)).astype(dtype)
+        denom = weights.astype(mx.float32)
+        valid = mx.isfinite(denom) & (denom > 0)
+        normalized = (logits.astype(mx.float32) / denom).astype(dtype)
+        return mx.where(valid, normalized, mx.array(float("nan"), dtype=dtype))
 
     return mx.compile(normalize, shapeless=True)
 
@@ -840,7 +843,7 @@ def _accumulate_logits(
     if spatial == patch:
         # Even a single tile must keep the multiply, accumulator rounding and
         # final division. Its Gaussian already is the complete denominator.
-        scores = forward(next(tiles))[0]
+        scores = forward(next(tiles)).squeeze(0)
         zero = mx.array(0, dtype=dtype)
         for first in range(0, depth, finalize_chunk):
             stop = min(depth, first + finalize_chunk)
@@ -885,8 +888,9 @@ def _accumulate_logits(
             raise ContractError("tile depth slice must align with the active ring window")
         parts = _ring_slices(slices[1:], ring, depth)
         pending_updates: list[tuple[tuple[slice, ...], array]] = []
+        # MLX copies the whole tile for an integer index; squeeze returns a view.
+        scores = prediction.squeeze(0)
         if upstream_fp16:
-            scores = prediction[0]
             for window_slice, tile_slice in parts:
                 updated = scores[tile_slice] if project is not None else add_weighted_tile(
                     logits[window_slice], scores[tile_slice], gaussian[tile_slice],
@@ -894,7 +898,6 @@ def _accumulate_logits(
                 pending_updates.append((window_slice, updated))
             mx.async_eval(*(item for _, item in pending_updates))
         else:
-            scores = prediction[0]
             for window_slice, tile_slice in parts:
                 logits = cast(IndexedUpdates, logits.at)[window_slice].add(
                     scores[tile_slice] * gaussian[tile_slice]

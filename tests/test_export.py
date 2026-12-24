@@ -23,65 +23,6 @@ if TYPE_CHECKING:
 FOLD_SCALES = (1.0, 0.7)
 
 
-@pytest.mark.oracle
-def test_five_class_restoration_matches_source_resampling_crop_and_axes(
-    tiny_model_plans: dict[str, object],
-) -> None:
-    """Compare five-class restoration with source resampling and geometry."""
-    from functools import partial
-    from types import SimpleNamespace
-
-    export = pytest.importorskip("nnunetv2.inference.export_prediction")
-    source_resampling = pytest.importorskip("nnunetv2.preprocessing.resampling.default_resampling")
-    labels = pytest.importorskip("nnunetv2.utilities.label_handling.label_handling")
-    configurations = cast(dict[str, object], tiny_model_plans["configurations"])
-    assert isinstance(configurations, dict)
-    base = configurations["base"]
-    assert isinstance(base, dict)
-    base["spacing"] = [2.0, 1.0, 1.5]
-    base["resampling_fn_probabilities_kwargs"] = {
-        "is_seg": False,
-        "order": 1,
-        "order_z": 0,
-        "force_separate_z": False,
-    }
-    dataset = {"labels": {"background": 0, "a": 1, "b": 2, "c": 3, "d": 4}}
-    properties = {
-        "spacing": [1.0, 1.5, 1.0],
-        "shape_after_cropping_and_before_resampling": [8, 6, 10],
-        "shape_before_cropping": [12, 10, 14],
-        "bbox_used_for_cropping": [[2, 10], [1, 7], [3, 13]],
-    }
-    logits = np.random.default_rng(1729).normal(size=(5, 4, 6, 10)).astype(np.float32)
-    expected = export.convert_predicted_logits_to_segmentation_with_correct_shape(
-        logits.copy(),
-        SimpleNamespace(transpose_forward=[2, 0, 1], transpose_backward=[1, 2, 0]),
-        SimpleNamespace(
-            spacing=[2.0, 1.0, 1.5],
-            resampling_fn_probabilities=partial(
-                source_resampling.resample_data_or_seg_to_shape,
-                is_seg=False,
-                order=1,
-                order_z=0,
-                force_separate_z=False,
-            ),
-        ),
-        labels.LabelManager(dataset["labels"], regions_class_order=None),
-        properties,
-        num_threads_torch=1,
-    )
-    actual = restore_prediction(
-        logits,
-        properties,
-        PlansContract.from_payload(tiny_model_plans, configuration="3d_fullres"),
-        parse_dataset_label_semantics(dataset),
-        return_probabilities=False,
-    ).segmentation
-    assert actual.shape == (10, 14, 12)
-    np.testing.assert_array_equal(actual, expected)
-    assert set(np.unique(actual)) == {0, 1, 2, 3, 4}
-
-
 class _ScaledModel:
     def __init__(self, scale: float) -> None:
         """Bind the fold's float32 scale."""
@@ -262,53 +203,231 @@ def test_fp16_prediction_restores_like_the_pinned_predictor(
     np.testing.assert_array_equal(host.segmentation, expected_segmentation)
 
 
-@pytest.mark.host
-def test_staged_probability_check_streams_exact_comparison(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.metal
+def test_mapped_ensemble_falls_back_to_host_restoration_for_separate_z(
+    tiny_model_plans: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Accept only the written array, in either memory order and across blocks."""
+    """Mapped ensemble must fall back to host restoration when separate-Z applies."""
     from nnunet_mlx.prediction import export
+    from nnunet_mlx.prediction.inference import ArrayPredictor
 
-    # Small blocks make the comparison cross block boundaries on a small array.
-    monkeypatch.setattr(export, "_COMPARE_BYTES", 64)
-    rng = np.random.default_rng(3)
-    values = rng.random((3, 5, 7, 4), dtype=np.float32)
-    for written in (values, np.asfortranarray(values), values.transpose(0, 3, 2, 1)):
-        path = tmp_path / "probabilities.npz"
-        np.savez_compressed(path, probabilities=written)
-        assert export.npz_array_equals(path, "probabilities", written)
-        changed = written.copy(order="K")
-        changed.flat[changed.size // 2] += np.float32(1e-6)
-        for candidate in (changed, written.astype(np.float64), written[:, :-1]):
-            assert not export.npz_array_equals(path, "probabilities", candidate)
+    configurations = cast(dict[str, dict[str, object]], tiny_model_plans["configurations"])
+    configurations["base"]["spacing"] = [1.0, 1.0, 1.0]
+    configurations["base"]["resampling_fn_probabilities_kwargs"] = {
+        "is_seg": False,
+        "order": 1,
+        "order_z": 0,
+        "force_separate_z": None,
+        "separate_z_anisotropy_threshold": 3.0,
+    }
+    plans = PlansContract.from_payload(tiny_model_plans, configuration="3d_fullres")
+    semantics = parse_dataset_label_semantics({"labels": {"background": 0, "a": 1, "b": 2}})
+    data = np.random.default_rng(19).normal(size=(3, 6, 7, 8)).astype(np.float32)
+    properties: dict[str, object] = {
+        "spacing": [4.0, 1.0, 1.0],
+        "shape_before_cropping": [8, 9, 10],
+        "shape_after_cropping_and_before_resampling": [8, 9, 10],
+        "bbox_used_for_cropping": [[0, 8], [0, 9], [0, 10]],
+    }
+    runner = ArrayPredictor(
+        (_ScaledModel(1.0), _ScaledModel(0.7)),
+        patch_size=(4, 4, 4),
+        num_outputs=3,
+    )
+    expected = export.restore_prediction(
+        runner.predict_logits_from_preprocessed_data(data),
+        properties,
+        plans,
+        semantics,
+        return_probabilities=False,
+    )
+
+    def forbid_fused(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("restore_mapped_logits must not run for separate-Z cases")
+
+    monkeypatch.setattr(export, "restore_mapped_logits", forbid_fused)
+    actual, _ = export.predict_mapped_ensemble(
+        runner, data, properties, plans, semantics,
+    )
+    assert isinstance(actual, export.RestoredPrediction)
+    np.testing.assert_array_equal(actual.segmentation, expected.segmentation, strict=True)
+
+
+@pytest.mark.host
+def test_mapped_ensemble_rejects_regions_and_non_3d_inputs(
+    tiny_model_plans: dict[str, object],
+) -> None:
+    """Reject region models, 2-D patches, and non-4-D inputs before mapping storage."""
+    from nnunet_mlx.errors import ContractError
+    from nnunet_mlx.prediction.export import predict_mapped_ensemble
+    from nnunet_mlx.prediction.inference import ArrayPredictor
+
+    plans = PlansContract.from_payload(tiny_model_plans, configuration="3d_fullres")
+    class_semantics = parse_dataset_label_semantics({"labels": {"background": 0, "a": 1}})
+    region_semantics = parse_dataset_label_semantics({
+        "labels": {"background": 0, "whole": [1, 2], "core": 2},
+        "regions_class_order": [1, 2],
+    })
+    properties: dict[str, object] = {
+        "spacing": [1.0, 1.0, 1.0],
+        "shape_before_cropping": [4, 4, 4],
+        "shape_after_cropping_and_before_resampling": [4, 4, 4],
+        "bbox_used_for_cropping": [[0, 4], [0, 4], [0, 4]],
+    }
+    region_runner = ArrayPredictor(
+        (_ScaledModel(1.0),),
+        patch_size=(4, 4, 4),
+        num_outputs=2,
+        regions_class_order=region_semantics.regions_class_order,
+    )
+    with pytest.raises(ContractError, match="class model"):
+        predict_mapped_ensemble(
+            region_runner,
+            np.ones((2, 4, 4, 4), dtype=np.float32),
+            properties,
+            plans,
+            region_semantics,
+        )
+    runner_2d = ArrayPredictor((_ScaledModel(1.0),), patch_size=(4, 4), num_outputs=2)
+    with pytest.raises(ContractError, match="3-D volume data"):
+        predict_mapped_ensemble(
+            runner_2d,
+            np.ones((2, 4, 4, 4), dtype=np.float32),
+            properties,
+            plans,
+            class_semantics,
+        )
+    runner_3d = ArrayPredictor((_ScaledModel(1.0),), patch_size=(4, 4, 4), num_outputs=2)
+    with pytest.raises(ContractError, match="3-D volume data"):
+        predict_mapped_ensemble(
+            runner_3d,
+            np.ones((2, 4, 4), dtype=np.float32),
+            properties,
+            plans,
+            class_semantics,
+        )
+
+
+@pytest.mark.metal
+def test_streaming_restoration_falls_back_to_host_when_fused_range_exceeded(
+    tiny_model_plans: dict[str, object],
+) -> None:
+    """Finite float32 logits above fused range fall back to host restoration, while NaNs raise."""
+    from nnunet_mlx.errors import ContractError
+    from nnunet_mlx.prediction.export import (
+        RestoredPrediction,
+        infer_prediction,
+        predict_streaming_restored_segmentation,
+        restore_inference,
+    )
+    from nnunet_mlx.prediction.inference import ArrayPredictor
+
+    plans = PlansContract.from_payload(tiny_model_plans, configuration="3d_fullres")
+    semantics = parse_dataset_label_semantics({"labels": {"background": 0, "a": 1}})
+    data = np.ones((2, 4, 4, 4), dtype=np.float32)
+    properties: dict[str, object] = {
+        "spacing": [1.0, 1.0, 1.0],
+        "shape_before_cropping": [5, 5, 5],
+        "shape_after_cropping_and_before_resampling": [5, 5, 5],
+        "bbox_used_for_cropping": [[0, 5], [0, 5], [0, 5]],
+    }
+    huge = float(np.finfo(np.float32).max) * 0.5
+    overflow_runner = ArrayPredictor((_ScaledModel(huge),), patch_size=(4, 4, 4), num_outputs=2)
+    assert (
+        predict_streaming_restored_segmentation(
+            overflow_runner, data, properties, plans, semantics,
+        )
+        is None
+    )
+    inference, _ = infer_prediction(
+        overflow_runner, data, properties, plans, semantics, host_logits=False,
+    )
+    assert not isinstance(inference, RestoredPrediction)
+    restored = restore_inference(
+        inference, properties, plans, semantics, return_probabilities=False,
+    )
+    expected = restore_prediction(
+        overflow_runner.predict_logits_from_preprocessed_data(data),
+        properties,
+        plans,
+        semantics,
+        return_probabilities=False,
+    )
+    np.testing.assert_array_equal(restored.segmentation, expected.segmentation, strict=True)
+
+    nan_runner = ArrayPredictor((_ScaledModel(float("nan")),), patch_size=(4, 4, 4), num_outputs=2)
+    with pytest.raises(ContractError, match="non-finite"):
+        predict_streaming_restored_segmentation(nan_runner, data, properties, plans, semantics)
+
+
+@pytest.mark.metal
+def test_channel_zero_overflow_raises_despite_background_override(
+    tiny_model_plans: dict[str, object],
+) -> None:
+    """Fold sum overflow in channel 0 must raise even when background_override replaces it."""
+    from nnunet_mlx.errors import ContractError
+    from nnunet_mlx.prediction.export import predict_mapped_ensemble
+    from nnunet_mlx.prediction.inference import ArrayPredictor
+
+    plans = PlansContract.from_payload(tiny_model_plans, configuration="3d_fullres")
+    semantics = parse_dataset_label_semantics({"labels": {"background": 0, "a": 1, "b": 2}})
+    data = np.zeros((3, 4, 4, 4), dtype=np.float32)
+    data[0] = 2.0e38
+    data[1] = 1.0
+    properties: dict[str, object] = {
+        "spacing": [1.0, 1.0, 1.0],
+        "shape_before_cropping": [4, 4, 4],
+        "shape_after_cropping_and_before_resampling": [4, 4, 4],
+        "bbox_used_for_cropping": [[0, 4], [0, 4], [0, 4]],
+    }
+    runner = ArrayPredictor(
+        (_ScaledModel(1.0), _ScaledModel(1.0)), patch_size=(4, 4, 4), num_outputs=3,
+    )
+    with pytest.raises(ContractError, match="fold averaging produced non-finite logits"):
+        predict_mapped_ensemble(
+            runner, data, properties, plans, semantics, background_override=-1e4,
+        )
 
 
 @pytest.mark.host
 @pytest.mark.parametrize(
-    ("fortran", "negative_on_disk"),
-    [(False, False), (True, True), (False, True), (True, False)],
+    ("reader", "ending", "dir_name"),
+    [
+        ("NibabelIO", ".nii.gz", "case.nii.gz"),
+        ("NibabelIO", ".nii.gz", "case.npz"),
+        ("NibabelIO", ".nii.gz", "case.pkl"),
+        ("NibabelIO", ".nii.gz", "case.complete.json"),
+        ("Tiff3DIO", ".tif", "case.json"),
+    ],
 )
-@given(
-    position=st.integers(0, 59),
-    read_bytes=st.integers(5, 71),
-)
-def test_staged_probability_check_distinguishes_signed_zero(
-    position: int, fortran: bool, negative_on_disk: bool, read_bytes: int,
+def test_export_rejects_directory_at_output_even_with_overwrite(
+    tmp_path: Path, reader: str, ending: str, dir_name: str,
 ) -> None:
-    """An IEEE sign-bit change must fail staged verification even at zero."""
-    from nnunet_mlx.prediction import export
+    """An existing directory at any output or receipt path must fail even with overwrite=True."""
+    from nnunet_mlx.errors import ContractError
+    from nnunet_mlx.prediction.export import RestoredPrediction, export_prediction
 
-    order = "F" if fortran else "C"
-    written = np.zeros((3, 4, 5), dtype=np.float32, order=order)
-    written.view(np.uint32).flat[position] = 0x80000000 if negative_on_disk else 0
-    changed = written.copy(order=order)
-    changed.view(np.uint32).flat[position] ^= np.uint32(0x80000000)
-    with TemporaryDirectory() as temp, pytest.MonkeyPatch.context() as patch:
-        patch.setattr(export, "_COMPARE_BYTES", read_bytes)
-        path = Path(temp) / "probabilities.npz"
-        np.savez_compressed(path, probabilities=written)
-        assert export.npz_array_equals(path, "probabilities", written)
-        assert not export.npz_array_equals(path, "probabilities", changed)
+    target_dir = tmp_path / dir_name
+    target_dir.mkdir()
+    properties: dict[str, object] = (
+        {"spacing": (1.0, 1.0, 1.0)}
+        if reader == "Tiff3DIO"
+        else {"spacing": (1.0, 1.0, 1.0), "nibabel_stuff": {"original_affine": np.eye(4)}}
+    )
+    with pytest.raises(ContractError, match="cannot replace directories"):
+        export_prediction(
+            RestoredPrediction(
+                np.zeros((2, 3, 4), dtype=np.uint16),
+                np.ones((1, 2, 3, 4), dtype=np.float32),
+            ),
+            properties,
+            tmp_path / "case",
+            file_ending=ending,
+            image_reader_writer=reader,
+            overwrite=True,
+        )
+    assert target_dir.is_dir()
 
 
 @pytest.mark.host

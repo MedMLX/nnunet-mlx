@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from nnunet_mlx.errors import ContractError
+
+if TYPE_CHECKING:
+    from medmlx_core.outputs import OutputLabel
 
 
 @dataclass(frozen=True, slots=True)
@@ -16,7 +19,7 @@ class DatasetLabel:
     name: str
     value: int
 
-    def to_payload(self) -> dict[str, object]:
+    def to_payload(self) -> OutputLabel:
         """Serialize the label name and exported integer value."""
         return {"name": self.name, "value": self.value}
 
@@ -89,6 +92,11 @@ def parse_dataset_label_semantics(
             _label_index(value, name="regions_class_order")
             for value in cast(Sequence[object], raw_order)
         )
+        valid_labels = set(all_labels)
+        if any(value not in valid_labels or not 1 <= value <= 65535 for value in order):
+            raise ContractError(
+                "regions_class_order entries must belong to dataset labels in 1..65535"
+            )
         region_labels = [name for name, values in label_values.items() if values != (0,)]
         if len(order) != len(region_labels):
             raise ContractError("regions_class_order must have one entry per foreground region")
@@ -107,6 +115,10 @@ def parse_dataset_label_semantics(
                 ),
             ),
         )
+    # nnU-Net accepts several names for one class; result tables need one entry per value.
+    class_names: dict[int, list[str]] = {value: [] for value in all_labels}
+    for name, values in label_values.items():
+        class_names[values[0]].append(name)
     return LabelSemantics(
         has_regions=False,
         ignore_label=ignore_label,
@@ -115,10 +127,7 @@ def parse_dataset_label_semantics(
         regions=(),
         regions_class_order=None,
         label_table=tuple(
-            sorted(
-                (DatasetLabel(name, values[0]) for name, values in label_values.items()),
-                key=lambda label: label.value,
-            )
+            DatasetLabel(" / ".join(names), value) for value, names in class_names.items()
         ),
     )
 

@@ -17,6 +17,8 @@ _model = HubModel(
         ("superior oblique", "superior oblique muscle"),
         ("eyeball", "eyeball"),
     ),
+    asset_note="Nine orbital structures on T2w MRI. Weights use CC0 1.0.",
+    channel_label="T2-weighted orbital MRI",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net TOM500 orbital MRI",

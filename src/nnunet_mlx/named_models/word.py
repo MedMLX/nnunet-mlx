@@ -26,6 +26,9 @@ _model = HubModel(
         ("Head_of_femur_L", "left femoral head"),
         ("Head_of_femur_R", "right femoral head"),
     ),
+    asset_note="16 abdominal and pelvic organs on CT. Weights use CC BY-NC 4.0.",
+    checkpoint_label="WORD abdominal organs CT",
+    channel_label="Abdominal CT (HU)",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__,

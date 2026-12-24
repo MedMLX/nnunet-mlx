@@ -10,9 +10,12 @@ _model = HubModel(
     "CT",
     (
         ("kidney", "kidney"),
-        ("tumor", "tumor"),
-        ("cyst", "cyst"),
+        ("tumor", "kidney tumor"),
+        ("cyst", "kidney cyst"),
     ),
+    asset_note="Kidneys, renal tumors and cysts on abdominal CT. Weights use CC BY-NC-SA 4.0.",
+    checkpoint_label="KiTS21 kidney, tumor and cyst CT",
+    channel_label="Contrast abdominal CT (HU)",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__,

@@ -166,7 +166,7 @@ auto sample = [&](uint row, uint offset, uint k) -> float {
     return values[rowbase[row] + offset];
 };
 // Each eight-product fragment advances 8/CB taps without changing the channel
-// within its block. The small table covers all taps with at least 64 threads.
+// within its block when CB divides 8. The small table covers all taps with at least 64 threads.
 threadgroup uint delta_table[CACHE_OFFSETS ? KT : 1];
 threadgroup ushort next_table[CACHE_OFFSETS ? KT : 1];
 if constexpr (CACHE_OFFSETS) {
@@ -477,7 +477,7 @@ def _ordered_convolution(
     from nnunet_mlx.errors import ContractError
 
     batch, channels, dp, hp, wp = values.shape
-    block = min(channels, channel_block)
+    block = 1 if channels == 1 else channel_block
     if channel_block not in (1, 8) or channels % block:
         raise ContractError("ordered convolution requires complete channel blocks of 1 or 8")
     outputs, kd, kh, kw, _ = weight.shape

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from medmlx_core.typing import MetalKernel
 
+from nnunet_mlx.errors import ContractError
 from nnunet_mlx.runtime import import_mlx
 
 if TYPE_CHECKING:
@@ -112,7 +113,14 @@ def wide_conv3d(values: array | tuple[array, array], weight: array) -> array:
     The qualified stages have 32, 64, 128 or 256 channels per map. Strips cover
     32 or 24 positions along X without crossing into the next row.
     """
-    first = values[0] if isinstance(values, tuple) else values
+    if isinstance(values, tuple):
+        if len(values) != 2:
+            raise ContractError("paired tiled conv3d requires exactly two input tensors")
+        first = values[0]
+    else:
+        first = values
+    if first.ndim != 5:
+        raise ContractError("tiled conv3d requires 5-D NDHWC inputs")
     return _conv3d(values, weight, rows=4 if first.shape[3] % 32 == 0 else 3)
 
 
@@ -130,20 +138,52 @@ def _conv3d(values: array | tuple[array, array], weight: array, *, rows: int = 2
     """Run the full-resolution SIMD-group kernel for a qualified layout."""
     mx, _ = import_mlx()
     if isinstance(values, tuple):
+        if len(values) != 2:
+            raise ContractError("paired tiled conv3d requires exactly two input tensors")
         first, second = values
+        if (
+            first.ndim != 5
+            or second.ndim != 5
+            or min(first.shape) < 1
+            or second.shape != first.shape
+            or first.dtype != mx.float32
+            or second.dtype != mx.float32
+        ):
+            raise ContractError(
+                "paired tiled conv3d requires matching non-empty 5-D float32 inputs"
+            )
+        expected_cin = int(first.shape[-1]) * 2
     else:
+        if values.ndim != 5 or min(values.shape) < 1 or values.dtype != mx.float32:
+            raise ContractError("tiled conv3d requires a non-empty 5-D float32 input")
         # Bind one contiguous buffer twice. Only the first is read when PART == CIN.
         first = second = mx.contiguous(values)
-    batch, depth, height, width, part = first.shape
-    outputs = weight.shape[0]
+        expected_cin = int(first.shape[-1])
+    if weight.ndim != 5 or min(weight.shape) < 1 or weight.dtype != mx.float32:
+        raise ContractError("tiled conv3d requires a non-empty 5-D float32 weight")
+    batch, depth, height, width, part = (int(value) for value in first.shape)
+    outputs, kd, kh, kw, cin = (int(value) for value in weight.shape)
+    if part % 16:
+        raise ContractError("tiled conv3d input channel block must be divisible by 16")
+    if cin != expected_cin:
+        raise ContractError("tiled conv3d weight input channels do not match input tensors")
+    if kd not in (1, 3) or (kh, kw) != (3, 3):
+        raise ContractError("tiled conv3d supports only 1x3x3 and 3x3x3 kernels")
+    if rows < 1 or width % (8 * rows):
+        raise ContractError("tiled conv3d input width must be divisible by 8 * rows")
     cols = min(outputs, 32)
+    if outputs < 8 or cols % 8 or outputs % cols:
+        raise ContractError("tiled conv3d output channels must align to 8-channel tiles")
+    voxels = batch * depth * height * width
+    if voxels * max(part, outputs) >= 2**32 or weight.size >= 2**32:
+        raise ContractError("tiled conv3d buffer indexing exceeds uint32 range")
     packed = mx.transpose(weight, (1, 2, 3, 4, 0))
     return _kernel()(
         inputs=[first, second, packed],
         template=[("B", batch), ("D", depth), ("H", height), ("W", width),
-                  ("CIN", weight.shape[-1]), ("PART", part), ("KD", weight.shape[1]),
+                  ("CIN", cin), ("PART", part), ("KD", kd),
                   ("COUT", outputs), ("ROWS", rows), ("COLS", cols)],
-        grid=(batch * depth * height * width // (8 * rows) * 32, 1, outputs // cols),
+        grid=(voxels // (8 * rows) * 32, 1, outputs // cols),
         threadgroup=(128, 1, 1),
         output_shapes=[(batch, depth, height, width, outputs)],
         output_dtypes=[mx.float32],

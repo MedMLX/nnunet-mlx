@@ -9,6 +9,12 @@ _model = HubModel(
     "Dataset207_Atlas22",
     "T1",
     (("lesion", "chronic stroke lesion"),),
+    asset_note=(
+        "Chronic stroke lesion segmentation on T1-weighted brain MRI. Weights use CC BY-NC "
+        "4.0."
+    ),
+    checkpoint_label="ATLAS 2022 chronic stroke T1 MRI",
+    channel_label="T1-weighted brain MRI",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__,

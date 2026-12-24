@@ -25,6 +25,11 @@ _model = HubModel(
         ("bladder", "bladder"),
         ("prostate/uterus", "prostate/uterus"),
     ),
+    asset_note=(
+        "15 abdominal organs on CT or MRI (SimpleITKIOWithReorient). Weights use CC BY 4.0."
+    ),
+    checkpoint_label="AMOS 2022 abdominal organs CT/MRI",
+    channel_label="Abdominal CT (HU) or MRI",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__,

@@ -5,6 +5,7 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import TYPE_CHECKING
 
+from nnunet_mlx.errors import ContractError
 from nnunet_mlx.runtime import import_mlx
 
 if TYPE_CHECKING:
@@ -184,11 +185,27 @@ def unpack_conv_transpose_3d(
     and optionally adds per-channel bias in one pass. Requires ``out_channels % 4 == 0``.
     """
     mx, _ = import_mlx()
-    unpack, _ = _kernels()
+    if batch < 1 or min(spatial) < 1 or min(kernel) < 1 or out_channels < 4 or out_channels % 4:
+        raise ContractError(
+            "unpack conv transpose requires positive shapes and out_channels divisible by 4"
+        )
     depth, height, width = spatial
     kd, kh, kw = kernel
+    expected_shape = (batch * depth * height * width, kd * kh * kw * out_channels)
+    if projected.ndim != 2 or projected.shape != expected_shape:
+        raise ContractError("unpack conv transpose projected shape does not match geometry")
+    if projected.dtype not in (mx.float16, mx.float32):
+        raise ContractError("unpack conv transpose requires float16 or float32 projections")
+    if bias is not None and (
+        bias.shape != (out_channels,) or bias.dtype not in (mx.float16, mx.float32)
+    ):
+        raise ContractError("unpack conv transpose bias must match out_channels and float dtype")
+    total = batch * depth * height * width * kd * kh * kw * out_channels
+    if total >= 2**32:
+        raise ContractError("unpack conv transpose exceeds uint32 buffer bound")
+    unpack, _ = _kernels()
     bias_buf = mx.zeros((1,), dtype=mx.float32) if bias is None else bias
-    total4 = batch * depth * height * width * kd * kh * kw * (out_channels // 4)
+    total4 = total // 4
     return unpack(
         inputs=[projected, bias_buf],
         template=[
@@ -212,8 +229,18 @@ def unpack_conv_transpose_3d(
 def avg_pool3d_2x2x2(values: array) -> array:
     """Apply nonoverlapping 2x2x2 float32 average pooling on Metal in MLX tap order."""
     mx, _ = import_mlx()
-    _, pool2 = _kernels()
+    if values.ndim != 5 or min(values.shape) < 1:
+        raise ContractError("2x2x2 average pool requires a non-empty 5-D tensor")
+    if values.dtype != mx.float32:
+        raise ContractError("2x2x2 average pool requires float32 input")
     batch, depth, height, width, channels = values.shape
+    if channels % 4:
+        raise ContractError("2x2x2 average pool requires channels divisible by 4")
+    if depth < 2 or height < 2 or width < 2 or depth % 2 or height % 2 or width % 2:
+        raise ContractError("2x2x2 average pool requires even spatial dimensions >= 2")
+    if values.size >= 2**32:
+        raise ContractError("2x2x2 average pool exceeds uint32 buffer bound")
+    _, pool2 = _kernels()
     od, oh, ow = depth // 2, height // 2, width // 2
     total4 = batch * od * oh * ow * (channels // 4)
     return pool2(

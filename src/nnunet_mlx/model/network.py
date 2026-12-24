@@ -53,6 +53,9 @@ if TYPE_CHECKING:
         StackedConvs as StackedConvs,
     )
     from nnunet_mlx.model._network_impl import (
+        compile_plain_inference_model as compile_plain_inference_model,
+    )
+    from nnunet_mlx.model._network_impl import (
         compile_residual_inference_model as compile_residual_inference_model,
     )
     from nnunet_mlx.model._network_impl import (

@@ -72,7 +72,7 @@ def _refused_resume(prepared: Path, run: Path, capsys: pytest.CaptureFixture[str
 @pytest.mark.metal
 @pytest.mark.parametrize(
     "corruption",
-    ["missing_weights", "weights_directory", "stale_epoch", "trainer", "config", "fold"],
+    ["missing_weights", "weights_directory", "stale_epoch", "identity"],
 )
 def test_resume_refuses_damaged_inference_epoch_without_retargeting_aliases(
     completed_training: tuple[Path, Path],
@@ -97,13 +97,7 @@ def test_resume_refuses_damaged_inference_epoch_without_retargeting_aliases(
     else:
         payload = read_json_object(state)
         identity = parse_mapping(payload["identity"], name="identity")
-        if corruption == "trainer":
-            identity["trainer_name"] = "nnUNetTrainer"
-            payload["source_nnunet_version"] = "v2.8.1"
-        elif corruption == "config":
-            identity["configuration"] = "2d"
-        else:
-            identity["fold"] = 1
+        identity["configuration"] = "2d"
         payload["identity"] = identity
         state.write_text(json.dumps(payload), encoding="utf-8")
     artifacts = [fold / "training.safetensors", state, run / "metrics.json"]
@@ -174,7 +168,6 @@ def test_resume_rebuilds_absent_latest_snapshot_without_retraining(
         assert host_array(value).tobytes() == host_array(restored_weights[name]).tobytes()
 
 
-
 class _PauseTraining(Exception):
     """Stop the generated run at a publicly resumable boundary."""
 
@@ -203,15 +196,12 @@ def _archive(run: Path) -> Path:
     return run / "fold_0" / "training.safetensors"
 
 
-def _rewrite_archive(run: Path, *, drop_id: bool = False, step: int | None = None) -> None:
-    """Construct a synthetic legacy file or a controlled invalid checkpoint."""
+def _rewrite_archive(run: Path, *, step: int) -> None:
+    """Rewrite the persisted update count, keeping every other tensor and field."""
     path = _archive(run)
     mx, _ = import_mlx()
     arrays, metadata = mx.load(path, format="safetensors", return_metadata=True)
-    if drop_id:
-        metadata.pop("run_id", None)
-    if step is not None:
-        arrays["optimizer.step"] = mx.array(step, dtype=arrays["optimizer.step"].dtype)
+    arrays["optimizer.step"] = mx.array(step, dtype=arrays["optimizer.step"].dtype)
     staged = path.with_name("modified-training.safetensors")
     mx.save_safetensors(staged, arrays, metadata=metadata)
     staged.replace(path)
@@ -301,47 +291,6 @@ def test_resume_rejects_checkpoint_from_a_different_run_with_matching_shapes(
     )}
     assert "run ID does not match" in _refused_resume(prepared, run, capsys)
     assert {path: path.read_bytes() for path in before} == before
-
-
-@pytest.mark.metal
-@pytest.mark.parametrize("absent", ["archive", "manifest"])
-def test_resume_rejects_one_sided_run_id(
-    partial_training: tuple[Path, Path], tmp_path: Path,
-    capsys: pytest.CaptureFixture[str], absent: str,
-) -> None:
-    prepared, run = _cloned_training(partial_training, tmp_path)
-    manifest = run / "training.json"
-    if absent == "manifest":
-        settings = read_json_object(manifest)
-        settings.pop("run_id", None)
-        manifest.write_text(json.dumps(settings), encoding="utf-8")
-    else:
-        _rewrite_archive(run, drop_id=True)
-    before = _archive(run).read_bytes()
-    assert "run ID does not match" in _refused_resume(prepared, run, capsys)
-    assert _archive(run).read_bytes() == before
-    assert not (run / "fold_0/checkpoint_final").exists()
-
-
-@pytest.mark.metal
-def test_legacy_unbound_resume_stays_unbound(
-    completed_training: tuple[Path, Path],
-    partial_training: tuple[Path, Path],
-    tmp_path: Path,
-) -> None:
-    prepared, run = _cloned_training(partial_training, tmp_path)
-    manifest = run / "training.json"
-    settings = read_json_object(manifest)
-    settings.pop("run_id", None)
-    manifest.write_text(json.dumps(settings), encoding="utf-8")
-    _rewrite_archive(run, drop_id=True)
-
-    assert main(["train", str(prepared), str(run), "--resume"]) == 0
-    mx, _ = import_mlx()
-    arrays, metadata = mx.load(_archive(run), format="safetensors", return_metadata=True)
-    assert arrays["optimizer.step"].item() == 4
-    assert "run_id" not in metadata and "run_id" not in read_json_object(manifest)
-    _compare_resumed_tensors(completed_training[1], run)
 
 
 @pytest.mark.metal

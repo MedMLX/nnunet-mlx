@@ -7,6 +7,9 @@ from nnunet_mlx.named_models._hub import HubModel
 _model = HubModel(
     "nnunet-imagecas", "Dataset175_ImageCAS", "CTA",
     (("coronary artery", "coronary artery"),),
+    asset_note="Coronary arterial tree. Weights use CC BY-NC 4.0.",
+    checkpoint_label="ImageCAS coronary arteries",
+    channel_label="Coronary CT angiography (HU)",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net ImageCAS coronary CTA",

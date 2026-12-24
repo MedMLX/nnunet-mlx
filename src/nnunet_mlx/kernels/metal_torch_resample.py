@@ -47,14 +47,24 @@ inline float restored_sample(DoubleSingle value, int exponent) {
     return as_type<float>((bits & 0x80000000u) | uint(integer));
 }
 """
+# Shapes arrive in a buffer rather than as template constants: each case
+# resamples new shapes, and a specialized kernel would compile for every call.
+# The grid is (Z, Y, channel * X), so only the outer index needs a division. The
+# host keeps outputs below 2**31 elements; input offsets stay 64-bit because
+# channels times input voxels can exceed 2**32.
 _SOURCE = r"""
-ulong element = ulong(thread_position_in_grid.x) + ulong(thread_position_in_grid.y) * ROW;
-if (element >= N) return;
-uint position[3] = {uint(element / (ulong(OY) * OZ) % OX),
-                    uint(element / OZ % OY), uint(element % OZ)};
+uint IX = dims[0];
+uint IY = dims[1];
+uint IZ = dims[2];
+uint OX = dims[3];
+uint OY = dims[4];
+uint OZ = dims[5];
+uint slab = thread_position_in_grid.z;
+uint position[3] = {slab % OX, thread_position_in_grid.y, thread_position_in_grid.x};
+uint element = (slab * OY + position[1]) * OZ + position[2];
 uint sizes[3] = {IX, IY, IZ};
 ulong strides[3] = {ulong(IY) * IZ, IZ, 1};
-ulong base = (element / (ulong(OX) * OY * OZ)) * (ulong(IX) * IY * IZ);
+ulong base = ulong(slab / OX) * (ulong(IX) * IY * IZ);
 uint lower[3], upper[3];
 DoubleSingle weights[3][2];
 ulong nearest = base;
@@ -68,6 +78,10 @@ for (uint axis = 0; axis < 3; ++axis) {
         lower[axis] = min(uint(coordinate), sizes[axis] - 1);
         upper[axis] = min(lower[axis] + 1, sizes[axis] - 1);
         float fraction = coordinate - metal::floor(coordinate);
+        // A zero upper weight reads the lower sample, so an edge sample outside
+        // the stencil cannot set the scaling exponent and flush the samples that
+        // contribute; its product stays exactly zero.
+        if (fraction == 0.0f) upper[axis] = lower[axis];
         weights[axis][0] = ds_add({1.0f, 0.0f}, {-fraction, 0.0f});
         weights[axis][1] = {fraction, 0.0f};
     }
@@ -87,7 +101,9 @@ for (uint corner = 0; corner < 8; ++corner) {
         index += (side ? upper[axis] : lower[axis]) * strides[axis];
     }
     samples[corner] = float(data[index]);
-    maximum_exponent = max(maximum_exponent, (as_type<uint>(samples[corner]) >> 23) & 255);
+    if constexpr (!SEG) {
+        maximum_exponent = max(maximum_exponent, (as_type<uint>(samples[corner]) >> 23) & 255);
+    }
 }
 int exponent = int(max(maximum_exponent, 1u)) - 127;
 for (uint corner = 0; corner < 8; ++corner) {
@@ -136,7 +152,7 @@ def _kernel() -> MetalKernel:
     """Compile once with IEEE-safe arithmetic and explicit noncontracted coordinates."""
     mx, _ = import_mlx()
     return mx.fast.metal_kernel(
-        name="nnunet_mlx_torch_resize", input_names=["data", "scales"],
+        name="nnunet_mlx_torch_resize", input_names=["data", "scales", "dims"],
         output_names=["output"], source=_SOURCE, header=_HEADER,
         compile_options={"math_mode": "safe"},
     )
@@ -179,15 +195,13 @@ def torch_resize(
     size = data.shape[0] * prod(shape)
     if size >= 2**31:
         raise ContractError("Torch Metal resampling exceeds supported output indexing")
-    row = min(size, 32768)
     scales = mx.array([old / new for old, new in zip(source, target, strict=True)], mx.float32)
+    dims = mx.array([*source, *target], dtype=mx.uint32)
     return _kernel()(
-        inputs=[data, scales], output_shapes=[(data.shape[0], *shape)],
-        output_dtypes=[data.dtype], grid=(row, (size + row - 1) // row, 1),
-        threadgroup=(min(row, 256), 1, 1),
-        template=[("N", size), ("ROW", row), ("IX", source[0]), ("IY", source[1]),
-                  ("IZ", source[2]), ("OX", target[0]), ("OY", target[1]), ("OZ", target[2]),
-                  ("MODE", ("linear", "nearest", "nearest-exact").index(mode)),
+        inputs=[data, scales, dims], output_shapes=[(data.shape[0], *shape)],
+        output_dtypes=[data.dtype], grid=(target[2], target[1], data.shape[0] * target[0]),
+        threadgroup=(min(target[2], 32), min(target[1], 8), 1),
+        template=[("MODE", ("linear", "nearest", "nearest-exact").index(mode)),
                   ("SEG", is_seg), ("TIE", ("lowest", "highest", "nearest").index(tiebreak))],
         stream=mx.gpu,
     )[0]

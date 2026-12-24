@@ -152,7 +152,8 @@ float64 and rounds back to float16 before the softmax or argmax, again as nnU-Ne
 near ties the first class wins. `ModelFolderPredictor` used directly accumulates in float32.
 Its `compile_models=True` compiles only where that reproduces uncompiled results exactly:
 `PlainConvUNet` with up to 3 outputs, and the final upsampling of 3D residual `BasicBlockD`
-models with up to 27 outputs. Compilation is off by default because it is no faster than
+models with up to 27 outputs. `PlainConvUNet` inputs whose packed convolutions need more than
+one slab, such as 192³ patches, run uncompiled. Compilation is off by default because it is no faster than
 the fused native kernels (128³ forward, M5 Max: 96.8 vs 98.2 ms uncompiled vs compiled for
 the liver `PlainConvUNet`).
 
@@ -165,15 +166,22 @@ Prediction results record `accumulation` and `decoding`; MedMLX returns these in
 `--precision source-fp32` (`precision="source-fp32"`) still runs entirely in
 MLX on Metal. It selects local kernels that sum float32 values in the pinned PyTorch CPU
 order, which some released models need to reproduce their reference labels exactly. It
-disables model compilation. Profiles that list it reject any other precision, and no other
-profile accepts it.
+disables model compilation. `mrsegmentator-1.2-base` and `smile-abdomenatlasf-2d` require
+`source-fp32` exclusively and reject other precisions; `totalsegmentator-v2-ct` and 3D
+`PlainConvUNet` models with biased convolutions and affine instance norm (such as
+`nnunet-v2.8.1-default`, excluding native `nnUNetTrainerMLX`) accept `source-fp32`
+alongside `fast-fp32` and `fast-fp16`. `ResidualEncoderUNet` accepts `source-fp32` only
+for the qualified 2D SMILE topology (26 outputs, 1×640×640×1), so 3D residual models such
+as `siam-0.3` and `siam-0.4` reject it.
 
 ## Compatibility profiles
 
 Loading checks each checkpoint's trainer, configuration and plans against the selected
 profile. Profiles cover inference only, not training or segmentation quality. Profiles
-without a ✓ in the README are accepted and run within the supported configurations,
-without a published full-model comparison.
+without a ✓ in the
+[compatibility profiles table](https://github.com/MedMLX/nnunet-mlx/blob/main/docs/reference.md#compatibility-profiles)
+are accepted and run within the supported configurations, without a published full-model
+comparison.
 
 Accepted convolution kernels are positive and odd, and LeakyReLU slopes are in [0, 1].
 These bounds keep padding and fused activation semantics aligned with the pinned architecture.
@@ -216,7 +224,8 @@ geometry and rejects native/reoriented arrays that do not align.
 All file-based prediction APIs publish staged, read-back-validated outputs through one
 helper. The completion receipt is written under the final names last. Overwrites remove
 obsolete probability sidecars; `overwrite=False` protects the complete generation and
-uses no-clobber publication. Outputs that alias inputs, including hardlinks, are rejected.
+uses no-clobber publication, including on exFAT and FAT drives. Outputs that alias inputs,
+including hardlinks, are rejected, as are cases whose names would share one output file.
 `details` holds the `dataset.json` label table, `output_kind` (`binary_mask` or
 `label_map`), the selected options, checkpoint signatures and timings. The Python runner
 does not expose cascade stages; use the CLI's `--previous-stage`.
@@ -234,9 +243,9 @@ channel-count mismatch.
 replaces stale ones; it cannot be combined with `--overwrite`. For local resume, inputs
 and checkpoint weights are compared by size, modification time, device, inode, and
 change time, so replacing a file with a timestamp-preserving copy invalidates the result.
-These are not content hashes or portable source identities. The receipt format used for
-explicit probability ensembling is unchanged; pre-change receipts rerun once on resume.
-Exported file signatures remain size and modification time.
+These are not content hashes or portable source identities. Exported file signatures are
+size and modification time. Receipts written by v0.12.0 or earlier rerun once on resume,
+and probability files saved with them must be predicted again before ensembling.
 Reload a long-lived model bundle after replacing its weights. A multi-fold bundle checks
 the validated file metadata before and after switching folds; it does not check weights
 that remain resident.
@@ -247,8 +256,11 @@ pass `--plans-json` and `--dataset-json` from the model folder. Every folder mus
 same `.npz` cases, each with its `.pkl` sidecar, on the same grid.
 
 `apply-postprocessing` applies a released model's `postprocessing.pkl` to exported
-segmentations, as `nnUNetv2_apply_postprocessing` does. Prediction never applies it
-automatically.
+segmentations, as `nnUNetv2_apply_postprocessing` does. With `--overwrite`, the output
+folder can be the input folder. Prediction never applies it automatically.
+
+For a cascade, each file in the `--previous-stage-folder` must match its case name exactly,
+including capitalization. File endings can be in lower or upper case, but not mixed.
 
 ## Untrusted files
 
@@ -424,7 +436,7 @@ The full-case label maps of 0.6.4 and this change are identical in all
 ## Host resampling
 
 SciPy resamples large float16 and float32 volumes one channel at a time. For linear
-and cubic interpolation, up to eight threads write disjoint slabs on the half-pixel
+and cubic interpolation, one thread per CPU writes disjoint slabs on the half-pixel
 grid. Linear interpolation reads only the source planes that bracket each slab.
 Cubic interpolation computes spline coefficients once across the full channel so slab
 boundaries do not affect the result. Float16 logits retain their original rounding
@@ -512,7 +524,8 @@ convolution applies the bias, normalization and LeakyReLU in its input
 registers and supplies zero for padding. In an identity block, the second
 normalization adds the shortcut before LeakyReLU. The decoder rounds its
 two skip contributions independently and can project the final activation
-directly to 3, 9 or 18 logits.
+directly to the logits: 2 to 32 classes after an early skip, and 3, 9 or 18
+classes on the settled path.
 
 The new schedule applies to aligned, single-sample FP32 inference with
 32 or 64 channels. Stages with at least 512 MiB of input finish each
@@ -588,9 +601,9 @@ completed features.
 `siam()` runs the five-fold release on Zenodo 17733431 (`Dataset1007_Partialization_MixLowDill`,
 `nnUNetTrainerNoDA`, ResEnc XL `3d_fullres`, 256×256×192 patch, 0.75 mm). Its folds
 convert with `nnunet-mlx convert` to the tensors published as `MedMLX/siam`. The
-upstream reference runs `nnUNetPredictor` with the settings `siam-pred -m 0` uses
-(0.5 step, Gaussian weighting, no mirroring, all folds) under PyTorch 2.13 and nnU-Net
-2.8.1 on the CPU in float32.
+upstream reference runs `nnUNetPredictor` with the settings `siam-pred -m 3`
+(formerly `-m 0` before v0.4; 0.5 step, Gaussian weighting, no mirroring, all folds)
+under PyTorch 2.13 and nnU-Net 2.8.1 on the CPU in float32.
 
 | Case | Folds | Voxels agreeing | Minimum Dice | Largest probability difference |
 | --- | --- | --- | --- | --- |
@@ -671,12 +684,9 @@ selected resolution, fold count, and sub-regions.
 
 | Component | Pin | SHA-256 / Terms |
 | --- | --- | --- |
-| Upstream SIAM source | `romainVala/SIAM` commit `0d3e032a8bd74ceb56683d9defab696406284abd` | Apache-2.0 (`LICENSE` `b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1`) |
+| Upstream SIAM source | `romainVala/SIAM` tag `v0.4` (`44c72643424f19cadc41885b7871830929d6bec9`) | Apache-2.0 (`LICENSE` `b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1`) |
 | Upstream nnU-Net reference | `MIC-DKFZ/nnUNet` commit `9920db74331c3a8a6813357c9ba4fde5e5104998` (`nnunetv2==2.9.0`) | Required by SIAM `pyproject.toml` for v4 safetensors support |
 | Hugging Face weights | `RomainValabregue/siam-model-v04` revision `e8f482dbae230d2b7276cfd1f9ec5942cb6ab781` | 102 files across 15 model folders (20.40 GB). No `LICENSE` file or model card; fetched selectively from upstream and never redistributed |
-| `SIAMpred/nn_prediction.py` | Commit `0d3e032` | `08e6831de1c3fe10acae609a38331e5c59903fc243972b87d0617208f5420ff5` |
-| `SIAMpred/paths.py` | Commit `0d3e032` | `54ed05f2e503fd01c267fb4a34656b35fffb1b0aed405e235ffd369cb39a0313` |
-| `SIAMpred/entry_point.py` | Commit `0d3e032` | `29f52ecbb8d259426dfa0587e9b50e90b2b1d994aad7c6086aa8c67e2675a3a0` |
 | `All_lab_Allen_remaps.csv` | Copied verbatim in `nnunet_mlx/siam_v4/labels/` | `281bedb0c61c566361cbd55aeea3570b691811835388f730e4a2f6f94b12c303` |
 | `All_lab_AssN_remaps.csv` | Copied verbatim in `nnunet_mlx/siam_v4/labels/` | `19090cfa63bccfd4754cd35d1bc274336caf645d0719a89463c16f9bbe69cc20` |
 
@@ -687,24 +697,36 @@ selected resolution, fold count, and sub-regions.
   `deep_nuclei`, `WM`, `Cereb`, `CSF`, `Skull`, `Head`). `lowres=True` runs only the 1 mm stage
   and prefixes outputs with `siamV04_res1mm_` so 1 mm and 0.5 mm cache receipts stay isolated.
 - **Sub-regions:** `regions=` accepts `"none"` (default), `"all"`, or a subset of `CSF`,
-  `GM_allen`, `GM_AssN`, `WM`, `Cereb`, `deep_nuclei`, `Thal`, `Head`, `Skull`, and `Lesion`.
-  `lowres=True` selects the 1 mm `P4` checkpoints for `CSF`, `Head`, and `deep_nuclei` (5 folds
-  each), while `Lesion` uses its 0.5 mm `P2` checkpoint in both modes. Regions with fewer than
-  1,000 tissue voxels skip sub-region inference and keep their tissue fallback ID in regrouped maps.
-- **Regrouping:** `regroup_regions=True` merges only the requested regions into
+  `GM_allen`, `GM_AssN`, `WM`, `Cereb`, `deep_nuclei`, `Thal`, `Head`, `Skull`, and `Lesion`,
+  written into resolution-independent `reg_*` folders (`reg_GM_Allen`, `reg_GM_AssN`,
+  `reg_Lesion`, etc.). `lowres=True` selects the 1 mm `P4` checkpoints for `CSF`, `Head`, and
+  `deep_nuclei` (5 folds each), while `Lesion` uses its 0.5 mm `P2` checkpoint in both modes.
+  Regions with fewer than 1,000 tissue voxels skip sub-region inference and keep their tissue
+  fallback ID in regrouped maps.
+- **Regrouping:** `regroup_regions=True` merges only the requested tissue sub-regions into
   `All_lab_Allen_*` or `All_lab_AssN_*` plus `Lobes_GMAllen_*` / `Lobes_GMAssN_*`, keeping
-  `Lesion` separate and rejecting requests that select both `GM_allen` and `GM_AssN` together.
+  `Lesion` separate and rejecting requests with `regions="none"`, `regions="Lesion"` alone,
+  or both `GM_allen` and `GM_AssN` together.
 - **Options:** supports `nb_fold`, `zoom` (`0`, `>0`, or `-1` automatic zoom), `zoom_highres_only`
-  (rejected with `lowres=True`), `save_probabilities` (`proba_*.nii.gz`), `save_highres`
-  (`r05_*.nii.gz`), `continue_existing` (cache-keyed by image, resolution, fold count, zoom,
-  and precision), and opt-in `precision="fast-fp16"`.
-- **Unsupported:** 3D Slicer scene export (`slicer_scene=True`) is kept separate from inference
-  and rejected until verified.
+  (rejected with `lowres=True`), `save_probabilities` (`proba_*.nii.gz` for the tissue stage and
+  each selected sub-region, masked on the cropped grid for tissue sub-regions and unmasked for
+  `Lesion`), `save_highres` (`r05_*.nii.gz` / `r1_*.nii.gz` for the final tissue stage and
+  matching-resolution sub-regions), `continue_existing` (cache-keyed by image, resolution, fold
+  count, zoom, exported outputs, and precision), and opt-in `precision="fast-fp16"`.
+- **Slicer scenes and cohorts:** `slicer_scene=True` writes `<name>_all_region.mrml`
+  and (when regrouped outputs exist) `<name>.mrml` in `<output_dir>/slicer_scene`
+  with `.ctbl` colormaps, `segment_groups.json`, and `open_scene.py`. The folder also
+  holds a copy of the input volume, so share or delete it with the same care as the scan.
+  `load_model()` exposes `siam-v4` for `medmlx cohort` and warm sessions,
+  keeping single-stage plans resident across cases and loading multi-stage plans
+  sequentially per case within the 9.9 GB memory budget.
 
 ### Parity verification
 
-All reference runs installed pinned SIAM `0d3e032` with pinned `nnunetv2@9920db74` and wrote
-each run to a fresh absolute output directory to prevent upstream reuse of earlier fold outputs.
+All reference runs in the table below were measured against pinned SIAM `0d3e032` with pinned
+`nnunetv2@9920db74` (using the same `RomainValabregue/siam-model-v04` weights at revision `e8f482db`
+and identical inference numerics as `v0.4`) and wrote each run to a fresh absolute output
+directory to prevent upstream reuse of earlier fold outputs.
 Local M5 Max CPU float32 served as the reference for 1 mm tissue-only, stage-2 conditioning,
 and TorchIO crop parity. An IEEE float32 CUDA oracle on DGX Spark (PyTorch 2.15.0+cu132,
 autocast and TF32 disabled) provided full-cascade and multi-region baselines; on the 1 mm
@@ -712,7 +734,8 @@ autocast and TF32 disabled) provided full-cascade and multi-region baselines; on
 voxels (99.99993%), whereas upstream default CUDA AMP differed on 433 voxels (99.99266%).
 MLX ran on Apple M5 Max (macOS 27.2.1, Python 3.13.18, MLX 0.32.5, `MLX_ENABLE_TF32=0`,
 `HF_HUB_OFFLINE=1`). Every compared output matched exact shape, orientation, label set, and
-affine (`max_abs_diff = 0.0`).
+affine (`max_abs_diff = 0.0`). Sub-region `save_probabilities` and `save_highres` outputs have
+unit tests for masking and geometry but no row below, because they were not compared with upstream.
 
 | Case and mode | Reference | Folds | Differing voxels | Agreement | Labels matched | Min foreground Dice | Probability error |
 | --- | --- | --- | ---: | ---: | ---: | ---: | --- |
@@ -738,6 +761,12 @@ bit-exact SHA-256 digests and affine differences below 1e-6 across all eight tis
 with exact Allen tissue fallback IDs `5` and `245`). End-to-end cache isolation tests confirmed
 that 1 mm and 0.5 mm outputs, and changed `zoom` factors, never reuse each other's receipts in
 a shared output directory.
+
+Voxel spacing and orientation come from the affine NiBabel selects (the sform when it is set).
+Upstream reads spacing from `pixdim`, so a file whose sform and `pixdim` disagree can resample
+differently. `overwrite=True` replaces the files the current run writes. As upstream, it leaves
+`reg_*`, `All_lab_*`, and `Lobes_*` files from an earlier run with other regions in place; use a
+fresh output directory when changing `regions` or regrouping.
 
 ### Benchmarks and profiling on Apple M5 Max
 
@@ -793,14 +822,32 @@ Step-by-step memory profiling of the 75-tile 0.5 mm stage 2 showed two distinct 
 
 ### Reproducible commands
 
+`medmlx setup siam-v4` caches the 1 mm and 0.5 mm tissue weights (4.1 GB).
+The 1 mm tissue model can then run offline.
+
 ```bash
-# Pre-download 1 mm + 0.5 mm tissue weights (4.1 GB) for offline use
 medmlx setup siam-v4 --progress
-
-# 1 mm tissue-only (offline once cached)
 HF_HUB_OFFLINE=1 medmlx run siam-v4 image_path=head_t1.nii.gz output_dir=out_1mm lowres=true regions=none
+```
 
-# 0.5 mm tissue cascade with GM_allen and Allen atlas regrouping
+The Allen atlas needs additional weights. Run the atlas command once online
+without `HF_HUB_OFFLINE=1`, or cache the missing files without inference
+from a Python environment with `nnunet-mlx` installed:
+
+```bash
+python - <<'PY'
+from nnunet_mlx.siam_v4.catalog import resolve_model_plan
+from nnunet_mlx.siam_v4.weights import ensure_plan_weights
+
+plan = resolve_model_plan(regions="GM_allen", regroup_regions=True)
+ensure_plan_weights(plan, progress=print)
+PY
+```
+
+Run the 0.5 mm cascade with Allen regrouping offline using the same cache
+and a fresh output directory:
+
+```bash
 HF_HUB_OFFLINE=1 medmlx run siam-v4 image_path=head_t1.nii.gz output_dir=out_allen \
   regions=GM_allen regroup_regions=true
 ```
@@ -810,8 +857,11 @@ HF_HUB_OFFLINE=1 medmlx run siam-v4 image_path=head_t1.nii.gz output_dir=out_all
 Label-only inference checks restoration geometry and resampling policy before
 allocating complete device logits. Unsupported policies take the host path with
 bounded device slabs. Host restoration uses one level of resize parallelism, with
-concurrency limited by estimated working sets. `--max-inflight-bytes` controls
-prepared and queued payloads; oversized preparations drain the queue and run alone,
+concurrency limited by estimated working sets against a quarter of physical
+memory; thread counts follow the CPU count (`NNUNET_MLX_RESIZE_THREADS` overrides). `--max-inflight-bytes` controls
+prepared and queued payloads (default: a quarter of physical memory; an
+explicit value is rejected only for a case above the whole budget when
+preprocessing workers run, and inline runs never reject on size); oversized preparations drain the queue and run alone,
 and oversized exports write inline. Active preprocessing/restoration scratch is
 additional to that payload budget.
 
@@ -1054,6 +1104,48 @@ and probabilities bit for bit in a 35.20 s repeat. With level-3 export, one
 fresh process reproduced the same one-view outputs in 28.41 s, saving 129.15 s
 against the new eight-view median. Its peak process footprint was 6.439 GiB
 and peak MLX memory was 2,819.20 MiB. The default uses eight views.
+
+## TotalSegmentator standard parts on M5 Max
+
+Measured on the M5 Max with macOS 27.2.1, Python 3.13.17, MLX 0.32.5 and
+`MLX_ENABLE_TF32=0`. Each pair alternated two source trees in fresh processes
+under the shared GPU lock. A pair predicted the HCC_063 organs part (291) at
+fast FP32 six times after warmup, with ten rounds and the first discarded.
+Intervals give the candidate's median warm time divided by the baseline's at
+96% confidence.
+
+| Change | Warm part (ms), baseline → candidate | Paired ratio interval |
+| --- | ---: | ---: |
+| Score view instead of an indexed copy | 1,765.8 → 1,672.8 | 0.908–0.964 |
+| Fused head for 2 to 32 classes | 1,628.7 → 1,456.6 | 0.881–0.933 |
+
+In MLX 0.32.5, indexing a network output with `[0]` copies the whole tile, which
+is 200 MiB of FP32 scores for the 25-class organs head. `squeeze(0)` returns a
+view. The standard parts have 19, 24, 25 or 27 outputs, so their final decoder
+had written a 256 MiB feature volume before the separate head. The early-skip
+decoder now feeds its last convolution with the normalized activations and
+projects the result inside the normalization kernel. Cold time fell from 1,484
+to 1,332 ms (0.886–0.953). The peak process footprint interval included no
+change. In a separate tile probe across all five parts, the peak MLX allocation
+fell from 2,387 to 2,290 MiB.
+
+A Metal System Trace of three warm parts before and after both changes put GPU
+busy time at 78% and 93% of the active span. Gaps of at least 1 ms fell from
+19.8% to 5.0%.
+
+The fused head matched normalization followed by the compiled matrix product
+bit for bit for 2 to 64 outputs on a 128³ tile, and for batches of 2 and 4. One
+output selects a different matrix kernel and stays on the separate head. Above
+32 outputs the logits would exceed the feature volume they replace. Labels
+matched the previous build on all 14,165,085 resampled voxels for each standard
+part, the fast model (297) and the source FP32 route.
+
+Four other changes kept every mask identical but were not adopted. Full one-shot
+scans ran six pairs each. Median paired ratios were 1.022 for converting the
+resampled CT to the reader's memory order once, 0.995 for slicing tiles from a
+device copy of the padded input, 1.045 for deferring buffer-cache clearing to
+the end of the run and 1.004 for blending the projected logits directly into the
+FP16 window. The device copy also raised the peak MLX allocation by 46 MiB.
 
 ## MLX buffer-cache sweep
 

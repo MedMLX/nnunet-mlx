@@ -40,6 +40,7 @@ def _write_executable_pickle(path: Path, marker: Path) -> None:
         pickle.dump(_ExecutableProperties(marker), handle)
 
 
+@pytest.mark.host
 def test_case_properties_reject_executable_pickle_without_running_it(tmp_path: Path) -> None:
     """Reject an executable properties pickle without creating its marker."""
     marker = tmp_path / "case-properties-executed"
@@ -52,6 +53,7 @@ def test_case_properties_reject_executable_pickle_without_running_it(tmp_path: P
     assert not marker.exists()
 
 
+@pytest.mark.host
 def test_case_properties_reject_cached_pickle_extension(tmp_path: Path) -> None:
     """Reject cached pickle extension opcodes before execution."""
     marker = tmp_path / "cached-extension-executed"
@@ -76,6 +78,7 @@ def test_case_properties_reject_cached_pickle_extension(tmp_path: Path) -> None:
         marker.unlink(missing_ok=True)
 
 
+@pytest.mark.host
 def test_probability_merge_rejects_executable_pickle_without_running_it(
     tmp_path: Path,
 ) -> None:
@@ -107,6 +110,7 @@ def test_probability_merge_rejects_executable_pickle_without_running_it(
     assert not marker.exists()
 
 
+@pytest.mark.host
 @pytest.mark.parametrize("protocol", (4, pickle.HIGHEST_PROTOCOL))
 @pytest.mark.parametrize("fortran", (False, True))
 @settings(max_examples=12, derandomize=True)
@@ -133,6 +137,7 @@ def test_case_properties_accept_plain_numpy_metadata(
     np.testing.assert_array_equal(np.asarray(loaded["affine"]), affine, strict=True)
 
 
+@pytest.mark.host
 @pytest.mark.parametrize("protocol", [4, pickle.HIGHEST_PROTOCOL])
 def test_case_properties_reject_dtype_mutation_after_array_build(
     tmp_path: Path, protocol: int
@@ -175,6 +180,7 @@ def test_case_properties_reject_dtype_mutation_after_array_build(
         load_properties_pickle(properties)
 
 
+@pytest.mark.host
 def test_case_properties_reject_rebuilding_frombuffer_array(tmp_path: Path) -> None:
     """A pickle BUILD must not bypass validation on an already rebuilt array."""
     serialized = pickle.dumps({"array": np.zeros(1, dtype="i8")}, protocol=5)
@@ -209,6 +215,76 @@ def test_case_properties_reject_rebuilding_frombuffer_array(tmp_path: Path) -> N
     properties = tmp_path / "case.pkl"
     properties.write_bytes(
         serialized[:3] + frame_size.to_bytes(8, "little") + serialized[11:-1] + rebuild + b"."
+    )
+
+    with pytest.raises(ContractError):
+        load_properties_pickle(properties)
+
+
+def _craft_dtype_build_pickle(initial_descriptor: str, state: tuple[object, ...]) -> bytes:
+    """Build a protocol-4 pickle constructing ``np.dtype(initial_descriptor)`` then BUILD."""
+    state_body = pickle.dumps(state, protocol=4)[11:-1]
+    descriptor_body = pickle.dumps(initial_descriptor, protocol=4)[11:-1]
+    body = (
+        b"}"
+        b"\x8c\x01d"
+        b"\x8c\x05numpy\x8c\x05dtype\x93"
+        + descriptor_body
+        + b"\x89\x88\x87R"
+        + state_body
+        + b"b"
+        b"s."
+    )
+    return b"\x80\x04\x95" + len(body).to_bytes(8, "little") + body
+
+
+@pytest.mark.host
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pickle.dumps({"dtype": np.dtype("V8")}, protocol=4),
+        pickle.dumps({"scalar": np.void(b"12345678")}, protocol=4),
+        _craft_dtype_build_pickle(
+            "V8", (3, "|", None, ("a",), {"a": (np.dtype("i8"), 100)}, 108, 8, 0)
+        ),
+        _craft_dtype_build_pickle(
+            "i8", (3, "|", None, ("a",), {"a": (np.dtype("i8"), 100)}, 108, 8, 0)
+        ),
+        _craft_dtype_build_pickle(
+            "V8", (3, "|", (np.dtype("i8"), (1_000_000,)), None, None, 8_000_000, 8, 0)
+        ),
+        _craft_dtype_build_pickle(
+            "i8", (3, "|", (np.dtype("i8"), (1_000_000,)), None, None, 8_000_000, 8, 0)
+        ),
+    ],
+    ids=[
+        "void-dtype",
+        "void-scalar",
+        "v8-oob-fields",
+        "i8-oob-fields",
+        "v8-oversized-subdtype",
+        "i8-oversized-subdtype",
+    ],
+)
+def test_case_properties_reject_void_and_crafted_dtype_build(
+    tmp_path: Path, payload: bytes,
+) -> None:
+    """Reject V8/void scalars and crafted BUILD structured or oversized subdtypes."""
+    properties = tmp_path / "crafted.pkl"
+    properties.write_bytes(payload)
+
+    with pytest.raises(ContractError):
+        load_properties_pickle(properties)
+
+
+@pytest.mark.host
+def test_case_properties_reject_recursive_dtype_descriptor_with_contract_error(
+    tmp_path: Path,
+) -> None:
+    """Convert RecursionError during dtype construction or unpickling into ContractError."""
+    properties = tmp_path / "recursive.pkl"
+    properties.write_bytes(
+        b"\x80\x04\x8c\x05numpy\x8c\x05dtype\x93\x8c\x02i8" + b"\x85" * 1500 + b"\x85R."
     )
 
     with pytest.raises(ContractError):

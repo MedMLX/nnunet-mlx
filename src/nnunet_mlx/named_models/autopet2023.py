@@ -9,6 +9,15 @@ _model = MultiChannelHubModel(
     "Dataset221_AutoPETII_2023",
     (("ct", "CT"), ("pet", "PET")),
     (("tumor", "FDG-avid tumor"),),
+    asset_note=(
+        "FDG-avid tumors on co-registered CT and PET using ResEnc-L. Weights use CC BY-NC "
+        "4.0."
+    ),
+    checkpoint_label="AutoPET II 2023 FDG PET/CT",
+    channel_labels={
+        "ct": "CT (HU)",
+        "pet": "FDG PET (SUV)",
+    },
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__,
@@ -16,7 +25,7 @@ MODEL: ModelDeclaration = _model.declaration(
     summary="FDG-avid tumor segmentation on co-registered CT and SUV PET (ResEnc-L).",
     images={
         "ct": {"modality": "CT", "units": "HU"},
-        "pet": {"modality": "PET"},
+        "pet": {"modality": "PET", "tracer": "FDG", "units": "SUV"},
     },
     examples={"ct": "ct.nii.gz", "pet": "pet_suv.nii.gz"},
     peak_memory_gb=3.51,

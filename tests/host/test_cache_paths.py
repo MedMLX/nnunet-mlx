@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import json
+import os
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import cast
@@ -117,7 +118,7 @@ def test_cache_refuses_source_overlap_before_writing(
 @pytest.mark.parametrize(
     "ownership",
     ["absent", "wrong_source", "marker_link", "marker_only", "manifest_invalid", "manifest_link",
-     "manifest_schema"],
+     "other_manifest"],
 )
 def test_conversion_leaves_unowned_target_untouched(
     tmp_path: Path, ownership: str, monkeypatch: pytest.MonkeyPatch,
@@ -133,9 +134,15 @@ def test_conversion_leaves_unowned_target_untouched(
     payload.write_bytes(b"user not a conversion")
     marker = existing / ".source"
     manifest = existing / "conversion.json"
-    schema = json.dumps({"schema_version": "nnunet-mlx.conversion.v1"})
+    fields = dict.fromkeys(
+        ("engine_version", "configuration", "source_profile", "architecture", "spatial_dims",
+         "folds"),
+    )
+    conversion = json.dumps(
+        fields | {"folds": [{"fold": 0, "source_checkpoint": checkpoint.name}]}
+    )
     if ownership in ("absent", "wrong_source", "marker_link"):
-        manifest.write_text(schema, encoding="utf-8")
+        manifest.write_text(conversion, encoding="utf-8")
     if ownership == "marker_link":
         external_marker = tmp_path / "source-marker.txt"
         external_marker.write_text(str(source) + "\n", encoding="utf-8")
@@ -146,11 +153,12 @@ def test_conversion_leaves_unowned_target_untouched(
         marker.write_text(str(source) + "\n", encoding="utf-8")
     if ownership == "manifest_invalid":
         manifest.write_text("{", encoding="utf-8")
-    if ownership == "manifest_schema":
-        manifest.write_text('{"schema_version":"unrelated-or-future-schema"}', encoding="utf-8")
+    if ownership == "other_manifest":
+        # Another tool's conversion.json may share every field name.
+        manifest.write_text(json.dumps(fields), encoding="utf-8")
     if ownership == "manifest_link":
         external_manifest = tmp_path / "conversion-manifest.json"
-        external_manifest.write_text(schema, encoding="utf-8")
+        external_manifest.write_text(conversion, encoding="utf-8")
         manifest.symlink_to(external_manifest)
 
     def no_delete(_path: Path) -> None:
@@ -196,7 +204,6 @@ def test_conversion_refresh_never_loses_old_cache(
         (destination / "dataset.json").write_text(json.dumps(tiny_model_dataset), encoding="utf-8")
         st = checkpoint.stat()
         (destination / "conversion.json").write_text(json.dumps({
-            "schema_version": "nnunet-mlx.conversion.v1",
             "conversion_contract_version": upstream.CONVERSION_CONTRACT_VERSION,
             "source_plans": tiny_model_plans, "source_dataset": tiny_model_dataset,
             "engine_version": "0.10.1", "configuration": "3d_fullres",
@@ -206,6 +213,8 @@ def test_conversion_refresh_never_loses_old_cache(
                 "fold": 0, "checkpoint": "checkpoint_final",
                 "source_checkpoint": checkpoint_name,
                 "source_size_bytes": st.st_size, "source_mtime_ns": st.st_mtime_ns,
+                "source_device": st.st_dev, "source_inode": st.st_ino,
+                "source_ctime_ns": st.st_ctime_ns,
             }],
         }), encoding="utf-8")
         if refresh == "converter_error" and len(epochs) > 1:
@@ -265,3 +274,251 @@ def test_conversion_refresh_never_loses_old_cache(
     assert not list(target.parent.glob(".conversion-*"))
     assert epochs == [b"trained source", next_weights]
     assert checkpoint.read_bytes() == next_weights
+
+
+@pytest.mark.parametrize("bad_component", ["", ".", "..", "a/b", "a\\b"])
+@pytest.mark.parametrize("field", ["dataset", "trainer", "plans", "configuration"])
+def test_resolve_results_folder_rejects_traversal_and_resolves_id(
+    tmp_path: Path, field: str, bad_component: str,
+) -> None:
+    """Reject path traversal in results components while admitting valid IDs."""
+    results = tmp_path / "results"
+    model = results / "Dataset003_Liver" / "nnUNetTrainer__nnUNetPlans__3d_fullres"
+    model.mkdir(parents=True)
+    assert (
+        upstream.resolve_results_folder("3", configuration="3d_fullres", results=results) == model
+    )
+
+    kwargs = {
+        "dataset": "3",
+        "configuration": "3d_fullres",
+        "trainer": "nnUNetTrainer",
+        "plans": "nnUNetPlans",
+        "results": results,
+    }
+    kwargs[field] = bad_component
+    with pytest.raises(ContractError, match="path component"):
+        upstream.resolve_results_folder(
+            cast(str, kwargs["dataset"]),
+            configuration=cast(str, kwargs["configuration"]),
+            trainer=cast(str, kwargs["trainer"]),
+            plans=cast(str, kwargs["plans"]),
+            results=results,
+        )
+    with pytest.raises(ContractError):
+        upstream.resolve_results_folder("²", configuration="3d_fullres", results=results)
+
+
+def _write_fake_conversion(
+    destination: Path,
+    source_checkpoint: Path,
+    plans: dict[str, object],
+    dataset: dict[str, object],
+    checkpoint_name: str,
+) -> None:
+    native = destination / "fold_0" / "checkpoint_final"
+    native.mkdir(parents=True)
+    (native / "weights.safetensors").write_bytes(source_checkpoint.read_bytes())
+    (native / "state.json").write_text("{}", encoding="utf-8")
+    (destination / "plans.json").write_text(json.dumps(plans), encoding="utf-8")
+    (destination / "dataset.json").write_text(json.dumps(dataset), encoding="utf-8")
+    st = source_checkpoint.stat()
+    (destination / "conversion.json").write_text(json.dumps({
+        "conversion_contract_version": upstream.CONVERSION_CONTRACT_VERSION,
+        "source_plans": plans, "source_dataset": dataset,
+        "engine_version": "0.12.0", "configuration": "3d_fullres",
+        "source_profile": "nnunet-v2.8.1-default", "spatial_dims": 3,
+        "architecture": "dynamic_network_architectures.architectures.unet.PlainConvUNet",
+        "folds": [{
+            "fold": 0, "checkpoint": "checkpoint_final",
+            "source_checkpoint": checkpoint_name,
+            "source_size_bytes": st.st_size, "source_mtime_ns": st.st_mtime_ns,
+            "source_device": st.st_dev, "source_inode": st.st_ino,
+            "source_ctime_ns": st.st_ctime_ns,
+        }],
+    }), encoding="utf-8")
+
+
+def test_cached_conversion_disambiguates_parent_roots_and_checkpoint_switches(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tiny_model_plans: dict[str, object],
+    tiny_model_dataset: dict[str, object],
+) -> None:
+    """Keep distinct parent roots and -chk checkpoints in separate cache entries."""
+    source_a = tmp_path / "root_a" / "Dataset001" / "Trainer"
+    source_b = tmp_path / "root_b" / "Dataset001" / "Trainer"
+    for source, name in (
+        (source_a, "checkpoint_final.pth"),
+        (source_a, "checkpoint_best.pth"),
+        (source_b, "checkpoint_final.pth"),
+    ):
+        (source / "fold_0").mkdir(parents=True, exist_ok=True)
+        (source / "fold_0" / name).write_bytes(f"{source}:{name}".encode())
+        (source / "plans.json").write_text(json.dumps(tiny_model_plans), encoding="utf-8")
+        (source / "dataset.json").write_text(json.dumps(tiny_model_dataset), encoding="utf-8")
+
+    calls: list[tuple[Path, str]] = []
+
+    def fake_convert(
+        folder: Path, destination: Path, *, folds: Sequence[int | str], checkpoint_name: str,
+    ) -> None:
+        assert folds == (0,)
+        calls.append((folder, checkpoint_name))
+        _write_fake_conversion(
+            destination,
+            folder / "fold_0" / checkpoint_name,
+            tiny_model_plans,
+            tiny_model_dataset,
+            checkpoint_name,
+        )
+
+    monkeypatch.setattr(upstream, "convert_trained_model", fake_convert)
+    cache = tmp_path / "cache"
+
+    entry_a_final = upstream.cached_conversion(
+        source_a, folds=None, checkpoint_name="checkpoint_final.pth", cache=cache,
+    )
+    entry_b_final = upstream.cached_conversion(
+        source_b, folds=None, checkpoint_name="checkpoint_final.pth", cache=cache,
+    )
+    entry_a_best = upstream.cached_conversion(
+        source_a, folds=None, checkpoint_name="checkpoint_best.pth", cache=cache,
+    )
+
+    assert entry_a_final == cache / "converted" / "Dataset001" / "Trainer"
+    assert len({entry_a_final, entry_b_final, entry_a_best}) == 3
+    assert upstream.cached_conversion(
+        source_a, folds=None, checkpoint_name="checkpoint_final.pth", cache=cache,
+    ) == entry_a_final
+    assert upstream.cached_conversion(
+        source_b, folds=None, checkpoint_name="checkpoint_final.pth", cache=cache,
+    ) == entry_b_final
+    assert upstream.cached_conversion(
+        source_a, folds=None, checkpoint_name="checkpoint_best.pth", cache=cache,
+    ) == entry_a_best
+    assert len(calls) == 3
+
+
+def test_conversion_cache_detects_timestamp_preserving_checkpoint_replacement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tiny_model_plans: dict[str, object],
+    tiny_model_dataset: dict[str, object],
+) -> None:
+    """Inode/ctime stamps detect same-size, same-mtime checkpoint replacements."""
+    source = tmp_path / "source" / "Dataset001" / "Trainer"
+    chk = source / "fold_0" / "checkpoint_final.safetensors"
+    chk.parent.mkdir(parents=True)
+    chk.write_bytes(b"version-1")
+    (source / "plans.json").write_text(json.dumps(tiny_model_plans), encoding="utf-8")
+    (source / "dataset.json").write_text(json.dumps(tiny_model_dataset), encoding="utf-8")
+    calls = 0
+
+    def fake_convert(
+        folder: Path, destination: Path, *, folds: Sequence[int | str], checkpoint_name: str,
+    ) -> None:
+        nonlocal calls
+        calls += 1
+        _write_fake_conversion(
+            destination, folder / "fold_0" / checkpoint_name,
+            tiny_model_plans, tiny_model_dataset, checkpoint_name,
+        )
+
+    monkeypatch.setattr(upstream, "convert_trained_model", fake_convert)
+    cache = tmp_path / "cache"
+    target = upstream.cached_conversion(source, folds=None, checkpoint_name=chk.name, cache=cache)
+    assert calls == 1
+
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"version-2")
+    st = chk.stat()
+    os.utime(replacement, ns=(st.st_atime_ns, st.st_mtime_ns))
+    replacement.replace(chk)
+    assert (chk.stat().st_size, chk.stat().st_mtime_ns) == (st.st_size, st.st_mtime_ns)
+
+    upstream.cached_conversion(source, folds=None, checkpoint_name=chk.name, cache=cache)
+    assert calls == 2
+    saved = (target / "fold_0" / "checkpoint_final" / "weights.safetensors").read_bytes()
+    assert saved == b"version-2"
+
+
+def test_storage_filesystem_cases_and_labels_contracts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tiny_model_plans: dict[str, object],
+    tiny_model_dataset: dict[str, object],
+) -> None:
+    """Validate path component, symlink/OSError filesystem, case suffix, and label contracts."""
+    from nnunet_mlx.data.cases import discover_input_cases
+    from nnunet_mlx.data.labels import parse_dataset_label_semantics
+    from nnunet_mlx.storage.conversion import read_conversion_manifest
+    from nnunet_mlx.storage.filesystem import write_new_directory
+
+    # Dangling symlink rejected by write_new_directory, and OSError on replace -> ContractError.
+    dangling = tmp_path / "dangling"
+    dangling.symlink_to(tmp_path / "missing")
+    with pytest.raises(ContractError, match="already exists"):
+        write_new_directory(dangling, lambda d: None)
+
+    target = tmp_path / "new_dir"
+    orig_replace = Path.replace
+
+    def fail_replace(self: Path, dst: Path) -> Path:
+        if self.parent == target.parent and dst == target:
+            raise OSError(errno.EACCES, "simulated replace failure")
+        return orig_replace(self, dst)
+
+    def _write_staged(directory: Path) -> None:
+        (directory / "ok.txt").write_text("x", encoding="utf-8")
+
+    monkeypatch.setattr(Path, "replace", fail_replace)
+    with pytest.raises(ContractError, match="cannot publish target directory"):
+        write_new_directory(target, _write_staged)
+
+    # conversion.py rejects traversal checkpoint names.
+    conv_dir = tmp_path / "conv"
+    (conv_dir / "fold_0" / "checkpoint_final").mkdir(parents=True)
+    (conv_dir / "fold_0" / "checkpoint_final" / "weights.safetensors").write_bytes(b"w")
+    (conv_dir / "fold_0" / "checkpoint_final" / "state.json").write_text("{}", encoding="utf-8")
+    (conv_dir / "plans.json").write_text(json.dumps(tiny_model_plans), encoding="utf-8")
+    (conv_dir / "conversion.json").write_text(json.dumps({
+        "engine_version": "0.12.0",
+        "configuration": "3d_fullres",
+        "source_profile": "nnunet-v2.8.1-default",
+        "architecture": "dynamic_network_architectures.architectures.unet.PlainConvUNet",
+        "spatial_dims": 3,
+        "folds": [{"fold": 0, "checkpoint": ".."}],
+    }), encoding="utf-8")
+    with pytest.raises(ContractError, match="path component"):
+        read_conversion_manifest(conv_dir)
+
+    # cases.py case-insensitive suffix + ASCII digit validation.
+    cases_dir = tmp_path / "cases"
+    cases_dir.mkdir()
+    (cases_dir / "scan_0000.NII.GZ").write_bytes(b"img")
+    assert discover_input_cases(cases_dir, ".nii.gz")[0].identifier == "scan"
+    (cases_dir / "bad_000².nii.gz").write_bytes(b"img")
+    with pytest.raises(ContractError, match="four-digit channel suffix"):
+        discover_input_cases(cases_dir, ".nii.gz")
+    (cases_dir / "bad_000².nii.gz").unlink()
+    (cases_dir / "mixed_0000.Nii.Gz").write_bytes(b"img")
+    with pytest.raises(ContractError, match=r"rename 'mixed_0000\.Nii\.Gz'"):
+        discover_input_cases(cases_dir, ".nii.gz")
+
+    # labels.py joins the names of one class and rejects an invalid regions_class_order.
+    shared = parse_dataset_label_semantics({"labels": {"background": 0, "a": 1, "b": 1, "c": 2}})
+    assert shared.output_channels == 3
+    assert [(label.name, label.value) for label in shared.label_table] == [
+        ("background", 0), ("a / b", 1), ("c", 2),
+    ]
+    with pytest.raises(ContractError, match=r"1\.\.65535"):
+        parse_dataset_label_semantics({
+            "labels": {"background": 0, "r": [1, 2], "sub": 2},
+            "regions_class_order": [1, 99],
+        })
+    with pytest.raises(ContractError, match=r"1\.\.65535"):
+        parse_dataset_label_semantics({
+            "labels": {"background": 0, "r": [1, 2], "sub": 2},
+            "regions_class_order": [0, 1],
+        })

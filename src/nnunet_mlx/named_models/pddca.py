@@ -17,6 +17,9 @@ _model = HubModel(
         ("Submandibular_L", "left submandibular gland"),
         ("Submandibular_R", "right submandibular gland"),
     ),
+    asset_note="Nine head and neck radiotherapy organs at risk on CT. Weights use CC BY-NC 4.0.",
+    checkpoint_label="PDDCA head and neck OARs CT",
+    channel_label="Head and neck CT (HU)",
 )
 MODEL: ModelDeclaration = _model.declaration(
     __name__, label="nnU-Net PDDCA head and neck OARs",

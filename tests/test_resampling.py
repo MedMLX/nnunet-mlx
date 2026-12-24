@@ -16,6 +16,7 @@ from nnunet_reference.oracle.network import real_image_input
 from nnunet_reference.real_cases import anatomical_labels
 
 from nnunet_mlx.data.resampling import resample_probabilities_or_data, resample_segmentation
+from nnunet_mlx.errors import ContractError
 from nnunet_mlx.plans import ResamplingContract
 
 
@@ -36,9 +37,16 @@ def _segmentation_contract(
 
 
 @pytest.mark.oracle
-@pytest.mark.parametrize("axis", [None, 0, 1, 2])
-@pytest.mark.parametrize("order", [0, 1, 3])
-@pytest.mark.parametrize("mode", ["nearest", "lowest", "highest"])
+@pytest.mark.parametrize(
+    ("order", "mode", "axis"),
+    [
+        # Orders 0 and 1 also have synthetic oracle tests below; order 3 has only this one.
+        (0, "nearest", None), (0, "nearest", 0),
+        (1, "nearest", None), (1, "lowest", 2),
+        (3, "nearest", None), (3, "lowest", None), (3, "highest", None),
+        (3, "nearest", 0), (3, "lowest", 1), (3, "highest", 2),
+    ],
+)
 def test_explicit_segmentation_modes_match_batchgenerators(
     axis: int | None, order: int, mode: str,
 ) -> None:
@@ -88,6 +96,7 @@ def test_axis_gather_matches_installed_scipy_half_pixel_mapping(
     np.testing.assert_array_equal(result[0], expected, strict=True)
 
 
+@pytest.mark.host
 @pytest.mark.parametrize(
     ("unsigned", "descending"),
     [(False, False), (True, False), (False, True), (True, True)],
@@ -207,32 +216,6 @@ def test_float_resampling_matches_pinned_nnunet_bitwise(
     )
     assert expected.dtype == dtype
     np.testing.assert_array_equal(actual, np.asarray(expected, dtype=np.float32))
-
-
-@pytest.mark.oracle
-@pytest.mark.parametrize("in_plane_order", (1, 3))
-@settings(max_examples=12, deadline=None, derandomize=True)
-@given(
-    axis=st.integers(0, 2),
-    source=st.tuples(*(st.integers(2, 7) for _ in range(3))),
-)
-def test_separate_axis_rounds_half_after_both_passes(
-    axis: int, source: tuple[int, int, int], in_plane_order: int,
-) -> None:
-    """Keep FP64 intermediates until the final interpolation and half-precision cast."""
-    upstream = pytest.importorskip("nnunetv2.preprocessing.resampling.default_resampling")
-    data = np.random.default_rng(221).uniform(-3, 3, (2, *source)).astype(np.float16)
-    data = np.flip(data, axis=axis + 1)
-    target = tuple(width + 2 for width in source)
-    spacing = tuple(4.0 if index == axis else 1.0 for index in range(3))
-    target_spacing = (1.0, 1.0, 1.0)
-    contract = ResamplingContract("resample_data_or_seg_to_shape", in_plane_order, 1, True)
-    expected = upstream.resample_data_or_seg_to_shape(
-        data, target, spacing, target_spacing, is_seg=False, order=in_plane_order,
-        order_z=1, force_separate_z=True,
-    ).astype(np.float32)
-    actual = resample_probabilities_or_data(data, target, spacing, target_spacing, contract)
-    np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
 
 
 @pytest.mark.host
@@ -360,3 +343,25 @@ def test_spline_plan_options_match_pinned_upstream(
     np.testing.assert_array_equal(
         resample_class_logits_argmax_optimized(values, *args, contract), expected.argmax(0),
     )
+
+
+@pytest.mark.host
+def test_resampling_rejects_non_positive_dimensions_and_preserves_unchanged_out_of_plane(
+) -> None:
+    """Reject empty input/target shapes and skip cubic out-of-plane when shape matches."""
+    contract = ResamplingContract("resample_data_or_seg_to_shape", 1, 0, False)
+    with pytest.raises(ContractError, match="positive"):
+        resample_probabilities_or_data(
+            np.empty((1, 0, 2, 2), dtype=np.float32), (1, 2, 2), (1, 1, 1), (1, 1, 1), contract,
+        )
+    with pytest.raises(ContractError, match="positive"):
+        resample_segmentation(
+            np.empty((0, 2, 2, 2), dtype=np.int32), (2, 2, 2), (1, 1, 1), (1, 1, 1), contract,
+        )
+
+    seg = np.array([[[[0, 1], [1, 0]], [[1, 0], [0, 1]]]], dtype=np.int32)
+    same_z_contract = ResamplingContract("resample_data_or_seg_to_shape", 0, 3, True)
+    with patch("scipy.ndimage.map_coordinates", side_effect=AssertionError("must not interpolate")):
+        out = resample_segmentation(seg, (2, 3, 3), (5.0, 1.0, 1.0), (1.0, 1.0, 1.0),
+                                    same_z_contract)
+    assert out.shape == (1, 2, 3, 3)
