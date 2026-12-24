@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "nnunet-mlx"
-version = "0.12.1.dev0"
+version = "0.13.0"
 description = "Train and run nnU-Net models on Apple Silicon with native MLX"
 readme = "README.md"
 requires-python = ">=3.13,<3.15"
@@ -77,7 +77,7 @@ oracle = [
 
 [project.urls]
 Homepage = "https://medmlx.org"
-Documentation = "https://github.com/MedMLX/nnunet-mlx/blob/v0.12.0/README.md"
+Documentation = "https://github.com/MedMLX/nnunet-mlx/blob/v0.13.0/README.md"
 Repository = "https://github.com/MedMLX/nnunet-mlx"
 Issues = "https://github.com/MedMLX/nnunet-mlx/issues"
 Weights = "https://huggingface.co/models?author=MedMLX&search=nnunet"
