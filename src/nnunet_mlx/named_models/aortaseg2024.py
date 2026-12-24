@@ -55,7 +55,11 @@ def run(
     *, image_path: PathLike, output_dir: PathLike, weights_path: PathLike | None = None,
     overwrite: bool = False,
 ) -> RunResult:
-    """Segment 23 aortic zones and branch arteries on CTA without mirroring."""
+    """Segment 23 aortic zones and branch arteries on CTA without mirroring.
+
+    Args:
+        image_path: One 3D NIfTI CT angiogram (``.nii`` or ``.nii.gz``) in Hounsfield units.
+    """
     return _model.run(
         image_path=image_path, output_dir=output_dir, weights_path=weights_path,
         overwrite=overwrite, use_mirroring=False,
