@@ -52,7 +52,13 @@ with np.load(RECORDING, allow_pickle=False) as _saved:
 @pytest.fixture(scope="module")
 def recording() -> dict[str, NumericArray]:
     """Load the real-image recording produced by the selected upstream source."""
-    with np.load(recording_path("torch_resampling.npz"), allow_pickle=False) as saved:
+    path = recording_path("torch_resampling.npz")
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"{path} is missing. "
+            "Record it with scripts/record_torch_resampling.py (tests/README.md)"
+        )
+    with np.load(path, allow_pickle=False) as saved:
         return {name: saved[name] for name in saved.files if name != "metadata"}
 
 
