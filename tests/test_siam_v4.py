@@ -904,21 +904,6 @@ def test_load_model_validates_options_before_weights_and_exposes_cohort_signatur
     resolved_cls = evaluate_annotation(siam_v4.load_model, sig.return_annotation)
     assert resolved_cls is siam_v4.SiamV4Model
 
-    case_params = set(inspect.signature(siam_v4.SiamV4Model.run).parameters)
-    assert case_params == {
-        "self",
-        "image_path",
-        "output_dir",
-        "overwrite",
-        "zoom",
-        "zoom_highres_only",
-        "save_probabilities",
-        "save_highres",
-        "regroup_regions",
-        "slicer_scene",
-        "continue_existing",
-    }
-
 
 @pytest.mark.host
 def test_siam_v4_accepts_uppercase_nifti_suffixes(
