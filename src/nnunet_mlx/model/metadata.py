@@ -83,11 +83,19 @@ def model_input_channel_count(
 def validate_folds(values: Sequence[int | str]) -> tuple[int | str, ...]:
     """Return ``values`` as a tuple after checking they are unique non-negative ints or "all"."""
     folds = tuple(values)
-    if not folds or len(folds) != len(set(folds)):
-        raise ContractError("model folds must be non-empty and unique")
+    # Validate the IDs before hashing them. A conversion manifest holds
+    # records here, which would otherwise leak a TypeError from set().
     for fold in folds:
+        if isinstance(fold, Mapping):
+            raise ContractError(
+                "Pass fold IDs such as folds=[0] or folds=['all']. "
+                "For automatic selection, omit folds instead of passing conversion.json records."
+            )
         if not (
-            (isinstance(fold, int) and not isinstance(fold, bool) and fold >= 0) or fold == "all"
+            (isinstance(fold, int) and not isinstance(fold, bool) and fold >= 0)
+            or (isinstance(fold, str) and fold == "all")
         ):
             raise ContractError("model folds must be non-negative integers or 'all'")
+    if not folds or len(folds) != len(set(folds)):
+        raise ContractError("model folds must be non-empty and unique")
     return folds

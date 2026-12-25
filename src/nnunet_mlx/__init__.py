@@ -15,7 +15,7 @@ from nnunet_mlx.model.topology import PlainConvUNetSpec, ResidualEncoderUNetSpec
 
 if TYPE_CHECKING:
     from nnunet_mlx.medmlx import NnUNetModel, load_model, run
-    from nnunet_mlx.model.folder import ModelBundle, load_model_bundle
+    from nnunet_mlx.model.folder import ModelBundle, auto_detect_folds, load_model_bundle
     from nnunet_mlx.prediction.nifti import NiftiPrediction
     from nnunet_mlx.prediction.pipeline import ModelFolderPredictor
     from nnunet_mlx.storage.conversion import read_conversion_manifest
@@ -35,6 +35,7 @@ __all__ = [
     "PreparedDataset",
     "ResidualEncoderUNetSpec",
     "TrainingOverrides",
+    "auto_detect_folds",
     "convert_trained_model",
     "load_model",
     "load_model_bundle",
@@ -49,6 +50,7 @@ __all__ = [
 # installed distribution metadata, so pyproject.toml is its only source.
 _DEFERRED_EXPORTS = {
     "ModelBundle": "nnunet_mlx.model.folder",
+    "auto_detect_folds": "nnunet_mlx.model.folder",
     "ModelFolderPredictor": "nnunet_mlx.prediction.pipeline",
     "NiftiPrediction": "nnunet_mlx.prediction.nifti",
     "NnUNetModel": "nnunet_mlx.medmlx",

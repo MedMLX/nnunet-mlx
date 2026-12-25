@@ -6,6 +6,32 @@ shows the common workflows.
 
 ## Model folder arguments
 
+For a converted single-channel CT model, point `weights_path` at the folder
+containing `plans.json` and `dataset.json`. Omit `folds` to use all numeric folds
+with the requested checkpoint, falling back to `fold_all` only when no
+numeric fold has it.
+
+```python
+import nnunet_mlx
+
+result = nnunet_mlx.run(
+    weights_path="mlx-model", image_paths=["ct.nii.gz"], output_dir="out"
+)
+print(result["outputs"]["mask"])
+```
+
+The `folds` entries in `conversion.json` are records. To select one fold,
+pass its ID, for example `folds=[0]` or `folds=["all"]` for `fold_all`.
+
+To inspect the selection, run `uv pip install -e .` from the root of the
+`nnunet-mlx` development checkout in an active virtual environment.
+`nnunet_mlx.auto_detect_folds("mlx-model")` returns the IDs without
+reading the weights. It raises `nnunet_mlx.ContractError` if no checkpoint
+matches or a selected fold contains both formats.
+
+When using `run`, catch `AssetNotReadyError` for missing checkpoints and
+`InvalidInputError` for malformed fold IDs. Both are in `medmlx_core.errors`.
+
 `nnunet_mlx.run` and `nnunet_mlx.load_model` take these arguments.
 
 | Argument | Default | Meaning |

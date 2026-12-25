@@ -1269,6 +1269,38 @@ def test_siam_rejects_source_fp32_and_bad_nifti_inputs(
 
 
 @pytest.mark.host
+def test_public_fold_selection_for_converted_models(tmp_path: Path) -> None:
+    """Inspect checkpoints without loading weights and reject raw conversion records."""
+    from nnunet_mlx import ContractError, auto_detect_folds, run
+
+    folder = tmp_path / "converted"
+    with pytest.raises(ContractError, match="no fold contains"):
+        auto_detect_folds(folder)
+    (folder / "fold_all" / "checkpoint_final").mkdir(parents=True)
+    assert auto_detect_folds(folder) == ("all",)
+    (folder / "fold_all" / "checkpoint_final.safetensors").touch()
+    with pytest.raises(ContractError, match="fold_all contains both"):
+        auto_detect_folds(folder)
+    for number in (10, 2):
+        (folder / f"fold_{number}" / "checkpoint_final").mkdir(parents=True)
+    (folder / "fold_1" / "checkpoint_best").mkdir(parents=True)
+    assert auto_detect_folds(folder) == (2, 10)
+    assert auto_detect_folds(folder, checkpoint_name="checkpoint_best") == (1,)
+    (folder / "fold_2" / "checkpoint_final.safetensors").touch()
+    with pytest.raises(ContractError, match="fold_2 contains both"):
+        auto_detect_folds(folder)
+
+    image = tmp_path / "input.nii.gz"
+    image.touch()
+    records = [{"fold": 2, "checkpoint": "checkpoint_final"}]
+    with pytest.raises(InvalidInputError, match="omit folds"):
+        run(
+            weights_path=folder, image_paths=[image], output_dir=tmp_path / "result",
+            folds=cast(Sequence[int | str], records),
+        )
+
+
+@pytest.mark.host
 def test_medmlx_validates_checkpoint_name_and_file_ending_before_loading(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

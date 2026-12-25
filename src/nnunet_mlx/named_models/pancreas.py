@@ -20,8 +20,9 @@ SOURCE = CheckpointSource(
     source_url="https://zenodo.org/records/17212158",
     input_channels=("CT (HU)",),
     asset_hint=(
-        "Optional local folder: 3d_fullres_bs4 inference-staged plans; retain "
-        "background/pancreas/cancer labels. Upstream fold_all needs inference staging."
+        "Omit weights_path to download the named pancreas model automatically; a local "
+        "3d_fullres_bs4 folder with the inference-staged fold_all can override it. Labels: "
+        "pancreas (1) and cancer (2)."
     ),
 )
 

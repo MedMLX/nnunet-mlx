@@ -395,39 +395,45 @@ def detect_configuration(
     return _string(init_args.get("configuration"), name="configuration")
 
 
-def auto_detect_folds(model_folder: str | Path, *, checkpoint_name: str) -> tuple[int | str, ...]:
-    """Return sorted numeric folds with ``checkpoint_name``, or ``("all",)`` if only fold_all."""
+def _has_fold_checkpoint(fold_dir: Path, checkpoint_name: str) -> bool:
+    """Check the native directory and v1 file layouts without loading a checkpoint."""
+    mlx_dir = fold_dir / checkpoint_name
+    radnn_file = fold_dir / f"{checkpoint_name}{RADNN_CHECKPOINT_SUFFIX}"
+    has_mlx = mlx_dir.is_dir()
+    has_radnn = radnn_file.is_file() or (
+        mlx_dir.is_file() and mlx_dir.suffix.lower() == RADNN_CHECKPOINT_SUFFIX
+    )
+    if has_mlx and has_radnn:
+        raise ContractError(
+            f"{fold_dir.name} contains both {checkpoint_name}/ and {radnn_file.name}; "
+            "keep only one"
+        )
+    return has_mlx or has_radnn
+
+
+def auto_detect_folds(
+    model_folder: str | Path, *, checkpoint_name: str = "checkpoint_final",
+) -> tuple[int | str, ...]:
+    """List the folds selected by default for a native model folder.
+
+    Returns sorted numeric IDs, or ``("all",)`` only when no numeric fold
+    contains the requested checkpoint. This checks paths without reading
+    weights. Loading the model validates the checkpoint contents.
+    """
     _validate_checkpoint_name(checkpoint_name)
     folder = Path(model_folder)
     numeric: list[int] = []
-    has_all = False
     for candidate in folder.glob("fold_*"):
         if not candidate.is_dir():
             continue
         suffix = candidate.name.removeprefix("fold_")
         is_numeric = suffix.isascii() and suffix.isdecimal() and str(int(suffix)) == suffix
-        if not is_numeric and suffix != "all":
-            continue
-        mlx_dir = candidate / checkpoint_name
-        radnn_file = candidate / f"{checkpoint_name}{RADNN_CHECKPOINT_SUFFIX}"
-        has_mlx = mlx_dir.is_dir()
-        has_radnn = radnn_file.is_file() or (
-            mlx_dir.is_file() and mlx_dir.suffix.lower() == RADNN_CHECKPOINT_SUFFIX
-        )
-        if has_mlx and has_radnn:
-            raise ContractError(
-                f"{candidate.name} contains both {checkpoint_name}/ and {radnn_file.name}; "
-                "keep only one"
-            )
-        if not (has_mlx or has_radnn):
-            continue
-        if is_numeric:
+        if is_numeric and _has_fold_checkpoint(candidate, checkpoint_name):
             numeric.append(int(suffix))
-        else:
-            has_all = True
     if numeric:
         return tuple(sorted(numeric))
-    if has_all:
+    # An unused fold_all may be a separate conversion with a different layout.
+    if _has_fold_checkpoint(folder / "fold_all", checkpoint_name):
         return ("all",)
     raise ContractError(f"no fold contains checkpoint {checkpoint_name!r}")
 

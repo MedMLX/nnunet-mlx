@@ -24,8 +24,9 @@ SOURCE = CheckpointSource(
     source_url="https://github.com/hhaentze/MRSegmentator/releases/tag/v1.2.0",
     input_channels=("MR",),
     asset_hint=(
-        "Optional local 1.2 base folder with 3d_fullres_bs8 plans. The named adapter "
-        "selects mrsegmentator-1.2-base, source-fp32 and no mirroring. Verify weight terms."
+        "Required: pass weights_path to a local MRSegmentator 1.2 base folder with "
+        "3d_fullres_bs8 plans; there is no automatic download. The named adapter selects "
+        "source-fp32 and no mirroring. Verify weight terms."
     ),
 )
 

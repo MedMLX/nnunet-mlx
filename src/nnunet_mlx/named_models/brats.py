@@ -27,8 +27,9 @@ SOURCE = CheckpointSource(
         {"t1": "T1", "t1ce": "T1ce", "t2": "T2", "flair": "FLAIR"}[key] for key in CHANNELS
     ),
     asset_hint=(
-        "Optional local folder: 3d_fullres plans and the released BAMF labels, plus four "
-        "co-registered NIfTI inputs."
+        "Omit weights_path to download the named BraTS model automatically; a local "
+        "3d_fullres folder can override it. Supply four co-registered NIfTI inputs as t1, "
+        "t1ce, t2 and flair; outputs keep the released BAMF labels."
     ),
 )
 
