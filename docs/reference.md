@@ -23,11 +23,10 @@ print(result["outputs"]["mask"])
 The `folds` entries in `conversion.json` are records. To select one fold,
 pass its ID, for example `folds=[0]` or `folds=["all"]` for `fold_all`.
 
-To inspect the selection, run `uv pip install -e .` from the root of the
-`nnunet-mlx` development checkout in an active virtual environment.
-`nnunet_mlx.auto_detect_folds("mlx-model")` returns the IDs without
-reading the weights. It raises `nnunet_mlx.ContractError` if no checkpoint
-matches or a selected fold contains both formats.
+To inspect the selection, call `nnunet_mlx.auto_detect_folds("mlx-model")`.
+It returns the IDs without reading the weights, and raises
+`nnunet_mlx.ContractError` if no checkpoint matches or a selected fold
+contains both formats.
 
 When using `run`, catch `AssetNotReadyError` for missing checkpoints and
 `InvalidInputError` for malformed fold IDs. Both are in `medmlx_core.errors`.
