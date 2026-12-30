@@ -42,7 +42,7 @@ class LayerRuntime(NeuralRuntime, Protocol):
     AvgPool2d: type[AvgPool2d]
     AvgPool3d: type[AvgPool3d]
 
-MLX_VERSION_SPEC = ">=0.32.5,<0.33"
+MLX_VERSION_SPEC = ">=0.32.5,<0.34"
 _MLX_VERSIONS = SpecifierSet(MLX_VERSION_SPEC, prereleases=False)
 
 

@@ -1147,16 +1147,16 @@ def test_folder_runner_and_cohort_handle_single_and_multichannel_inputs(
     ("installed", "accepted"),
     [
         ("0.32.5", True),
-        ("0.32.6", True),
+        ("0.33.0", True),
         ("0.32.4", False),
-        ("0.33.0", False),
-        ("0.32.6rc1", False),
+        ("0.34.0", False),
+        ("0.33.0rc1", False),
     ],
 )
 def test_readiness_enforces_the_supported_mlx_range(
     monkeypatch: pytest.MonkeyPatch, installed: str, accepted: bool,
 ) -> None:
-    """Accept >=0.32.5,<0.33 and tell the user which release to install otherwise."""
+    """Accept >=0.32.5,<0.34 and tell the user which release to install otherwise."""
 
     def fake_version(_name: str) -> str:
         return installed
@@ -1170,14 +1170,14 @@ def test_readiness_enforces_the_supported_mlx_range(
         assert status["setup_hint"] is None
     else:
         assert isinstance(status["reason"], str)
-        assert ">=0.32.5,<0.33" in status["reason"]
+        assert ">=0.32.5,<0.34" in status["reason"]
         assert installed in status["reason"]
         assert isinstance(status["setup_hint"], str)
-        assert "mlx>=0.32.5,<0.33" in status["setup_hint"]
+        assert "mlx>=0.32.5,<0.34" in status["setup_hint"]
 
 
 @pytest.mark.metal
-@pytest.mark.parametrize("installed", ["0.33.0", None], ids=["out-of-range", "missing"])
+@pytest.mark.parametrize("installed", ["0.34.0", None], ids=["out-of-range", "missing"])
 def test_import_mlx_rejects_an_unsupported_installation(installed: str | None) -> None:
     """A fresh interpreter names the supported range before running any model."""
     outcome = (
@@ -1195,7 +1195,7 @@ def test_import_mlx_rejects_an_unsupported_installation(installed: str | None) -
     )
     assert completed.returncode != 0
     assert "ContractError" in completed.stderr
-    assert ">=0.32.5,<0.33" in completed.stderr
+    assert ">=0.32.5,<0.34" in completed.stderr
 
 
 @pytest.mark.host
@@ -1210,7 +1210,7 @@ def test_readiness_reports_missing_mlx(monkeypatch: pytest.MonkeyPatch) -> None:
     assert status["ready"] is False
     assert isinstance(status["reason"], str)
     assert "none" in status["reason"]
-    assert ">=0.32.5,<0.33" in status["reason"]
+    assert ">=0.32.5,<0.34" in status["reason"]
 
 
 @pytest.mark.host

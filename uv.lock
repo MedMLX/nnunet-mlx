@@ -721,7 +721,7 @@ requires-dist = [
     { name = "hypothesis", marker = "extra == 'dev'", specifier = ">=6,<7" },
     { name = "imagecodecs", specifier = ">=2025" },
     { name = "medmlx-core", specifier = ">=0.3.10,<0.4" },
-    { name = "mlx", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'", specifier = ">=0.32.5,<0.33" },
+    { name = "mlx", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'", specifier = ">=0.32.5,<0.34" },
     { name = "nibabel", specifier = ">=5.3,<6" },
     { name = "nnunetv2", marker = "extra == 'oracle'", specifier = "==2.8.1" },
     { name = "numpy", specifier = ">=2.0,<3" },
