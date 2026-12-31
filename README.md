@@ -46,13 +46,17 @@ Train and run nnU-Net models for 3D medical image segmentation.
 
 ## Install
 
+Use Python 3.13 or 3.14 on an Apple Silicon Mac with Metal. In a fresh project folder,
+create a virtual environment with [uv](https://docs.astral.sh/uv/getting-started/installation/).
+
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
 uv pip install "nnunet-mlx>=0.13.1"
 ```
 
-The package includes the DKFZ Hub models and SIAM v4.
+The package includes the DKFZ Hub models and SIAM v4. To use the 0.14 code
+from this checkout, run `uv pip install -e .` in the active environment.
 
 ## Run
 
@@ -289,19 +293,29 @@ not a public issue.
 
 ## Use with MedMLX
 
+Follow the [MedMLX MCP setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run the named models from an MCP client.
+Published weights download on first use; MRSegmentator needs a local `weights_path`.
+
+For the CLI and MCP server, install the `segment` group in an isolated tool
+environment. Skip the install if you already have `medmlx[all,mcp]`.
+
+```sh
+uv tool install --python 3.13 "medmlx[segment,mcp]>=0.17.0"
+medmlx doctor nnunet-liver
+medmlx describe nnunet-liver
+```
+
+Inspect the liver and tumor labels in `outputs/cli-liver/mask.nii.gz` on the source CT.
+
+```sh
+medmlx run nnunet-liver image_path=ct.nii.gz output_dir=outputs/cli-liver
+```
+
 Find a model by the structure you need and run it on one scan.
 
 ```sh
 medmlx models --output-label "portal vein"
 medmlx run nnunet-veela image_path=portal_venous.nii.gz output_dir=veins
-```
-
-Follow the [MedMLX MCP setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run the named models from an MCP client.
-Published weights download on first use; MRSegmentator needs a local `weights_path`.
-
-```sh
-uv tool install --python 3.13 "medmlx[all,mcp]"
-medmlx describe nnunet-liver
 ```
 
 ## License

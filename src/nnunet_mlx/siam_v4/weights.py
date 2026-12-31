@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import stat
 from collections.abc import Callable
 from importlib import import_module
 from pathlib import Path
@@ -75,22 +76,33 @@ def _download_error_types() -> tuple[type[BaseException], ...]:
     return tuple(errors)
 
 
+def _present(path: Path) -> bool:
+    """A zero-byte checkpoint or JSON file cannot be used by the loader."""
+    try:
+        info = path.stat()
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_size > 0
+
+
 def missing_plan_files(root: Path, plan: ModelPlan) -> list[str]:
     """Return any files required by ``plan`` that are missing under ``root``."""
     return [
         rel_path
         for rel_path in plan.required_repo_files()
-        if rel_path != HF_CONFIG_FILE and not (root / rel_path).is_file()
+        if rel_path != HF_CONFIG_FILE and not _present(root / rel_path)
     ]
 
 
-def _recorded_commit(root: Path, rel_path: str) -> str | None:
+def _recorded_commit(root: Path, rel_path: str, marker: str | None = None) -> str | None:
     """Read the commit that ``hf_hub_download`` recorded beside one downloaded file."""
     metadata = root / ".cache/huggingface/download" / f"{rel_path}.metadata"
     try:
         with metadata.open(encoding="utf-8") as stream:
             return stream.readline().strip() or None
-    except (FileNotFoundError, UnicodeDecodeError):
+    except FileNotFoundError:
+        return marker
+    except (OSError, UnicodeError):
         return None
 
 
@@ -105,8 +117,7 @@ def _outdated_plan_files(root: Path, plan: ModelPlan, revision: str) -> list[str
     return [
         rel_path
         for rel_path in plan.required_repo_files()
-        if not (root / rel_path).is_file()
-        or (_recorded_commit(root, rel_path) or marker) != revision
+        if not _present(root / rel_path) or _recorded_commit(root, rel_path, marker) != revision
     ]
 
 
@@ -235,6 +246,14 @@ def ensure_plan_weights(
                 reason="download failed",
                 hint="Check network access and retry to resume, or pass local weights_path.",
             ) from error
+        # On a failed metadata request the Hub can return an older local file.
+        # A pre-existing folder marker cannot confirm a new transfer.
+        if rel_path != HF_CONFIG_FILE and _recorded_commit(root, rel_path) != revision:
+            raise AssetNotReadyError(
+                f"SIAM v4 did not receive {rel_path} at revision {revision}.",
+                reason="unverified download",
+                hint="Check network access and retry, or pass a local weights_path.",
+            )
 
     still_missing = missing_plan_files(root, plan)
     if still_missing:

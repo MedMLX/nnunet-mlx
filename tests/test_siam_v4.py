@@ -466,6 +466,46 @@ def test_selective_downloads_and_offline_rerun(
 
 
 @pytest.mark.host
+def test_stale_checkpoint_returned_by_hub_is_not_a_successful_download(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed Hub metadata request may silently return the existing local file."""
+    from huggingface_hub import constants
+
+    monkeypatch.setenv("MEDMLX_ASSET_CACHE", str(tmp_path))
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    # Simulate an unreachable server at the Hub client boundary, after SIAM's preflight.
+    monkeypatch.setattr(constants, "HF_HUB_OFFLINE", True)
+    root = default_cache_root()
+    plan = resolve_model_plan(lowres=True, regions="none", nb_fold=1)
+    for name in plan.required_repo_files():
+        revision = "0" * 40 if name.endswith(".safetensors") else HF_REVISION
+        _stub_download(name, revision=revision, local_dir=root)
+    (root / ".medmlx-revision").write_text(HF_REVISION)
+    with pytest.raises(AssetNotReadyError, match=r"checkpoint_final\.safetensors"):
+        ensure_plan_weights(plan)
+
+
+@pytest.mark.host
+def test_siam_empty_checkpoint_is_missing_for_local_and_managed_weights(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MEDMLX_ASSET_CACHE", str(tmp_path))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    root = default_cache_root()
+    plan = resolve_model_plan(lowres=True, regions="none", nb_fold=1)
+    for name in plan.required_repo_files():
+        _stub_download(name, revision=HF_REVISION, local_dir=root)
+    checkpoint = f"{TISSUE_LOWRES.rel_dir}/fold_0/checkpoint_final.safetensors"
+    (root / checkpoint).write_bytes(b"")
+    for path in (None, root):
+        arguments = {"lowres": True, "regions": "none", "nb_fold": 1, "weights_path": path}
+        assert siam_v4.missing_cached_files(arguments=arguments) == (checkpoint,)
+        with pytest.raises(AssetNotReadyError, match=r"checkpoint_final\.safetensors"):
+            ensure_plan_weights(plan, weights_path=path)
+
+
+@pytest.mark.host
 def test_slicer_scene_writes_valid_mrml_ctbl_groups_and_open_script(tmp_path: Path) -> None:
     """Export valid MRML scenes, dereferenced scene images, stale-scene cleanup, and scripts."""
     affine = np.eye(4, dtype=np.float64)
@@ -935,6 +975,7 @@ def test_siam_v4_accepts_uppercase_nifti_suffixes(
     def stop_at_weights(*_args: object, **_kwargs: object) -> tuple[Path, str | None]:
         raise AssetNotReadyError("sentinel-weights")
 
+    monkeypatch.setattr("nnunet_mlx.runtime.runtime_info", lambda: SimpleNamespace(backend="metal"))
     monkeypatch.setattr("nnunet_mlx.siam_v4.weights.ensure_plan_weights", stop_at_weights)
 
     for suffix in (".NII", ".NII.GZ"):
@@ -1838,12 +1879,13 @@ def test_missing_cached_files_inspects_plan_and_pinned_revision_without_hub_or_m
     # Mismatched download commit is reported missing even with a matching folder revision marker.
     ckpt = f"{TISSUE_LOWRES.rel_dir}/fold_0/checkpoint_final.safetensors"
     records = root / ".cache/huggingface/download"
-    (records / f"{ckpt}.metadata").write_text("0" * 40 + "\netag\n0\n", encoding="utf-8")
     marker = root / ".medmlx-revision"
     marker.write_text(HF_REVISION + "\n", encoding="utf-8")
-    assert siam_v4.missing_cached_files(
-        arguments={"lowres": True, "regions": "none", "nb_fold": 1}
-    ) == (ckpt,)
+    for record in (b"0" * 40 + b"\netag\n0\n", b"", b"\xff"):
+        (records / f"{ckpt}.metadata").write_bytes(record)
+        assert siam_v4.missing_cached_files(
+            arguments={"lowres": True, "regions": "none", "nb_fold": 1}
+        ) == (ckpt,)
 
     # Without per-file download records, the folder marker must match pinned_revision().
     for record in records.rglob("*.metadata"):
