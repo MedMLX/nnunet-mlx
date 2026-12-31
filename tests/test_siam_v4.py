@@ -31,6 +31,7 @@ from nnunet_mlx.siam_v4.catalog import (
 )
 from nnunet_mlx.siam_v4.engine import (
     BG_LOGIT,
+    StageResult,
     load_stage,
     run_model_stage,
     run_pipeline,
@@ -1458,7 +1459,41 @@ def test_engine_device_restore_fallback_staged_highres_preflight_and_cleanup(
     assert stage_hr.is_file()
     assert not stale_proba.exists()
 
-    # 4. run_pipeline preflights cascade destinations before reading inputs or weights.
+    # 4. A run that finds its outputs already published keeps the other run's receipt.
+    raced_seg = tmp_path / "raced" / "r1_siamV04_res1mm_case.nii.gz"
+
+    def run_raced(name: str, *, continue_existing: bool = False) -> StageResult:
+        return run_model_stage(
+            weights_root=tmp_path / "weights",
+            spec=TISSUE_LOWRES,
+            folds=(0,),
+            data_czyx=vol[np.newaxis, ...],
+            geom=geom,
+            input_spacing_zyx=(1.0, 1.0, 1.0),
+            output_seg_path=raced_seg,
+            input_files=(img_path,),
+            receipt_identity={"run": name},
+            continue_existing=continue_existing,
+        )
+
+    def infer(*_args: object, **_kwargs: object) -> tuple[RestoredPrediction, float]:
+        return ones_restore(), 0.0
+
+    def finish_other_run_first(
+        *_args: object, **_kwargs: object
+    ) -> tuple[RestoredPrediction, float]:
+        monkeypatch.setattr("nnunet_mlx.siam_v4.engine._infer_stage_prediction", infer)
+        run_raced("first")
+        return infer()
+
+    monkeypatch.setattr(
+        "nnunet_mlx.siam_v4.engine._infer_stage_prediction", finish_other_run_first
+    )
+    with pytest.raises(ContractError, match="without overwrite"):
+        run_raced("second")
+    assert run_raced("first", continue_existing=True).metrics.cached
+
+    # 5. run_pipeline preflights cascade destinations before reading inputs or weights.
     preflight_dir = tmp_path / "preflight"
     first_stage = preflight_dir / "first_stage_pred"
     first_stage.mkdir(parents=True)

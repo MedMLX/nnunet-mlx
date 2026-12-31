@@ -281,6 +281,26 @@ def test_residual_shortcut_requires_matching_window_grid(
 
 
 @pytest.mark.metal
+def test_tile_check_follows_each_networks_downsampling(
+    tiny_spec: PlainConvUNetSpec, tiny_residual_spec: ResidualEncoderUNetSpec,
+) -> None:
+    """Strided convolutions round odd sizes up; residual shortcuts pool and round down."""
+    from nnunet_mlx.model.network import PlainConvUNet, ResidualEncoderUNet
+
+    mx, _ = import_mlx()
+    plain = PlainConvUNet(replace(tiny_spec, strides=((2, 2, 2), (2, 2, 2))))
+    residual = ResidualEncoderUNet(replace(tiny_residual_spec, strides=((2, 2, 2),) * 3))
+    for size in (15, 16):  # 15 -> 8 -> 4, and the decoder returns to 8.
+        assert plain(mx.zeros((1, size, 16, 16, 1))).shape == (1, 8, 8, 8, 3)
+    for size in (14, 17):  # 7 and 9 have no matching upsampled size.
+        with pytest.raises(ContractError, match="divisible"):
+            plain(mx.zeros((1, size, 16, 16, 1)))
+    assert residual(mx.zeros((1, 16, 16, 16, 1))).shape == (1, 8, 8, 8, 3)
+    with pytest.raises(ContractError, match="divisible"):
+        residual(mx.zeros((1, 15, 16, 16, 1)))
+
+
+@pytest.mark.metal
 @pytest.mark.parametrize("shape", [(8, 12, 16), (16, 16, 16)])
 def test_eval_residual_decoder_releases_consumed_skip_storage(
     tiny_residual_spec: ResidualEncoderUNetSpec,

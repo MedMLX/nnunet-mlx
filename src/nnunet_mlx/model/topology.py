@@ -429,11 +429,20 @@ def _validate_topology(
 
 
 def validate_tile(spec: PlainConvUNetSpec | ResidualEncoderUNetSpec, patch: SpatialShape) -> None:
-    """Require each upsampled feature map to align with its encoder skip."""
-    multiples = tuple(prod(axis) for axis in zip(*spec.strides, strict=True))
-    if len(patch) != len(multiples) or any(
-        size < 1 or size % multiple for size, multiple in zip(patch, multiples, strict=True)
+    """Require each upsampled feature map to align with its encoder skip.
+
+    A strided convolution rounds an odd size up. The first stage has no skip above
+    it, so a plain network only needs its output to divide by the later strides.
+    Residual shortcuts pool and round down, so they also need the first stride to divide.
+    """
+    axes = tuple(zip(*spec.strides, strict=True))
+    residual = isinstance(spec, ResidualEncoderUNetSpec)
+    if len(patch) != len(axes) or any(
+        size < 1 or -(-size // first) % prod(later) or (residual and size % first)
+        for size, (first, *later) in zip(patch, axes, strict=True)
     ):
+        multiples = tuple(prod(axis) for axis in axes)
         raise ContractError(
-            f"patch_size {patch} must be positive and divisible by network strides {multiples}"
+            f"patch_size {patch} does not align with the network strides; "
+            f"use positive sizes divisible by {multiples}"
         )

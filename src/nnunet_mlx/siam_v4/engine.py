@@ -645,8 +645,10 @@ def run_model_stage(
                 written_outputs.append(highres_written)
 
             replace_outputs = overwrite or continue_existing
-            # Invalidate any prior receipt before mutating outputs on disk.
-            completion_receipt_path(output_prefix).unlink(missing_ok=True)
+            if replace_outputs:
+                # Invalidate any prior receipt before mutating outputs on disk. Otherwise
+                # a receipt here belongs to another run that finished first.
+                completion_receipt_path(output_prefix).unlink(missing_ok=True)
             publish_files(staged_pairs, overwrite=replace_outputs, name="SIAM v4 output")
             if replace_outputs:
                 for stale in stale_optional_paths:
