@@ -167,8 +167,11 @@ auto sample = [&](uint row, uint offset, uint k) -> float {
 };
 // Each eight-product fragment advances 8/CB taps without changing the channel
 // within its block when CB divides 8. The small table covers all taps with at least 64 threads.
-threadgroup uint delta_table[CACHE_OFFSETS ? KT : 1];
-threadgroup ushort next_table[CACHE_OFFSETS ? KT : 1];
+// Keep both tables aligned under Metal shader validation. Odd lengths can
+// otherwise corrupt the tap offsets, as in medmlx-core's precision kernel.
+constexpr int TABLE_SIZE = CACHE_OFFSETS ? (KT + 15) / 16 * 16 : 16;
+threadgroup uint delta_table[TABLE_SIZE];
+threadgroup ushort next_table[TABLE_SIZE];
 if constexpr (CACHE_OFFSETS) {
     uint t = thread_position_in_threadgroup.x;
     constexpr uint TAPS_PER_CHUNK = 8 / CB;
