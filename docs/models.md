@@ -163,9 +163,12 @@ separately from `siam` v0.3, leaving v0.3 weights and defaults unchanged.
 ## Named model runners
 
 Each model provides its own `run` and `load_model` functions. The import column is
-relative to `nnunet_mlx.named_models`: `liver` is a module, and `dkfz.hepaticvessel`
-is an entry in the `dkfz` table
-(`from nnunet_mlx.named_models.dkfz import hepaticvessel`).
+relative to `nnunet_mlx.named_models`. For example, `liver` is a module and
+`dkfz.hepaticvessel` is an entry in the `dkfz` table.
+
+For DKFZ models, replace imports such as `from nnunet_mlx.named_models.kits2023 import run`
+with `from nnunet_mlx.named_models.dkfz import kits2023`. Call `kits2023.run(...)`
+or `kits2023.load_model(...)`. MedMLX model IDs are unchanged.
 
 | MedMLX model | Import | Inputs | Weights |
 | --- | --- | --- | --- |
