@@ -33,13 +33,11 @@ def resample_class_logits_argmax_parallel(
     current_spacing: Sequence[float],
     new_spacing: Sequence[float],
     contract: ResamplingContract,
-    *,
-    automatic: bool = False,
 ) -> npt.NDArray[np.uint16]:
     """Restore finite CXYZ logits to the first-maximum uint16 labels on the target grid.
 
     Nearest separate-axis spline plans restore each selected source plane once.
-    With ``automatic``, this path also requires enough classes and in-plane work.
+    This path requires enough classes and in-plane work to amortize scheduling.
     Other plans resample one full class at a time into an ordered maximum.
     """
 
@@ -62,13 +60,13 @@ def resample_class_logits_argmax_parallel(
     if (
         contract.function_name == "resample_data_or_seg_to_shape"
         and contract.order_z == 0 and values.shape[1:] != target_shape
-        and (not automatic or values.shape[0] >= _MINIMUM_PARALLEL_CLASSES)
+        and values.shape[0] >= _MINIMUM_PARALLEL_CLASSES
     ):
         axis = plan_separate_axis(current_spacing, new_spacing, contract)
         if axis is not None:
             in_plane_voxels = prod(target_shape[:axis] + target_shape[axis + 1 :])
             work = values.shape[0] * values.shape[axis + 1] * in_plane_voxels
-            if not automatic or work >= _MINIMUM_PARALLEL_WORK:
+            if work >= _MINIMUM_PARALLEL_WORK:
                 return separate_plane_argmax(values, target_shape, axis, order=contract.order)
     return _ordered_argmax(
         resample_probabilities_or_data(

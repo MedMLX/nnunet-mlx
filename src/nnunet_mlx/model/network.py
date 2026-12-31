@@ -1,4 +1,4 @@
-"""Lazy MLX facade for nnU-Net v2 2-D/3-D network classes and caches.
+"""Lazy MLX facade for nnU-Net v2 2-D/3-D network classes.
 
 Host-only imports of ``nnunet_mlx.model.network`` avoid loading MLX until a
 network layer or runtime symbol is resolved.
@@ -8,9 +8,6 @@ from __future__ import annotations
 
 from importlib import import_module
 from typing import TYPE_CHECKING
-
-from medmlx_core.nax_conv import PackedWeightCache
-from medmlx_core.nax_dual_conv import nax_skip_and_downsample as nax_skip_and_downsample
 
 if TYPE_CHECKING:
     from nnunet_mlx.model._network_impl import (
@@ -68,49 +65,11 @@ if TYPE_CHECKING:
         nonoverlapping_conv_transpose as nonoverlapping_conv_transpose,
     )
 
-_SETTLE_BYTES = 512 << 20
-_RESIDUAL_BLOCK_BYTES = 192 << 20
-_PLAIN_SETTLE_BYTES = 128 << 20
-_PACKED_WEIGHT_CACHE = PackedWeightCache()
-
-
-def packed_weight_cache() -> PackedWeightCache:
-    """Return the shared packed weight cache (respecting test monkeypatches)."""
-    return _PACKED_WEIGHT_CACHE
-
-
-def settle_bytes_threshold() -> int:
-    """Return the byte threshold at which residual decoder stages materialize."""
-    return _SETTLE_BYTES
-
-
-def residual_block_bytes_threshold() -> int:
-    """Return the byte threshold for native residual block settling."""
-    return _RESIDUAL_BLOCK_BYTES
-
-
-def plain_settle_bytes_threshold() -> int:
-    """Return the byte threshold for plain U-Net encoder/decoder settling."""
-    return _PLAIN_SETTLE_BYTES
-
-
-_FACADE_GLOBALS = frozenset(
-    {
-        "_SETTLE_BYTES",
-        "_RESIDUAL_BLOCK_BYTES",
-        "_PLAIN_SETTLE_BYTES",
-        "_PACKED_WEIGHT_CACHE",
-        "nax_skip_and_downsample",
-    }
-)
-
-
 def __getattr__(name: str) -> object:
     """Resolve MLX network definitions lazily on first runtime access."""
     impl = import_module("nnunet_mlx.model._network_impl")
     if not hasattr(impl, name):
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     value: object = getattr(impl, name)
-    if name not in _FACADE_GLOBALS:
-        globals()[name] = value
+    globals()[name] = value
     return value

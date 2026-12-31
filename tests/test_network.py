@@ -66,7 +66,7 @@ def test_decoder_head_matches_separate_feature_projection(
     from medmlx_core.nax_conv import nax_available
     from medmlx_core.runtime import tf32_active
 
-    from nnunet_mlx.model import network
+    from nnunet_mlx.model import _network_impl as network
     from nnunet_mlx.model.network import PlainConvUNet
 
     mx, nn = import_mlx()
@@ -420,7 +420,7 @@ def test_settled_residual_inference_matches_lazy_bitwise(
     fast-fp16, a ``final_upsample`` override, and both crop and pad in
     ``_match_spatial``.
     """
-    from nnunet_mlx.model import network
+    from nnunet_mlx.model import _network_impl as network
 
     mx, _ = import_mlx()
     mx.random.seed(911)
@@ -474,7 +474,7 @@ def test_residual_register_activation_matches_materialized_shortcut(
     from medmlx_core.nax_conv import PackedWeightCache, nax_available
     from medmlx_core.runtime import apple_gpu_generation, tf32_active
 
-    from nnunet_mlx.model import network
+    from nnunet_mlx.model import _network_impl as network
 
     mx, _ = import_mlx()
     if (
@@ -483,7 +483,7 @@ def test_residual_register_activation_matches_materialized_shortcut(
     ):
         pytest.skip("M5 Max FP32 matrix products required")
     cache = PackedWeightCache()
-    monkeypatch.setattr(network, "_PACKED_WEIGHT_CACHE", cache)
+    monkeypatch.setattr(network.convolution, "PACKED_WEIGHTS", cache)
     mx.random.seed(450)
     block = network.ResidualBlock(
         channels, channels, kernel_size=(3, 3, 3), stride=(1, 1, 1), spec=tiny_residual_spec,
@@ -518,7 +518,7 @@ def test_residual_decoder_logits_match_materialized_projection(
     from medmlx_core.nax_conv import nax_available
     from medmlx_core.runtime import apple_gpu_generation, tf32_active
 
-    from nnunet_mlx.model import network
+    from nnunet_mlx.model import _network_impl as network
 
     mx, nn = import_mlx()
     if (
@@ -675,7 +675,7 @@ def test_residual_stack_settled_recomputes_large_grid_per_block(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Recompute large_grid on each block after a strided block0 changes shape and channels."""
-    from nnunet_mlx.model import _network_impl, network
+    from nnunet_mlx.model import _network_impl as network
 
     mx, _ = import_mlx()
     spec = replace(tiny_residual_spec, features=(32, 64, 128), encoder_blocks=(1, 2, 1))
@@ -697,7 +697,7 @@ def test_residual_stack_settled_recomputes_large_grid_per_block(
         settled_blocks.append(int(tensor.shape[-1]))
         return original_settled(self, tensor)
 
-    monkeypatch.setattr(_network_impl, "_large_nax_grid", fake_large_grid)
+    monkeypatch.setattr(network, "large_nax_grid", fake_large_grid)
     monkeypatch.setattr(network, "_RESIDUAL_BLOCK_BYTES", 0)
     monkeypatch.setattr(network, "_SETTLE_BYTES", 1 << 60)
     monkeypatch.setattr(network.ResidualBlock, "settled", spy_settled)

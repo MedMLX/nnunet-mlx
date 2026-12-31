@@ -21,6 +21,7 @@ import numpy.typing as npt
 
 from nnunet_mlx.errors import ContractError
 from nnunet_mlx.plans import read_json_object
+from nnunet_mlx.siam_v4 import CaseInputError
 from nnunet_mlx.siam_v4.catalog import ModelSpec, check_one_gm, regroupable_regions
 from nnunet_mlx.siam_v4.geometry import (
     load_label_nifti_xyz,
@@ -209,7 +210,7 @@ def regroup_case(
     fn_out = output_basename.removeprefix("pred_")
     merged_path = output_dir / f"{prefix}{fn_out}"
     if (merged_path.exists() or merged_path.is_symlink()) and not overwrite:
-        raise ContractError(f"regrouped output already exists: {merged_path}")
+        raise CaseInputError(f"regrouped output already exists: {merged_path}")
 
     tissue_xyz, tissue_affine = load_label_nifti_xyz(tissue_seg_path)
     tissue_shape = (int(tissue_xyz.shape[0]), int(tissue_xyz.shape[1]), int(tissue_xyz.shape[2]))
@@ -247,7 +248,7 @@ def regroup_case(
             lobe_prefix = "Lobes_GMAllen_" if spec.region_name == "GM_allen" else "Lobes_GMAssN_"
             candidate_lobe = output_dir / f"{lobe_prefix}{fn_out}"
             if (candidate_lobe.exists() or candidate_lobe.is_symlink()) and not overwrite:
-                raise ContractError(f"lobe output already exists: {candidate_lobe}")
+                raise CaseInputError(f"lobe output already exists: {candidate_lobe}")
             try:
                 lobe_remap = {
                     local_id: table.lobe_name_to_value[table.name_to_lobe_name[name]]

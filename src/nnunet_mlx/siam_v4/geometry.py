@@ -222,7 +222,7 @@ def _load_3d_nifti_image(path: Path, *, kind: str) -> _NiftiImage:
     return img
 
 
-def _nifti_affine_mm(img: _NiftiImage) -> npt.NDArray[np.float64]:
+def nifti_affine_mm(img: _NiftiImage) -> npt.NDArray[np.float64]:
     """Return ``img.affine`` normalized to mm using header ``xyzt_units``.
 
     Both linear voxel axes and translations live in the header's spatial unit.
@@ -250,7 +250,7 @@ def load_nifti_xyz(path: Path) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.
     img = _load_3d_nifti_image(path, kind="SIAM v4 takes one 3-D NIfTI volume")
     try:
         data = np.asarray(img.get_fdata(dtype=np.float32), dtype=np.float32)
-        affine = _nifti_affine_mm(img)
+        affine = nifti_affine_mm(img)
     except (OSError, EOFError, zlib.error, ValueError, image_file_error) as error:
         raise InvalidInputError(f"Cannot read NIfTI image {path}: {error}") from error
     return data, affine
@@ -262,7 +262,7 @@ def load_label_nifti_xyz(path: Path) -> tuple[npt.NDArray[np.int32], npt.NDArray
     img = _load_3d_nifti_image(path, kind="expected 3-D label NIfTI volume")
     try:
         data = np.asarray(img.dataobj, dtype=np.int32)
-        affine = _nifti_affine_mm(img)
+        affine = nifti_affine_mm(img)
     except (OSError, EOFError, zlib.error, ValueError, image_file_error) as error:
         raise InvalidInputError(f"Cannot read NIfTI image {path}: {error}") from error
     return data, affine

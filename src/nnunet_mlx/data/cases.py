@@ -24,6 +24,8 @@ def matches_file_ending(name: str, file_ending: str) -> bool:
         ContractError: If only another capitalization matches, such as ``.Nii.Gz``,
             which the NIfTI library inside SimpleITK refuses to open.
     """
+    if name.startswith("._"):  # AppleDouble metadata on non-native volumes
+        return False
     if name.endswith((file_ending, file_ending.lower(), file_ending.upper())):
         return True
     if name.casefold().endswith(file_ending.casefold()):

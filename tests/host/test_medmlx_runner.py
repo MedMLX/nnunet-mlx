@@ -11,6 +11,7 @@ from pkgutil import resolve_name
 from typing import cast
 
 import medmlx_core.weights as core_weights
+import numpy as np
 import pytest
 from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import InvalidInputError
@@ -39,7 +40,10 @@ RUNNERS: dict[str, Callable[..., object]] = {
 REJECTIONS: dict[str, dict[str, dict[str, object]]] = {
     "liver": {"out-of-range": {"step_fraction": 0}, "non-bool": {"use_mirroring": "false"}},
     "autopet": {"out-of-range": {"images": 1}, "non-bool": {"overwrite": "false"}},
-    "pancreas": {"out-of-range": {"fold": -1}, "non-bool": {"use_mirroring": "false"}},
+    "pancreas": {
+        "out-of-range": {"fold": -1}, "non-bool": {"use_mirroring": "false"},
+        "corrupt": {}, "4d": {}, "nonfinite": {}, "existing-output": {"existing": True},
+    },
     "brats": {"out-of-range": {"fold": 5}, "non-bool": {"use_mirroring": "false"}},
     "mrsegmentator": {"out-of-range": {"fold": 5}, "non-bool": {"fast": "false"}},
 }
@@ -88,9 +92,19 @@ def test_runner_rejects_bad_requests(
         """Fail if a runner reaches its weights download before rejecting the request."""
         raise AssertionError(f"downloaded {model_id} before rejecting {category}")
 
+    monkeypatch.setenv("MEDMLX_ASSET_CACHE", str(tmp_path / "empty"))
     monkeypatch.setattr(core_weights, "weights_dir", download)
-    for name in ("case_0000.nii.gz", "case_0000.png"):
-        (tmp_path / name).write_bytes(b"not read")
+    nib = import_module("nibabel")
+    (tmp_path / "case_0000.png").write_bytes(b"wrong suffix")
+    scan = tmp_path / "case_0000.nii.gz"
+    if category == "corrupt":
+        scan.write_bytes(b"corrupt")
+    else:
+        shape = (3, 4, 5, 2) if category == "4d" else (3, 4, 5)
+        data = np.ones(shape, dtype=np.float32)
+        if category == "nonfinite":
+            data.flat[0] = np.nan
+        nib.save(nib.Nifti1Image(data, np.eye(4)), scan)
     arguments = dict(changes)
     image = str(tmp_path / cast(str, arguments.pop("image", "case_0000.nii.gz")))
     count = cast(int, arguments.pop("images", 2))
@@ -103,13 +117,8 @@ def test_runner_rejects_bad_requests(
     else:
         arguments["image_path"] = image
     if arguments.pop("existing", False):
-        folder = tmp_path / "model"
-        folder.mkdir()
-        dataset = {"labels": {"background": 0, "tumor": 1}, "file_ending": ".nii.gz"}
-        (folder / "dataset.json").write_text(json.dumps(dataset), encoding="utf-8")
         output.mkdir()
         (output / "mask.nii.gz").write_bytes(b"keep")
-        arguments["weights_path"] = str(folder)
     with pytest.raises(InvalidInputError):
         RUNNERS[runner](**arguments)
 

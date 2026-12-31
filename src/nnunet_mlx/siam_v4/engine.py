@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import gc
 import json
-import shutil
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
@@ -41,9 +40,10 @@ from nnunet_mlx.prediction.export import (
     should_map_fold_scores,
 )
 from nnunet_mlx.prediction.inference import ArrayPredictor, LogitArray, device_logits_to_host
-from nnunet_mlx.prediction.sliding_window import InputArray, compute_steps
+from nnunet_mlx.prediction.sliding_window import CascadeInput, InputArray, compute_steps
 from nnunet_mlx.prediction.source import SIAM_V4_SOURCE_PROFILE
 from nnunet_mlx.runtime import import_mlx
+from nnunet_mlx.siam_v4 import CaseInputError, nifti_stem
 from nnunet_mlx.siam_v4.catalog import ModelPlan, ModelSpec, regroupable_regions
 from nnunet_mlx.siam_v4.geometry import (
     CanonicalGeometry,
@@ -139,28 +139,12 @@ class PipelineResult:
     peak_memory_bytes: int
 
 
-def _nifti_stem(path: Path) -> str:
-    name = path.name
-    lower = name.lower()
-    if lower.endswith(".nii.gz"):
-        return name[:-7]
-    if lower.endswith(".nii"):
-        return name[:-4]
-    raise ContractError(f"SIAM v4 input must end with .nii or .nii.gz: {path}")
-
-
 def _highres_prefix(spacing: Sequence[float]) -> str:
     return "r" + f"{min(spacing):g}".replace(".", "") + "_"
 
 
 def _stage_output_prefix(seg_path: Path) -> Path:
-    name = seg_path.name
-    lower = name.lower()
-    if lower.endswith(".nii.gz"):
-        return seg_path.with_name(name[:-7])
-    if lower.endswith(".nii"):
-        return seg_path.with_name(name[:-4])
-    return seg_path
+    return seg_path.with_name(nifti_stem(seg_path))
 
 
 def _receipt_matches(
@@ -212,12 +196,15 @@ def _check_destination_files(
         return
     primary = paths[0] if paths else extra_paths[0]
     rest = (*paths[1:], *extra_paths) if paths else extra_paths[1:]
-    require_prediction_destination(
-        ExportedFiles(primary),
-        overwrite=overwrite,
-        input_files=input_files,
-        extra_paths=rest,
-    )
+    try:
+        require_prediction_destination(
+            ExportedFiles(primary),
+            overwrite=overwrite,
+            input_files=input_files,
+            extra_paths=rest,
+        )
+    except ContractError as error:
+        raise CaseInputError(str(error)) from error
 
 
 def write_highres_from_logits(
@@ -485,8 +472,6 @@ def run_model_stage(
     src_dataset_json = model_folder / "dataset.json"
     out_dir = output_seg_path.parent
     out_dir.mkdir(parents=True, exist_ok=True)
-    dst_dataset_json = out_dir / "dataset.json"
-    dst_plans_json = out_dir / "plans.json"
     output_prefix = _stage_output_prefix(output_seg_path)
 
     expected_outputs = [output_seg_path]
@@ -496,10 +481,6 @@ def run_model_stage(
         expected_outputs.append(save_highres_path)
 
     if continue_existing and _receipt_matches(output_prefix, expected_outputs, receipt_identity):
-        if not dst_dataset_json.is_file():
-            shutil.copyfile(src_dataset_json, dst_dataset_json)
-        if not dst_plans_json.is_file():
-            shutil.copyfile(model_folder / "plans.json", dst_plans_json)
         return StageResult(
             seg_path=output_seg_path,
             proba_path=(
@@ -571,16 +552,10 @@ def run_model_stage(
         del prev_4d
         network_input = preprocessed.data
         if preprocessed.previous_stage is not None:
-            fg_labels = [int(v) for v in bundle.semantics.all_labels if int(v) != 0]
-            base_data = np.asarray(preprocessed.data, dtype=np.float32)
-            prev_stage = preprocessed.previous_stage[0]
-            n_img = int(base_data.shape[0])
-            assembled = np.empty((n_img + len(fg_labels), *base_data.shape[1:]), dtype=np.float32)
-            assembled[:n_img] = base_data
-            for idx, lab in enumerate(fg_labels):
-                np.equal(prev_stage, lab, out=assembled[n_img + idx], casting="unsafe")
-            network_input = assembled
-            del base_data, prev_stage
+            network_input = CascadeInput.prepare(
+                np.asarray(preprocessed.data, dtype=np.float32),
+                preprocessed.previous_stage[0], bundle.semantics.all_labels,
+            )
         prep_shape = tuple(int(v) for v in network_input.shape)
         prep_props = preprocessed.properties
         del preprocessed
@@ -673,8 +648,6 @@ def run_model_stage(
             # Invalidate any prior receipt before mutating outputs on disk.
             completion_receipt_path(output_prefix).unlink(missing_ok=True)
             publish_files(staged_pairs, overwrite=replace_outputs, name="SIAM v4 output")
-            shutil.copyfile(src_dataset_json, dst_dataset_json)
-            shutil.copyfile(model_folder / "plans.json", dst_plans_json)
             if replace_outputs:
                 for stale in stale_optional_paths:
                     if stale.exists() and not stale.is_symlink():
@@ -714,30 +687,30 @@ def run_model_stage(
     )
 
 
-def run_pipeline(
-    *,
+@dataclass(frozen=True, slots=True)
+class _TissuePaths:
+    tissue: Path
+    first_stage: Path | None
+    probabilities: Path | None
+    highres: Path | None
+    stale: tuple[Path, ...]
+
+
+def check_pipeline_destinations(
     image_path: Path,
     output_dir: Path,
-    weights_root: Path,
-    weights_revision: str | None,
     plan: ModelPlan,
-    zoom: float = 0.0,
-    zoom_highres_only: bool = False,
-    save_probabilities: bool = False,
-    save_highres: bool = False,
-    regroup_regions: bool = False,
-    slicer_scene: bool = False,
-    precision: str = "fast-fp32",
-    resident_stages: Mapping[str, tuple[ModelBundle, ArrayPredictor]] | None = None,
-    overwrite: bool = False,
-    continue_existing: bool = False,
-) -> PipelineResult:
-    """Execute the full SIAM v4 pipeline for one 3-D NIfTI head volume."""
-    started = perf_counter()
-    stem = _nifti_stem(image_path)
+    *,
+    save_probabilities: bool,
+    save_highres: bool,
+    regroup_regions: bool,
+    slicer_scene: bool,
+    overwrite: bool,
+) -> _TissuePaths:
+    """Check every destination known before the tissue segmentation is available."""
+    stem = nifti_stem(image_path)
     out_prefix = plan.output_prefix
     final_spacing = plan.final_tissue_model.spacing_mm
-    hr_prefix = _highres_prefix(final_spacing) if save_highres else None
 
     tissue_filename = f"{out_prefix}{stem}.nii.gz"
     tissue_path = output_dir / tissue_filename
@@ -784,7 +757,7 @@ def run_pipeline(
     _check_destination_files(
         deterministic_outputs,
         input_files=(image_path,),
-        overwrite=overwrite or continue_existing,
+        overwrite=overwrite,
         extra_paths=deterministic_receipts,
     )
     if slicer_scene:
@@ -793,20 +766,60 @@ def run_pipeline(
             tissue_seg_path=tissue_path,
             output_dir=output_dir,
             expect_regrouped=regroup_regions and bool(plan.region_models),
-            overwrite=overwrite or continue_existing,
+            overwrite=overwrite,
         )
 
-    input_sig = file_signature(image_path)
-    img_xyz, img_affine = load_nifti_xyz(image_path)
-    data_czyx, geom = canonicalize_xyz([img_xyz], img_affine)
-    validate_zoom(
-        zoom,
-        zoom_highres_only=zoom_highres_only,
-        lowres=plan.lowres,
-        native_spacing_zyx=geom.native_spacing_zyx,
-        final_tissue_spacing_zyx=final_spacing,
-        case_name=image_path.name,
+    return _TissuePaths(
+        tissue_path, first_stage_path, proba_path, highres_tissue_path, stale_tissue_optionals,
     )
+
+
+def run_pipeline(
+    *,
+    image_path: Path,
+    output_dir: Path,
+    weights_root: Path,
+    weights_revision: str | None,
+    plan: ModelPlan,
+    zoom: float = 0.0,
+    zoom_highres_only: bool = False,
+    save_probabilities: bool = False,
+    save_highres: bool = False,
+    regroup_regions: bool = False,
+    slicer_scene: bool = False,
+    precision: str = "fast-fp32",
+    resident_stages: Mapping[str, tuple[ModelBundle, ArrayPredictor]] | None = None,
+    overwrite: bool = False,
+    continue_existing: bool = False,
+) -> PipelineResult:
+    """Execute the full SIAM v4 pipeline for one 3-D NIfTI head volume."""
+    started = perf_counter()
+    paths = check_pipeline_destinations(
+        image_path, output_dir, plan, save_probabilities=save_probabilities,
+        save_highres=save_highres, regroup_regions=regroup_regions,
+        slicer_scene=slicer_scene, overwrite=overwrite or continue_existing,
+    )
+    tissue_path, first_stage_path = paths.tissue, paths.first_stage
+    proba_path, highres_tissue_path = paths.probabilities, paths.highres
+    stem = nifti_stem(image_path)
+    out_prefix = plan.output_prefix
+    final_spacing = plan.final_tissue_model.spacing_mm
+    hr_prefix = _highres_prefix(final_spacing) if save_highres else None
+
+    input_sig = file_signature(image_path)
+    try:
+        img_xyz, img_affine = load_nifti_xyz(image_path)
+        data_czyx, geom = canonicalize_xyz([img_xyz], img_affine)
+        validate_zoom(
+            zoom,
+            zoom_highres_only=zoom_highres_only,
+            lowres=plan.lowres,
+            native_spacing_zyx=geom.native_spacing_zyx,
+            final_tissue_spacing_zyx=final_spacing,
+            case_name=image_path.name,
+        )
+    except ContractError as error:
+        raise CaseInputError(str(error)) from error
     output_dir.mkdir(parents=True, exist_ok=True)
 
     stages: list[StageMetrics] = []
@@ -854,7 +867,7 @@ def run_pipeline(
             loaded_stage=(
                 None if resident_stages is None else resident_stages.get(lowres_spec.key)
             ),
-            stale_optional_paths=stale_tissue_optionals,
+            stale_optional_paths=paths.stale,
             overwrite=overwrite,
             continue_existing=continue_existing,
         )
@@ -957,7 +970,7 @@ def run_pipeline(
             loaded_stage=(
                 None if resident_stages is None else resident_stages.get(fullres_spec.key)
             ),
-            stale_optional_paths=stale_tissue_optionals,
+            stale_optional_paths=paths.stale,
             overwrite=overwrite,
             continue_existing=continue_existing,
         )
@@ -1105,7 +1118,7 @@ def run_pipeline(
             region_outputs=region_regroup_entries,
             requested_regions=plan.region_models,
             output_dir=output_dir,
-            output_basename=tissue_filename,
+            output_basename=tissue_path.name,
             overwrite=overwrite or continue_existing,
         )
 

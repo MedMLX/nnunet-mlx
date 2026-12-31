@@ -476,14 +476,6 @@ class _EpochReporter:
         self._progress(**fields)
 
 
-def _write_json_atomic(destination: Path, payload: Mapping[str, object]) -> None:
-    text = json.dumps(payload, indent=2, allow_nan=False) + "\n"
-    with TemporaryDirectory(dir=destination.parent, prefix=".meta-") as temporary:
-        staged = Path(temporary) / destination.name
-        staged.write_text(text, encoding="utf-8")
-        staged.replace(destination)
-
-
 def _export_fold_to_model_dir(
     run_dir: Path,
     model_dir: Path,
@@ -492,16 +484,18 @@ def _export_fold_to_model_dir(
     update_root_plans: bool = True,
 ) -> None:
     """Copy plans, dataset metadata and resolved MLX checkpoints into ``model_dir``."""
+    from nnunet_mlx.training.checkpoint import write_training_json
+
     model_dir.mkdir(parents=True, exist_ok=True)
     plans_payload = read_json_object(run_dir / "plans.json")
     plans_target = model_dir / "plans.json"
     if update_root_plans or not plans_target.exists():
-        _write_json_atomic(plans_target, plans_payload)
-    _write_json_atomic(model_dir / "dataset.json", read_json_object(run_dir / "dataset.json"))
+        write_training_json(plans_target, plans_payload)
+    write_training_json(model_dir / "dataset.json", read_json_object(run_dir / "dataset.json"))
     source_fold = run_dir / f"fold_{fold}"
     dest_fold = model_dir / f"fold_{fold}"
     dest_fold.mkdir(parents=True, exist_ok=True)
-    _write_json_atomic(dest_fold / "plans.json", plans_payload)
+    write_training_json(dest_fold / "plans.json", plans_payload)
     for name in ("checkpoint_final", "checkpoint_best"):
         source = source_fold / name
         destination = dest_fold / name

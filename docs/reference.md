@@ -50,7 +50,7 @@ When using `run`, catch `AssetNotReadyError` for missing checkpoints and
 
 The result is `{"outputs": {...}, "artifacts": {...}, "details": {...}}`. `outputs["mask"]`
 is a label map on the input image's grid. With `save_probabilities`, `probabilities` and
-`probability_properties` are on nnU-Net's preprocessed grid.
+`probability_properties` are on the image reader's array grid.
 
 | Error | Raised when |
 | :--- | :--- |
@@ -111,7 +111,13 @@ checkpoint = train_model(prepared, "mlx-model", epochs=100)
 `prepare_training_data` returns a `PreparedDataset` with its folder, split, and
 selected plans. `train_model` accepts that object or its folder. Pass a
 `TrainingOverrides` dictionary as `options` to configure a new run. The return
-path points to the final checkpoint inside the model folder.
+path points to the final checkpoint inside the model folder. If a new run stops
+before completing its first epoch, the path has no checkpoint yet.
+
+Training keeps the weights for each new validation best and each final epoch
+in `fold_*/checkpoint_epoch_*`. The `checkpoint_best` and `checkpoint_final`
+links select the current snapshots. Budget one full copy of the weights per
+saved epoch.
 
 ```python
 from nnunet_mlx import ModelFolderPredictor, load_model_bundle

@@ -173,6 +173,7 @@ def test_ensemble_folders_matches_uppercase_npz_and_protects_receipt_and_inputs(
                     handle,
                 )
 
+    (folders[0] / "._case_a.NPZ").write_bytes(b"AppleDouble")
     receipt_only = tmp_path / "receipt-conflict"
     receipt_only.mkdir()
     (receipt_only / "case_b.complete.json").write_text("{}")

@@ -22,6 +22,7 @@ from medmlx_core.files import write_atomic
 
 from nnunet_mlx.errors import ContractError
 from nnunet_mlx.plans import read_json_object
+from nnunet_mlx.siam_v4 import CaseInputError, nifti_stem
 from nnunet_mlx.siam_v4.regroup import ALL_LAB_TABLE_ALLEN, ALL_LAB_TABLE_ASSN, LABELS_DIR
 
 type ColorRGBA = tuple[int, int, int, int]
@@ -131,10 +132,9 @@ def ctbl_from_labels(
 
 
 def _dataset_labels(path: Path) -> dict[str, int] | None:
-    ds_path = path / "dataset.json" if path.is_dir() else path
-    if not ds_path.is_file():
+    if not path.is_file():
         return None
-    raw = read_json_object(ds_path).get("labels")
+    raw = read_json_object(path).get("labels")
     if not isinstance(raw, dict):
         return None
     return {
@@ -182,15 +182,6 @@ def _ref(**roles: str | None) -> str:
     return "".join(f"{role}:{node_id};" for role, node_id in roles.items() if node_id)
 
 
-def _strip_nii_ext(path: Path) -> str:
-    name = path.name
-    lower = name.lower()
-    for ext in (".nii.gz", ".nii", ".ctbl", ".mrml"):
-        if lower.endswith(ext):
-            return name[: -len(ext)]
-    return name
-
-
 def _files_byte_identical(first: Path, second: Path) -> bool:
     """Return whether two existing regular files have identical sizes and byte contents."""
     try:
@@ -214,7 +205,6 @@ def validate_slicer_scene_destinations(
     tissue_seg_path: Path,
     output_dir: Path,
     expect_regrouped: bool,
-    scene_dir: Path | None = None,
     overwrite: bool = False,
 ) -> tuple[Path, Path, Path | None, Path, Path, bool]:
     """Validate Slicer scene destinations and determine whether ``scene_image_path`` is reused.
@@ -222,8 +212,8 @@ def validate_slicer_scene_destinations(
     Returns ``(target_dir, all_region_scene_path, regrouped_scene_path,
     stale_regroup_scene_path, scene_image_path, reuse_scene_image)``.
     """
-    target_dir = output_dir / SCENE_DIR_NAME if scene_dir is None else scene_dir
-    name = _strip_nii_ext(tissue_seg_path)
+    target_dir = output_dir / SCENE_DIR_NAME
+    name = nifti_stem(tissue_seg_path)
     all_region_scene_path = target_dir / f"{name}_all_region.mrml"
     stale_regroup_scene_path = target_dir / f"{name}.mrml"
     regrouped_scene_path: Path | None = stale_regroup_scene_path if expect_regrouped else None
@@ -234,7 +224,7 @@ def validate_slicer_scene_destinations(
         and scene_image_path.name == image_path.name
     )
     if same_dir_entry and image_path.is_symlink():
-        raise ContractError(
+        raise CaseInputError(
             f"Slicer scene image destination cannot clobber input symlink: {scene_image_path}"
         )
     already_in_scene_dir = same_dir_entry and not image_path.is_symlink()
@@ -246,7 +236,7 @@ def validate_slicer_scene_destinations(
             and os.path.samefile(scene_image_path, image_path)
         )
     ):
-        raise ContractError(
+        raise CaseInputError(
             f"Slicer scene image destination must differ from input image: {scene_image_path}"
         )
 
@@ -258,7 +248,7 @@ def validate_slicer_scene_destinations(
             if path is not None and (path.exists() or path.is_symlink())
         ]
         if mrml_existing:
-            raise ContractError(
+            raise CaseInputError(
                 f"Slicer scene outputs already exist: {mrml_existing[0]}; pass overwrite=True"
             )
         if not already_in_scene_dir and (
@@ -271,7 +261,7 @@ def validate_slicer_scene_destinations(
             ):
                 reuse_scene_image = True
             else:
-                raise ContractError(
+                raise CaseInputError(
                     f"Slicer scene outputs already exist: {scene_image_path}; pass overwrite=True"
                 )
     return (
@@ -327,7 +317,7 @@ def write_mrml(
             add_node(
                 "ColorTable",
                 id=ctbl_ids[ctbl],
-                name=_strip_nii_ext(ctbl),
+                name=ctbl.stem,
                 type="14",
                 references=_ref(storage=f"vtkMRMLColorTableStorageNode{idx}"),
             )
@@ -350,7 +340,7 @@ def write_mrml(
     add_node(
         "Volume",
         id="vtkMRMLScalarVolumeNode1",
-        name=_strip_nii_ext(image_file),
+        name=nifti_stem(image_file),
         references=_ref(
             display="vtkMRMLScalarVolumeDisplayNode1",
             storage="vtkMRMLVolumeArchetypeStorageNode1",
@@ -383,7 +373,7 @@ def write_mrml(
         add_node(
             "LabelMapVolume",
             id=vid,
-            name=node_name or _strip_nii_ext(fnii),
+            name=node_name or nifti_stem(fnii),
             references=_ref(display=did, storage=sid),
         )
         label_ids.append(vid)
@@ -459,7 +449,7 @@ def write_mrml(
     scene_item = add_item(0, name="Scene", type="", attributes="Level^Scene|")
     subject_item = add_item(
         scene_item,
-        name=subject or _strip_nii_ext(scene_path),
+        name=subject or scene_path.stem,
         type="Folder",
         attributes="Level^Folder|",
     )
@@ -518,10 +508,8 @@ def write_slicer_scenes(
     regroup_merged_path: Path | None = None,
     regroup_lobe_path: Path | None = None,
     regroup_table_name: str | None = None,
-    tissue_dataset_json: Path | None = None,
-    region_dataset_jsons: Mapping[Path, Path] | None = None,
-    scene_dir: Path | None = None,
-    visible_regions: tuple[str, ...] = ("GM",),
+    tissue_dataset_json: Path,
+    region_dataset_jsons: Mapping[Path, Path],
     overwrite: bool = False,
 ) -> SlicerSceneResult:
     """Write 3D Slicer scenes, color tables, lobe groups, and ``open_scene.py``."""
@@ -537,10 +525,9 @@ def write_slicer_scenes(
         tissue_seg_path=tissue_seg_path,
         output_dir=output_dir,
         expect_regrouped=regroup_merged_path is not None,
-        scene_dir=scene_dir,
         overwrite=overwrite,
     )
-    name = _strip_nii_ext(tissue_seg_path)
+    name = nifti_stem(tissue_seg_path)
 
     sorted_region_files = sorted(
         region_files,
@@ -582,9 +569,7 @@ def write_slicer_scenes(
         write_atomic(dst_path, lambda staged, data=src_bytes: staged.write_bytes(data))
 
     ctbl_tissue = target_dir / "tissue.ctbl"
-    tissue_labels = _dataset_labels(
-        tissue_dataset_json if tissue_dataset_json is not None else output_dir
-    )
+    tissue_labels = _dataset_labels(tissue_dataset_json)
     if tissue_labels is not None:
         ctbl_from_labels(tissue_labels, ctbl_tissue, colors)
     else:
@@ -593,12 +578,7 @@ def write_slicer_scenes(
 
     region_ctbl: dict[Path, Path | None] = {}
     for rdir in region_dirs:
-        reg_source = (
-            region_dataset_jsons[rdir]
-            if region_dataset_jsons is not None and rdir in region_dataset_jsons
-            else rdir
-        )
-        labels = _dataset_labels(reg_source)
+        labels = _dataset_labels(region_dataset_jsons[rdir])
         if labels is not None:
             ctbl_path = target_dir / f"{rdir.name}.ctbl"
             ctbl_from_labels(labels, ctbl_path, colors)
@@ -616,7 +596,7 @@ def write_slicer_scenes(
             elif regroup_lobe_path.name.startswith("Lobes_GMAssN_"):
                 lobe_name = "Lobes_GMAssN"
             else:
-                lobe_name = _strip_nii_ext(regroup_lobe_path)
+                lobe_name = nifti_stem(regroup_lobe_path)
             labelmaps.append((regroup_lobe_path, lobe_name, ctbl_lobes))
         write_mrml(
             regrouped_scene_path,
@@ -637,7 +617,7 @@ def write_slicer_scenes(
         region = region_of_dir(rdir)
         rname = rdir.name.removeprefix("pred_")
         segs.append(
-            (freg, rname, region_ctbl[rdir], ("Regions", region), region in visible_regions)
+            (freg, rname, region_ctbl[rdir], ("Regions", region), region == "GM")
         )
     write_mrml(
         all_region_scene_path,

@@ -101,12 +101,12 @@ def preprocess_raw_case(
         ``plans.configuration.normalization_schemes`` after cropping.
 
     Raises:
-        ContractError: If shapes, spacing or dtypes violate the contract, the image
-            has no nonzero voxels, or a normalization scheme is unsupported.
+        ContractError: If shapes, spacing or dtypes violate the contract, or
+            a normalization scheme is unsupported.
     """
 
     values = np.asarray(data)
-    if values.ndim != 4 or int(values.shape[0]) < 1:
+    if values.ndim != 4 or not all(values.shape):
         raise ContractError("raw nnU-Net cases must have CXYZ layout")
     if values.dtype.kind not in "iuf" or not np.isfinite(values).all():
         raise ContractError("raw nnU-Net cases must contain finite real numeric values")
@@ -197,8 +197,7 @@ def crop_to_nonzero(
         background (0) outside the nonzero region set to -1, or ``None``; and the
         half-open ``(start, stop)`` bounds per spatial axis.
 
-    Raises:
-        ContractError: If ``data`` has no nonzero voxel.
+        For an all-zero case the bounds span the full input.
     """
     if not mask_required and previous_stage is None and data.size:
         spatial = data.shape[1:]
@@ -214,7 +213,7 @@ def crop_to_nonzero(
     mask = np.any(data, axis=0)
     bounding_box = mask_bounds(mask)
     if bounding_box is None:
-        raise ContractError("raw nnU-Net case has no nonzero voxels")
+        bounding_box = tuple((0, length) for length in mask.shape)
     slices = tuple(slice(start, stop) for start, stop in bounding_box)
     cropped = np.ascontiguousarray(data[(slice(None), *slices)], dtype=np.float32)
     cropped_mask = mask[slices]
@@ -290,7 +289,8 @@ def _normalize(
             mask = labels >= 0 if configuration.use_mask_for_norm[channel] else None
             selected = image.reshape(-1) if mask is None else image[mask]
             if not len(selected):
-                raise ContractError("z-score normalization mask is empty")
+                # A fully masked channel has no voxels to normalize.
+                continue
             mean, deviation = float(selected.mean()), float(selected.std())
             selected -= mean
             selected /= max(deviation, 1e-8)

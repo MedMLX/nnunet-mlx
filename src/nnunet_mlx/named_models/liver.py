@@ -158,6 +158,7 @@ def run(
     """
     tile = _patch(patch_size, precision)
     return medmlx.segment_case(
+        download_id=MODEL["id"] if weights_path is None else None,
         weights_path=lambda: model_folder("nnunet-liver", weights_path),
         image_paths=[image_path], output_dir=output_dir,
         configuration=_CONFIGURATION, overwrite=overwrite,

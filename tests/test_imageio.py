@@ -16,6 +16,7 @@ from hypothesis import strategies as st
 from nnunet_reference.arrays import NumericArray
 
 from nnunet_mlx.errors import ContractError
+from nnunet_mlx.prediction.export import RestoredPrediction, export_prediction
 from nnunet_mlx.storage import imageio
 from nnunet_mlx.storage.imageio import (
     image_reader_output_sidecar,
@@ -310,24 +311,32 @@ def test_shifted_grid_is_not_hidden_by_a_large_origin(tmp_path: Path, reader: st
     _, properties = read_images(reader, [scan])
     with pytest.raises(ContractError, match="segmentation has different"):
         imageio.read_segmentation(reader, mask, properties)
-    with pytest.raises(ContractError, match="input modalities have different"):
-        read_images(reader, [scan, mask], strict_geometry=True)
 
 
 @pytest.mark.host
-def test_segmentation_export_checks_spacing_against_affine() -> None:
-    """Export and modality checks use nnU-Net's relative spacing tolerance."""
-    geometry = {"original_affine": np.eye(4)}
-    for delta in (0.0, 5e-6):
-        imageio.validate_segmentation_geometry(
-            "NibabelIO", (3, 4, 5),
-            {"nibabel_stuff": geometry, "spacing": (1 + delta, 1, 1)},
-        )
-    with pytest.raises(ContractError, match="different spacing"):
-        imageio.validate_segmentation_geometry(
-            "NibabelIO", (3, 4, 5),
-            {"nibabel_stuff": geometry, "spacing": (1.00002, 1, 1)},
-        )
+@pytest.mark.parametrize("reader", ["NibabelIO", "NibabelIOWithReorient"])
+def test_header_spacing_may_differ_from_the_affine(tmp_path: Path, reader: str) -> None:
+    """Export the mask on the source grid and read it back as a previous stage."""
+    nibabel = import_module("nibabel")
+    voxels = np.arange(60, dtype=np.uint8).reshape(3, 4, 5)
+    affine = np.diag((-0.703125, 0.703125, 2.5, 1.0))
+    image = nibabel.Nifti1Image(voxels, affine)
+    image.header["pixdim"][1:3] = 0.7031
+    nibabel.save(image, tmp_path / "scan.nii.gz")
+    source = nibabel.load(tmp_path / "scan.nii.gz")
+    assert not np.allclose(source.header.get_zooms()[:2], 0.703125)
+
+    data, properties = read_images(reader, [tmp_path / "scan.nii.gz"])
+    export_prediction(
+        RestoredPrediction(data[0].astype(np.uint16), None), properties, tmp_path / "mask",
+        file_ending=".nii.gz", image_reader_writer=reader, overwrite=False,
+    )
+
+    mask = nibabel.load(tmp_path / "mask.nii.gz")
+    np.testing.assert_array_equal(mask.dataobj, voxels)
+    np.testing.assert_array_equal(mask.affine, source.affine)
+    labels = imageio.read_segmentation(reader, tmp_path / "mask.nii.gz", properties)
+    np.testing.assert_array_equal(labels, data)
 
 
 @pytest.mark.host
@@ -376,28 +385,48 @@ def test_segmentation_spacing_requires_a_value_per_axis() -> None:
 
 
 @pytest.mark.host
+@pytest.mark.parametrize(
+    "reader",
+    ["SimpleITKIO", "SimpleITKIOWithReorient", "NibabelIO", "NibabelIOWithReorient"],
+)
 @pytest.mark.parametrize("axis", (0, 1, 2))
-def test_training_modalities_require_matching_original_affines(axis: int) -> None:
-    """Reject differing voxel grids even when canonicalization aligns their voxels."""
-    spacing = 2
+def test_modalities_must_share_voxel_positions(tmp_path: Path, reader: str, axis: int) -> None:
+    """Every reader stacks co-registered channels and rejects misaligned ones."""
     nibabel = import_module("nibabel")
     raw = np.arange(120, dtype=np.int16).reshape(4, 5, 6)
     affine = np.eye(4)
-    affine[axis, axis] = spacing
+    affine[axis, axis] = 2
     mirrored = affine.copy()
-    mirrored[axis, axis] = -spacing
-    mirrored[axis, 3] = (raw.shape[axis] - 1) * spacing
-    reader = "NibabelIOWithReorient"
-    with TemporaryDirectory() as directory:
-        first = Path(directory) / "scan_0000.nii"
-        second = Path(directory) / "scan_0001.nii"
-        nibabel.save(nibabel.Nifti1Image(raw, affine), first)
-        nibabel.save(nibabel.Nifti1Image(np.flip(raw, axis=axis), mirrored), second)
+    mirrored[axis, axis] = -2
+    mirrored[axis, 3] = (raw.shape[axis] - 1) * 2
+    rotated = affine.copy()
+    rotated[:3, :3] = [[1, -0.1, 0], [0.1, 1, 0], [0, 0, 1]] @ affine[:3, :3]
 
-        actual, _ = read_images(reader, (first, second))
-        np.testing.assert_array_equal(actual, np.stack((raw.T, raw.T)))
-        with pytest.raises(ContractError, match="input modalities have different original affine"):
-            read_images(reader, (first, second), strict_geometry=True)
+    def read_with(second: NumericArray, grid: np.ndarray) -> NumericArray:
+        files = tmp_path / "scan_0000.nii.gz", tmp_path / "scan_0001.nii.gz"
+        for path, voxels, matrix in zip(files, (raw, second), (affine, grid), strict=True):
+            image = nibabel.Nifti1Image(voxels, matrix)
+            image.set_qform(matrix, code=1)
+            nibabel.save(image, path)
+        return read_images(reader, files)[0]
+
+    nearby, shifted = affine.copy(), affine.copy()
+    nearby[axis, 3] = 0.01
+    shifted[axis, 3] = 0.5
+    channels = read_with(raw, nearby)
+    np.testing.assert_array_equal(channels[0], channels[1])
+    for grid in (shifted, rotated):
+        with pytest.raises(ContractError, match="input modalities have different"):
+            read_with(raw, grid)
+    if reader.endswith("WithReorient"):
+        channels = read_with(np.flip(raw, axis=axis), mirrored)
+        np.testing.assert_array_equal(channels[0], channels[1])
+        if reader == "NibabelIOWithReorient":
+            with pytest.raises(ContractError, match="different original affine"):
+                read_images(reader, sorted(tmp_path.glob("scan_*.nii.gz")), strict_geometry=True)
+    else:
+        with pytest.raises(ContractError, match="input modalities have different"):
+            read_with(np.flip(raw, axis=axis), mirrored)
 
 
 @pytest.mark.host

@@ -141,7 +141,9 @@ def train_model(
     A new run can start from a compatible checkpoint or model folder.
     The progress callback receives the metrics after each epoch is committed.
     When ``stop_requested`` returns true before or after an epoch, training
-    stops cleanly after the last committed epoch.
+    stops cleanly after the last committed epoch. If a new run stops before
+    epoch one, the returned path is reserved for the first completed epoch
+    and no inference checkpoint exists yet.
     """
     overrides = dict(options or {})
     if unknown := overrides.keys() - TrainingOverrides.__optional_keys__:

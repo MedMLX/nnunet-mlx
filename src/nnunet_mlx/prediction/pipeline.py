@@ -182,7 +182,7 @@ class ModelFolderPredictor:
             make compiled forwards no faster. Ordered ``source-fp32`` arithmetic
             and checkpoint-backed multi-fold models reject ``True``.
         accumulation: ``"float32"`` or ``"nnunet-fp16"`` window accumulation; see
-            ``predict_logits``.
+            ``predict_host_logits``.
 
     Raises:
         ContractError: If compilation is requested with ordered arithmetic, or a model

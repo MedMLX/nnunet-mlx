@@ -188,6 +188,7 @@ class HubModel(_DatasetModel):
             use_mirroring: Average test-time flips as in the publisher's default prediction.
         """
         return medmlx.segment_case(
+            download_id=self.model_id if weights_path is None else None,
             named_model=self,
             weights_path=lambda: _folder(self, weights_path), configuration="3d_fullres",
             folds=["all"], use_mirroring=use_mirroring, image_paths=[image_path],
@@ -239,6 +240,7 @@ class MultiChannelHubModel(_DatasetModel):
         """
         ordered = input_channels(image_paths, self.channel_keys)
         return medmlx.segment_case(
+            download_id=self.model_id if weights_path is None else None,
             named_model=self,
             weights_path=lambda: _folder(self, weights_path), configuration="3d_fullres",
             folds=["all"], use_mirroring=use_mirroring, image_paths=list(ordered.values()),

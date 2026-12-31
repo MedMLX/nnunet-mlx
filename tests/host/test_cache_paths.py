@@ -174,9 +174,9 @@ def test_conversion_leaves_unowned_target_untouched(
 
 @pytest.mark.parametrize(
     "refresh", ["healthy", "missing_payload", "converter_error", "no_park", "no_publish",
-                "target_race"]
+                "target_race", "user_file"]
 )
-def test_conversion_refresh_never_loses_old_cache(
+def test_conversion_refresh_retains_only_unrecognized_files_or_failed_rollbacks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refresh: str,
     tiny_model_plans: dict[str, object], tiny_model_dataset: dict[str, object],
 ) -> None:
@@ -231,6 +231,8 @@ def test_conversion_refresh_never_loses_old_cache(
     assert epochs == [b"trained source"]
     old_path = Path("fold_0/checkpoint_final/weights.safetensors")
     assert (target / old_path).read_bytes() == b"trained source"
+    if refresh == "user_file":
+        (target / "notes.txt").write_text("keep")
     if refresh == "missing_payload":
         (target / old_path).unlink()
         next_weights = b"trained source"
@@ -250,7 +252,7 @@ def test_conversion_refresh_never_loses_old_cache(
         rename(a, b)
 
     monkeypatch.setattr(upstream, "_rename_cache_exclusive", maybe_block)
-    if refresh in ("healthy", "missing_payload"):
+    if refresh in ("healthy", "missing_payload", "user_file"):
         assert cached() == target
         assert (target / old_path).read_bytes() == next_weights
         assert cached() == target
@@ -262,13 +264,11 @@ def test_conversion_refresh_never_loses_old_cache(
         else:
             assert (target / old_path).read_bytes() == b"trained source"
     backups = list(target.parent.glob(f".{target.name}.previous-*/{target.name}"))
-    if refresh in ("healthy", "missing_payload", "target_race"):
+    if refresh in ("user_file", "target_race"):
         assert len(backups) == 1
-        if refresh != "missing_payload":
-            assert (backups[0] / old_path).read_bytes() == b"trained source"
-        else:
-            assert not (backups[0] / old_path).exists()
-            assert (backups[0] / "conversion.json").is_file()
+        assert (backups[0] / old_path).read_bytes() == b"trained source"
+        if refresh == "user_file":
+            assert (backups[0] / "notes.txt").read_text() == "keep"
     else:
         assert backups == []
     assert not list(target.parent.glob(".conversion-*"))
@@ -497,7 +497,8 @@ def test_storage_filesystem_cases_and_labels_contracts(
     cases_dir = tmp_path / "cases"
     cases_dir.mkdir()
     (cases_dir / "scan_0000.NII.GZ").write_bytes(b"img")
-    assert discover_input_cases(cases_dir, ".nii.gz")[0].identifier == "scan"
+    (cases_dir / "._scan_0000.NII.GZ").write_bytes(b"metadata")
+    assert [c.identifier for c in discover_input_cases(cases_dir, ".nii.gz")] == ["scan"]
     (cases_dir / "bad_000².nii.gz").write_bytes(b"img")
     with pytest.raises(ContractError, match="four-digit channel suffix"):
         discover_input_cases(cases_dir, ".nii.gz")

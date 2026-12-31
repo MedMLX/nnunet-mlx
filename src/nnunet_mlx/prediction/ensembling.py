@@ -171,7 +171,8 @@ def ensemble_folders(
             {
                 path.name
                 for path in source.iterdir()
-                if path.is_file() and path.suffix.casefold() == ".npz"
+                if not path.name.startswith("._") and path.is_file()
+                and path.suffix.casefold() == ".npz"
             }
         )
     if not files_per_folder[0]:

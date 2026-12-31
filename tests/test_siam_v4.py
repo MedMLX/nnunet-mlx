@@ -518,7 +518,11 @@ def test_slicer_scene_writes_valid_mrml_ctbl_groups_and_open_script(tmp_path: Pa
     save_nifti_array(gm_seg, affine, merged_path)
     save_nifti_array(gm_seg, affine, lobe_path)
 
+    tissue_dataset = out_dir / "dataset.json"
+    region_datasets = {path: path / "dataset.json" for path in (gm_dir, csf_dir)}
     scene_res = write_slicer_scenes(
+        tissue_dataset_json=tissue_dataset,
+        region_dataset_jsons=region_datasets,
         image_path=image_path,
         tissue_seg_path=tissue_path,
         output_dir=out_dir,
@@ -582,6 +586,8 @@ def test_slicer_scene_writes_valid_mrml_ctbl_groups_and_open_script(tmp_path: Pa
 
     with pytest.raises(ContractError, match="already exist"):
         write_slicer_scenes(
+            tissue_dataset_json=tissue_dataset,
+            region_dataset_jsons=region_datasets,
             image_path=copied_img,
             tissue_seg_path=tissue_path,
             output_dir=out_dir,
@@ -592,6 +598,8 @@ def test_slicer_scene_writes_valid_mrml_ctbl_groups_and_open_script(tmp_path: Pa
 
     # Rerunning with overwrite=True and no regroup/regions removes stale <name>.mrml and old regs.
     rerun_res = write_slicer_scenes(
+        tissue_dataset_json=tissue_dataset,
+        region_dataset_jsons=region_datasets,
         image_path=copied_img,
         tissue_seg_path=tissue_path,
         output_dir=out_dir,
@@ -625,6 +633,8 @@ def test_slicer_scene_writes_valid_mrml_ctbl_groups_and_open_script(tmp_path: Pa
         )
         dual_files.append(rfile)
     dual_res = write_slicer_scenes(
+        tissue_dataset_json=dual_dir / "dataset.json",
+        region_dataset_jsons={path.parent: path.parent / "dataset.json" for path in dual_files},
         image_path=copied_img,
         tissue_seg_path=dual_tissue,
         output_dir=dual_dir,
@@ -817,7 +827,17 @@ def test_siam_v4_input_asset_errors_and_model_lifecycle(
 
     monkeypatch.setattr("nnunet_mlx.siam_v4.weights.ensure_plan_weights", fail_weights)
     valid_nii = tmp_path / "valid.nii.gz"
-    valid_nii.write_bytes(b"placeholder")
+    save_nifti_array(np.ones((3, 4, 5), dtype=np.float32), np.eye(4), valid_nii)
+    with pytest.raises(InvalidInputError):
+        siam_v4.run(image_path=corrupt_nii, output_dir=tmp_path / "bad")
+    existing = tmp_path / "first_stage_pred"
+    existing.mkdir()
+    cascade = resolve_model_plan(lowres=False, regions="none", nb_fold=0)
+    mask = existing / f"Pre_{cascade.output_prefix}valid.nii.gz"
+    mask.write_bytes(b"keep")
+    with pytest.raises(InvalidInputError, match="exist"):
+        siam_v4.run(image_path=valid_nii, output_dir=tmp_path)
+    assert mask.read_bytes() == b"keep"
     with pytest.raises(InvalidInputError, match="zoom"):
         siam_v4.run(image_path=valid_nii, output_dir=tmp_path / "z1", zoom=-2.0)
     with pytest.raises(InvalidInputError, match="zoom_highres_only"):
@@ -891,7 +911,7 @@ def test_load_model_validates_options_before_weights_and_exposes_cohort_signatur
     monkeypatch.setattr("nnunet_mlx.siam_v4.weights.ensure_plan_weights", fail_weights)
 
     bad_calls: tuple[Callable[[], object], ...] = (
-        lambda: siam_v4.load_model(precision="bf16"),
+        lambda: cast(Callable[..., object], siam_v4.load_model)(precision="bf16"),
         lambda: siam_v4.load_model(regions="NotARegion"),
         lambda: siam_v4.load_model(nb_fold=-1),
         lambda: siam_v4.load_model(regions="all", regroup_regions=True),
@@ -918,7 +938,7 @@ def test_siam_v4_accepts_uppercase_nifti_suffixes(
 
     for suffix in (".NII", ".NII.GZ"):
         scan = tmp_path / f"BRAIN{suffix}"
-        scan.write_bytes(b"placeholder")
+        save_nifti_array(np.ones((3, 4, 5), dtype=np.float32), np.eye(4), scan)
         with pytest.raises(AssetNotReadyError, match="sentinel-weights"):
             siam_v4.run(
                 image_path=scan,
@@ -964,8 +984,8 @@ def test_siam_v4_rejects_lesion_only_regroup_and_source_fp32_upfront(
             ),
         ),
         (
-            lambda: siam_v4.load_model(precision="source-fp32"),
-            lambda: siam_v4.run(
+            lambda: cast(Callable[..., object], siam_v4.load_model)(precision="source-fp32"),
+            lambda: cast(Callable[..., object], siam_v4.run)(
                 image_path=scan, output_dir=tmp_path / "bad_fp32", precision="source-fp32"
             ),
         ),
@@ -1552,21 +1572,20 @@ def test_siam_v4_reads_dataset_json_from_weights_root_not_output_dir(
     monkeypatch.setattr("nnunet_mlx.siam_v4.engine.restore_prediction", fake_restore)
 
     # Intercept write_slicer_scenes arguments to confirm weights_root dataset.json paths pass.
-    seen_scenes: list[tuple[Path | None, dict[Path, Path] | None]] = []
+    seen_scenes: list[tuple[Path, dict[Path, Path]]] = []
     real_write_scenes = write_slicer_scenes
 
-    def spy_write_scenes(**kwargs: object) -> object:
-        seen_scenes.append((
-            cast(Path | None, kwargs.get("tissue_dataset_json")),
-            cast(dict[Path, Path] | None, kwargs.get("region_dataset_jsons")),
-        ))
+    def spy_write_scenes(
+        *, tissue_dataset_json: Path, region_dataset_jsons: dict[Path, Path], **kwargs: object,
+    ) -> object:
+        seen_scenes.append((tissue_dataset_json, region_dataset_jsons))
         return real_write_scenes(
             image_path=cast(Path, kwargs["image_path"]),
             tissue_seg_path=cast(Path, kwargs["tissue_seg_path"]),
             output_dir=cast(Path, kwargs["output_dir"]),
             region_files=cast(list[Path], kwargs["region_files"]),
-            tissue_dataset_json=cast(Path | None, kwargs.get("tissue_dataset_json")),
-            region_dataset_jsons=cast(dict[Path, Path] | None, kwargs.get("region_dataset_jsons")),
+            tissue_dataset_json=tissue_dataset_json,
+            region_dataset_jsons=region_dataset_jsons,
             overwrite=cast(bool, kwargs.get("overwrite", False)),
         )
 
@@ -1580,6 +1599,7 @@ def test_siam_v4_reads_dataset_json_from_weights_root_not_output_dir(
     (out_dir / "dataset.json").write_text('{"labels": {"wrong_tissue": 99}}', encoding="utf-8")
     (reg_out / "dataset.json").write_text('{"labels": {"wrong_region": 99}}', encoding="utf-8")
 
+    (out_dir / "plans.json").write_text("user plans", encoding="utf-8")
     result = siam_v4.run(
         image_path=img_path,
         output_dir=out_dir,
@@ -1588,8 +1608,10 @@ def test_siam_v4_reads_dataset_json_from_weights_root_not_output_dir(
         regions="CSF",
         nb_fold=1,
         slicer_scene=True,
-        overwrite=True,
     )
+    assert (out_dir / "plans.json").read_text() == "user plans"
+    assert (out_dir / "dataset.json").read_text() == '{"labels": {"wrong_tissue": 99}}'
+    assert (reg_out / "dataset.json").read_text() == '{"labels": {"wrong_region": 99}}'
     role = f"region_{csf_spec.region_name}"
     assert result["artifacts"][role].get("labels") == [
         {"value": 0, "name": "background"},
@@ -1610,6 +1632,7 @@ def test_siam_v4_reads_dataset_json_from_weights_root_not_output_dir(
         slicer_scene=True,
         continue_existing=True,
     )
+    assert not (reg_out / "plans.json").exists()
     assert cached_run["artifacts"][role].get("labels") == [
         {"value": 0, "name": "background"},
         {"value": 1, "name": "CSF_ventricles"},

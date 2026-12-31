@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 from functools import lru_cache, partial
 from importlib import import_module
 from itertools import batched, combinations, product, tee
@@ -26,12 +27,58 @@ if TYPE_CHECKING:
 
 type HostArray = npt.NDArray[np.generic]
 type FloatArray = npt.NDArray[np.float32]
-type InputArray = HostArray | array
+type InputArray = HostArray | array | CascadeInput
 type LogitArray = npt.NDArray[np.float16] | npt.NDArray[np.float32]
 
 _MIRROR_OUTPUT_BUDGET_BYTES = 256 * 1024**2
 _FINALIZE_SLAB_BUDGET_BYTES = 256 * 1024**2
 _CONSTANT_TILE_BUDGET_BYTES = 32 * 1024**2
+
+
+@dataclass(frozen=True, slots=True)
+class CascadeInput:
+    """Keep one label map until a tile needs its channels-last foreground planes."""
+
+    images: FloatArray
+    labels: HostArray
+    foreground: tuple[int, ...]
+
+    @classmethod
+    def prepare(cls, images: FloatArray, labels: HostArray, classes: Sequence[int]) -> CascadeInput:
+        """Preserve exact labels, including the -1 mask sentinel and large class IDs."""
+        foreground = tuple(label for label in classes if label != 0)
+        if not foreground:
+            raise ContractError("cascade input requires at least one foreground label")
+        if labels.shape != images.shape[1:] or labels.dtype.kind not in "iu":
+            raise ContractError("cascade input requires an aligned integer label map")
+        values = cast(npt.NDArray[np.integer], labels)
+        if values.itemsize > 1 and int(values.min()) >= -128 and int(values.max()) <= 127:
+            labels = values.astype(np.int8)
+        return cls(images, labels, foreground)
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        """Report the logical network shape, including the foreground channels."""
+        return (self.images.shape[0] + len(self.foreground), *self.labels.shape)
+
+    @property
+    def ndim(self) -> int:
+        return self.images.ndim
+
+    @property
+    def nbytes(self) -> int:
+        """Budget the physical worker payload."""
+        return self.images.nbytes + self.labels.nbytes
+
+    def tile(self, slices: tuple[slice, ...]) -> FloatArray:
+        """Expand only this patch, in the label order required by the checkpoint."""
+        labels = self.labels[slices]
+        result = np.empty((*labels.shape, self.shape[0]), dtype=np.float32)
+        count = self.images.shape[0]
+        result[..., :count] = np.moveaxis(self.images[(slice(None), *slices)], 0, -1)
+        for index, label in enumerate(self.foreground, start=count):
+            np.equal(labels, label, out=result[..., index], casting="unsafe")
+        return result
 
 
 def compute_steps(
@@ -130,7 +177,7 @@ def nnunet_fp16_gaussian(patch_size: tuple[int, ...]) -> npt.NDArray[np.float16]
     return rounded
 
 
-def predict_logits(
+def predict_host_logits(
     model: PredictionModel,
     data_channels_first: InputArray,
     *,
@@ -139,7 +186,7 @@ def predict_logits(
     mirroring_axes: Sequence[int] = (),
     step_fraction: float = 0.5,
     accumulation: str = "float32",
-) -> FloatArray:
+) -> LogitArray:
     """Return finite host ``(num_classes, *spatial)`` logits after synchronized MLX inference.
 
     Args:
@@ -157,35 +204,13 @@ def predict_logits(
             float16 like upstream's default predictor.
 
     Returns:
-        Float32 Gaussian-weighted average over overlapping tiles, cropped to the input
+        Gaussian-weighted average in the accumulation dtype, cropped to the input
         extent. Inputs smaller than the patch are zero-padded for inference and the
         padding is removed from the result.
 
     Raises:
         ContractError: If the input, patch, class count or mirroring axes are invalid,
             the model output has the wrong shape or dtype, or the logits are non-finite.
-    """
-    logits = predict_host_logits(
-        model, data_channels_first, patch_size=patch_size, num_classes=num_classes,
-        mirroring_axes=mirroring_axes, step_fraction=step_fraction, accumulation=accumulation,
-    )
-    return np.asarray(logits, dtype=np.float32)
-
-
-def predict_host_logits(
-    model: PredictionModel,
-    data_channels_first: InputArray,
-    *,
-    patch_size: Sequence[int],
-    num_classes: int,
-    mirroring_axes: Sequence[int] = (),
-    step_fraction: float = 0.5,
-    accumulation: str = "float32",
-) -> LogitArray:
-    """Return ``predict_logits`` in the accumulation dtype: float16 for ``nnunet-fp16``.
-
-    The float16 slabs are already rounded, so the values equal ``predict_logits``
-    exactly while the host volume takes half the memory and no conversion.
     """
     patch, axes = _validate_request(data_channels_first, patch_size, num_classes, mirroring_axes)
     padded, crop = _pad_minimum(data_channels_first, patch)
@@ -294,7 +319,7 @@ def queue_single_tile_slices(
             extent = (group.shape[1], *patch)
             _validate_request(group, extent, num_classes, ())
             padded, crop = _pad_minimum(group, extent)
-            tile = mx.array(np.transpose(padded, (1, 2, 3, 0)))
+            tile = mx.array(np.transpose(cast(HostArray, padded), (1, 2, 3, 0)))
             score = mirrored_prediction(model, tile, (), mx, num_classes=num_classes)
             weights = gaussian[crop[1:]][..., None]
             normalized = normalize(weight(zero, score[crop], weights), weights)
@@ -477,7 +502,7 @@ def predict_labels(
     """Reduce 3-D class logits on Metal, transferring only cropped spatial labels.
 
     Tile order, Gaussian accumulation and final half rounding match
-    ``predict_logits``. Equal normalized values choose the earliest channel.
+    ``predict_host_logits``. Equal normalized values choose the earliest channel.
     This path does not resample logits or average multiple folds.
     """
     from nnunet_mlx.kernels.metal_normalized_labels import INVALID_LABEL
@@ -765,18 +790,17 @@ def _accumulate_logits(
     gaussian = mx.array(weights)[..., None]
     add_weighted_tile = _weighted_tile_adder()
     permutation = (*range(1, padded.ndim), 0)
-    if isinstance(padded, np.ndarray):
-        host_input: HostArray | None = padded
-        volume: array | None = None
-    else:
-        host_input = None
-        volume = mx.transpose(padded, permutation)
+    volume = None if isinstance(padded, (CascadeInput, np.ndarray)) else mx.transpose(
+        padded, permutation,
+    )
 
     def read_tile(slices: tuple[slice, ...]) -> array:
         """Transfer only the requested host tile, including when batching predictions."""
-        if host_input is not None:
+        if isinstance(padded, CascadeInput):
+            return mx.array(padded.tile(slices))
+        if isinstance(padded, np.ndarray):
             return mx.array(
-                np.ascontiguousarray(np.transpose(host_input[(slice(None), *slices)], permutation))
+                np.ascontiguousarray(np.transpose(padded[(slice(None), *slices)], permutation))
             )
         if volume is None:
             raise ContractError("device sliding-window buffer was not initialized")
@@ -1007,6 +1031,8 @@ def _validate_request(
     mirroring_axes: Sequence[int],
 ) -> tuple[tuple[int, ...], tuple[int, ...]]:
     """Validate float32 data, patch dimensions, classes and mirroring axes."""
+    if isinstance(data, CascadeInput):
+        data = data.images
     spatial_dims = data.ndim - 1
     if isinstance(data, np.ndarray):
         valid = data.dtype == np.dtype(np.float32) and bool(np.isfinite(data).all())
@@ -1142,7 +1168,12 @@ def _pad_minimum(
         padding.append((before, total - before))
         crop.append(slice(before, before + size))
     needs_padding = any(before or after for before, after in padding)
-    if isinstance(data, np.ndarray):
+    if isinstance(data, CascadeInput):
+        # Label zero pads every foreground channel with zeros.
+        padded = CascadeInput(
+            np.pad(data.images, padding), np.pad(data.labels, padding[1:]), data.foreground,
+        ) if needs_padding else data
+    elif isinstance(data, np.ndarray):
         padded = np.pad(data, padding) if needs_padding else np.ascontiguousarray(data)
     else:
         mx, _ = import_mlx()

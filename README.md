@@ -188,7 +188,9 @@ nnunet-mlx predict -i imagesTs -o predictions -d 3 -c 3d_fullres
 
 - **Caching:** the first run converts the PyTorch checkpoints to MLX and caches the
   result in `~/.cache/nnunet-mlx` (`NNUNET_MLX_CACHE`); later runs reuse it until a
-  checkpoint changes.
+  checkpoint changes. A successful refresh removes the old conversion unless it
+  contains extra files or symbolic links. In that case the old folder stays beside
+  its replacement under a hidden `.previous-` name.
 - **Model selection:** `-m` takes a trained model folder instead of `-d`/`-c`/`-tr`/`-p`.
 - **Other options:** `-f`, `-chk`, `-step_size`, `--disable_tta`, `--save_probabilities`,
   `--continue_prediction`, `-npp`, `-nps`, `-prev_stage_predictions`, `-num_parts`,
@@ -216,7 +218,7 @@ List the input NIfTI files in `dataset.json` channel-index order.
 For several cases, open `nnunet_mlx.load_model(weights_path="mlx-model")` as a
 context manager. Its `run` takes `image_paths`, `output_dir`, `overwrite=False`
 and `save_probabilities=False`. The mask uses the input grid. Saved probabilities
-use the preprocessed grid.
+use the image reader's array grid.
 
 Keep the complete layout:
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
+from math import prod
 
 from nnunet_mlx.contracts import (
     parse_boolean as _boolean,
@@ -425,3 +426,14 @@ def _validate_topology(
     # The fused maximum equals piecewise LeakyReLU on this range of slopes.
     if not 0 <= spec.leaky_slope <= 1:
         raise ContractError("LeakyReLU negative_slope must be in [0, 1]")
+
+
+def validate_tile(spec: PlainConvUNetSpec | ResidualEncoderUNetSpec, patch: SpatialShape) -> None:
+    """Require each upsampled feature map to align with its encoder skip."""
+    multiples = tuple(prod(axis) for axis in zip(*spec.strides, strict=True))
+    if len(patch) != len(multiples) or any(
+        size < 1 or size % multiple for size, multiple in zip(patch, multiples, strict=True)
+    ):
+        raise ContractError(
+            f"patch_size {patch} must be positive and divisible by network strides {multiples}"
+        )

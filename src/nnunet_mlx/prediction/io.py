@@ -10,15 +10,16 @@ import numpy as np
 import numpy.typing as npt
 
 from nnunet_mlx.data.labels import LabelSemantics
-from nnunet_mlx.data.preprocessing import labelmap_to_one_hot, preprocess_raw_case
+from nnunet_mlx.data.preprocessing import preprocess_raw_case
 from nnunet_mlx.errors import ContractError
 from nnunet_mlx.plans import PlansContract
-from nnunet_mlx.prediction.sliding_window import InputArray
+from nnunet_mlx.prediction.sliding_window import CascadeInput, InputArray
 from nnunet_mlx.storage.imageio import (
     image_reader_input_sidecars,
     read_images,
     read_segmentation,
     segmentation_reader_input_sidecar,
+    validate_segmentation_geometry,
 )
 
 
@@ -27,9 +28,9 @@ class PreparedPredictionInput:
     """Network input for one case: ``data`` is ``(C, *spatial)`` float32.
 
     Channels are the preprocessed image modalities followed, for cascade models, by
-    one one-hot channel per foreground label of the previous stage. ``properties``
+    one binary channel per foreground label, expanded per tile. ``properties``
     carries the geometry and crop records needed to restore the prediction.
-    Direct prediction may retain resampled MLX data; process workers return NumPy.
+    Direct prediction may retain resampled MLX data. Workers return host buffers.
     """
 
     data: InputArray
@@ -106,6 +107,8 @@ def prepare_prediction_input(
         raise ContractError(
             f"model expects {image_channels} image channels, reader produced {int(data.shape[0])}"
         )
+    # Geometry the mask writer cannot reproduce must fail before inference.
+    validate_segmentation_geometry(image_reader_writer, data.shape[1:], properties)
     previous_stage = _read_previous_stage(
         previous_stage_file,
         properties,
@@ -119,10 +122,12 @@ def prepare_prediction_input(
         segmentation_previous_stage=previous_stage,
         prefer_mlx=prefer_mlx,
     )
-    network_input = preprocessed.data
+    network_input: InputArray = preprocessed.data
     if preprocessed.previous_stage is not None:
-        one_hot = labelmap_to_one_hot(preprocessed.previous_stage[0], semantics.all_labels)
-        network_input = np.concatenate((np.asarray(network_input), one_hot))
+        network_input = CascadeInput.prepare(
+            np.asarray(preprocessed.data, dtype=np.float32),
+            preprocessed.previous_stage[0], semantics.all_labels,
+        )
     if max_output_bytes is not None and network_input.nbytes > max_output_bytes:
         raise ContractError(
             "preprocessed case exceeds worker byte allowance; increase max-inflight-bytes"

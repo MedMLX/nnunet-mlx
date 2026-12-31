@@ -418,10 +418,10 @@ def test_runner_does_not_clobber_destination_created_during_prediction(
     target = output / "mask.nii.gz"
     link = os.link
 
-    def raced(staged: Path, destination: Path) -> None:
+    def raced(staged: Path, destination: Path, *, follow_symlinks: bool = True) -> None:
         if destination == target:
             target.write_bytes(b"concurrent writer")
-        link(staged, destination)
+        link(staged, destination, follow_symlinks=follow_symlinks)
 
     monkeypatch.setattr(os, "link", raced)
     with pytest.raises(ModelExecutionError):
@@ -444,10 +444,10 @@ def test_logits_preserve_concurrent_writer(
     logits = tmp_path / "logits.raw"
     link = os.link
 
-    def raced(staged: Path, destination: Path) -> None:
+    def raced(staged: Path, destination: Path, *, follow_symlinks: bool = True) -> None:
         if destination == logits:
             logits.write_bytes(b"other writer")
-        link(staged, destination)
+        link(staged, destination, follow_symlinks=follow_symlinks)
 
     monkeypatch.setattr(os, "link", raced)
     with pytest.raises(ContractError, match="cannot publish logits"):
@@ -886,6 +886,18 @@ def test_siam_runner_predicts_in_canonical_order_and_restores_the_input_grid(
     assert result["details"]["precision"] == "fast-fp32"
     restored = nib.as_closest_canonical(mask)
     assert np.array_equal(restored.dataobj, nib.load(expected["outputs"]["mask"]).dataobj)
+    for unit, scale in (("meter", 0.001), ("micron", 1000.0)):
+        unit_image = nib.Nifti1Image(data, np.diag([scale, scale, scale, 1]) @ affine)
+        unit_image.header.set_xyzt_units(unit)
+        unit_path = tmp_path / f"{unit}.nii.gz"
+        nib.save(unit_image, unit_path)
+        unit_result = siam.run(
+            image_path=unit_path, weights_path=siam_model, fold=1, output_dir=tmp_path / unit,
+        )
+        unit_mask = nib.load(unit_result["outputs"]["mask"])
+        assert unit_mask.header.get_xyzt_units()[0] == "mm"
+        np.testing.assert_allclose(unit_mask.affine, affine, rtol=0, atol=1e-6)
+        np.testing.assert_array_equal(unit_mask.dataobj, mask.dataobj)
     scaled = siam.run(
         image_path=source, weights_path=siam_model, fold=1,
         output_dir=tmp_path / "scaled", voxel_size=1.4,
@@ -1247,12 +1259,14 @@ def test_siam_rejects_source_fp32_and_bad_nifti_inputs(
 
     monkeypatch.setattr(siam, "model_folder", unexpected_weights)
     with pytest.raises(InvalidInputError, match="unsupported precision"):
-        siam.load_model(precision="source-fp32")
+        cast(Callable[..., object], siam.load_model)(precision="source-fp32")
 
     valid = tmp_path / "valid.nii.gz"
     nib.save(nib.Nifti1Image(np.zeros((4, 4, 4), dtype=np.float32), INPUT_AFFINE), valid)
     with pytest.raises(InvalidInputError, match="unsupported precision"):
-        siam.run(image_path=valid, output_dir=tmp_path / "out_fp32", precision="source-fp32")
+        cast(Callable[..., object], siam.run)(
+            image_path=valid, output_dir=tmp_path / "out_fp32", precision="source-fp32",
+        )
 
     corrupt = tmp_path / "corrupt.nii.gz"
     corrupt.write_bytes(b"not-a-nifti")

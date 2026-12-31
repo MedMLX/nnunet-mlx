@@ -5,7 +5,7 @@ from __future__ import annotations
 import zlib
 from collections.abc import Callable
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 
 from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import InvalidInputError
@@ -80,7 +80,7 @@ def validate_arguments(
 def run(
     *, image_path: PathLike, output_dir: PathLike, weights_path: PathLike | None = None,
     overwrite: bool = False, voxel_size: float | None = None, fold: int | None = None,
-    precision: str = "fast-fp32",
+    precision: Literal["fast-fp32", "fast-fp16"] = "fast-fp32",
 ) -> RunResult:
     """Segment head tissues of one MRI or CT volume as SIAM v0.3 does.
 
@@ -106,6 +106,7 @@ def run(
     """
     def predict(image: Path, destination: Path, replace: bool) -> RunResult:
         return medmlx.segment_case(
+            download_id=MODEL["id"] if weights_path is None else None,
             weights_path=lambda: model_folder("siam", weights_path),
             image_paths=[image], output_dir=destination, overwrite=replace,
             folds=None if fold is None else [fold], grid_of="image_path",
@@ -133,7 +134,7 @@ class SiamModel(SingleImageModel):
 
 def load_model(
     *, weights_path: PathLike | None = None, fold: int | None = None,
-    precision: str = "fast-fp32",
+    precision: Literal["fast-fp32", "fast-fp16"] = "fast-fp32",
 ) -> SiamModel:
     """Load SIAM v0.3 for repeated head MRI or CT segmentation."""
     _check_precision(precision)
@@ -147,7 +148,7 @@ def load_model(
 def _segment(
     image_path: PathLike, output_dir: PathLike, overwrite: bool, voxel_size: float | None,
     predict: Callable[[Path, Path, bool], RunResult], *, fold: int | None = None,
-    precision: str = "fast-fp32",
+    precision: Literal["fast-fp32", "fast-fp16"] = "fast-fp32",
 ) -> RunResult:
     """Share input checks, canonicalization and atomic publication across both entry points."""
     from importlib import import_module
@@ -163,6 +164,7 @@ def _segment(
         publish_prediction,
         require_prediction_destination,
     )
+    from nnunet_mlx.siam_v4.geometry import nifti_affine_mm
 
     validate_arguments(voxel_size=voxel_size, precision=precision, fold=fold)
     (source_path,), _ = medmlx.check_request(
@@ -186,11 +188,11 @@ def _segment(
         raise InvalidInputError(str(error)) from error
     try:
         source = nibabel.load(str(source_path))
+        source_affine = nifti_affine_mm(source)
     except (OSError, EOFError, zlib.error, ValueError, image_file_error) as error:
         raise InvalidInputError(f"Cannot read NIfTI image {source_path}: {error}") from error
     if int(source.ndim) != 3:
         raise InvalidInputError(f"SIAM takes one 3-D volume, got shape {source.shape}")
-    source_affine = np.asarray(source.affine, dtype=np.float64)
     if source_affine.shape != (4, 4) or not np.isfinite(source_affine).all():
         raise InvalidInputError(f"SIAM input affine must be a finite 4x4 matrix: {source_path}")
     linear = source_affine[:3, :3]
@@ -211,8 +213,9 @@ def _segment(
     # permuted and flipped, never interpolated, and saved as float32.
     try:
         canonical = source.as_reoriented(ornt)
-        canonical_data = np.asarray(canonical.get_fdata(), dtype=np.float32)
-        zooms = tuple(float(v) for v in source.header.get_zooms()[::-1])
+        canonical_data = canonical.get_fdata(dtype=np.float32, caching="unchanged")
+        affine = nifti_affine_mm(canonical)
+        del canonical, source
     except (
         OSError,
         EOFError,
@@ -222,15 +225,16 @@ def _segment(
         image_file_error,
     ) as error:
         raise InvalidInputError(f"Cannot read NIfTI image {source_path}: {error}") from error
-    affine = np.array(canonical.affine, dtype=np.float64)
     if voxel_size is not None:
         # Upstream overwrites only the diagonal of the canonical affine.
         affine[0, 0] = affine[1, 1] = affine[2, 2] = float(voxel_size)
     output.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".siam-", dir=output) as staging:
         staged_input = Path(staging) / "canonical.nii.gz"
-        save_nifti(nibabel.Nifti1Image(canonical_data, affine), staged_input)
-        del canonical_data
+        staged_image = nibabel.Nifti1Image(canonical_data, affine)
+        staged_image.header.set_xyzt_units("mm")
+        save_nifti(staged_image, staged_input)
+        del staged_image, canonical_data
         result = predict(staged_input, Path(staging) / "out", False)
         staged = nibabel.load(result["outputs"]["mask"])
         labels = np.asarray(staged.dataobj)
@@ -244,7 +248,7 @@ def _segment(
         staged_files = export_prediction(
             RestoredPrediction(np.ascontiguousarray(restored.transpose(2, 1, 0),
                                                      dtype=np.uint16), None),
-            {"nibabel_stuff": {"original_affine": source_affine}, "spacing": zooms},
+            {"nibabel_stuff": {"original_affine": source_affine, "unit": "mm"}},
             Path(staging) / "restored",
             file_ending=".nii.gz", image_reader_writer="NibabelIO", overwrite=False,
             completion_identity=identity,

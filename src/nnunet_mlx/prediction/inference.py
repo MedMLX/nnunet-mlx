@@ -11,7 +11,9 @@ import numpy as np
 import numpy.typing as npt
 
 from nnunet_mlx.errors import ContractError
+from nnunet_mlx.model.topology import PlainConvUNetSpec, ResidualEncoderUNetSpec, validate_tile
 from nnunet_mlx.prediction.sliding_window import (
+    CascadeInput,
     InputArray,
     predict_host_logits,
     queue_single_tile_slices,
@@ -52,7 +54,7 @@ def average_fold_logits(
         num_outputs: Number of network output channels.
         mirroring_axes: Spatial axes for test-time mirroring.
         step_fraction: Sliding-window stride as a fraction of the patch size.
-        accumulation: ``"float32"`` or ``"nnunet-fp16"``; see ``predict_logits``.
+        accumulation: ``"float32"`` or ``"nnunet-fp16"``; see ``predict_host_logits``.
 
     Returns:
         ``(num_outputs, *spatial)`` logits: the fold sum divided by the number of
@@ -322,7 +324,10 @@ def _predict_model_logits(
                 queue_single_tile_slices(model, data, output, patch_size, step_fraction)
                 return output
         for slice_index in range(int(data.shape[1])):
-            output[:, slice_index] = predict(data[:, slice_index])
+            plane = CascadeInput(
+                data.images[:, slice_index], data.labels[slice_index], data.foreground,
+            ) if isinstance(data, CascadeInput) else data[:, slice_index]
+            output[:, slice_index] = predict(plane)
         return output
     return predict(data)
 
@@ -446,10 +451,13 @@ class ArrayPredictor:
             raise ContractError("class inference requires at least two output channels")
         if not models:
             raise ContractError("predictor requires at least one fold model")
+        self.patch_size = tuple(int(value) for value in patch_size)
         for model in models:
             validate_inference_execution(model)
+            spec = getattr(model, "spec", None)
+            if isinstance(spec, PlainConvUNetSpec | ResidualEncoderUNetSpec):
+                validate_tile(spec, self.patch_size)
         self.models = tuple(models)
-        self.patch_size = tuple(int(value) for value in patch_size)
         self.num_outputs = num_outputs
         self.mirroring_axes = tuple(int(axis) for axis in mirroring_axes)
         self.step_fraction = step_fraction

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Sequence
 from typing import Literal, cast
 
 from medmlx_core.declarations import ModelDeclaration
@@ -12,6 +12,9 @@ from medmlx_core.files import PathLike
 from nnunet_mlx import medmlx
 from nnunet_mlx.medmlx_types import RunResult
 from nnunet_mlx.named_models import READINESS
+from nnunet_mlx.training.medmlx import train_folder
+
+train = train_folder
 
 MODEL: ModelDeclaration = {
     "id": "nnunet",
@@ -21,7 +24,7 @@ MODEL: ModelDeclaration = {
     "run": "nnunet_mlx.named_models.folder:run",
     "validate_arguments": "nnunet_mlx.named_models.folder:validate_arguments",
     "cohort": "nnunet_mlx.named_models.folder:load_model",
-    "train": "nnunet_mlx.named_models.folder:train",
+    "train": "nnunet_mlx.training.medmlx:train_folder",
     "requires_weights": True,
     "setup_supported": False,
     "summary": (
@@ -55,7 +58,8 @@ def _resolve_images(
 def validate_arguments(
     *, image_path: PathLike | None, image_paths: Sequence[PathLike] | None,
     folds: Sequence[int | str] | None = None, checkpoint_name: object = "checkpoint_final",
-    precision: str = "fast-fp32", step_fraction: float = 0.5, use_mirroring: bool = True,
+    precision: Literal["fast-fp32", "fast-fp16", "source-fp32"] = "fast-fp32",
+    step_fraction: float = 0.5, use_mirroring: bool = True,
     overwrite: bool = False, save_probabilities: bool = False, **_: object,
 ) -> None:
     """Check the channel input choice and predictor options before weights or images are opened."""
@@ -76,7 +80,7 @@ def run(
     configuration: str | None = None,
     folds: Sequence[int | str] | None = None,
     checkpoint_name: str = "checkpoint_final",
-    precision: str = "fast-fp32",
+    precision: Literal["fast-fp32", "fast-fp16", "source-fp32"] = "fast-fp32",
     step_fraction: float = 0.5,
     use_mirroring: bool = True,
     save_probabilities: bool = False,
@@ -164,7 +168,7 @@ def load_model(
     configuration: str | None = None,
     folds: Sequence[int | str] | None = None,
     checkpoint_name: str = "checkpoint_final",
-    precision: str = "fast-fp32",
+    precision: Literal["fast-fp32", "fast-fp16", "source-fp32"] = "fast-fp32",
     step_fraction: float = 0.5,
     use_mirroring: bool = True,
 ) -> FolderModel:
@@ -179,64 +183,4 @@ def load_model(
             step_fraction=step_fraction,
             use_mirroring=use_mirroring,
         )
-    )
-
-
-def train(
-    *,
-    dataset_dir: PathLike,
-    model_dir: PathLike,
-    work_dir: PathLike,
-    device: str,
-    split: Mapping[str, object],
-    epochs: int,
-    progress: Callable[..., None],
-    stop_requested: Callable[[], bool],
-    initial_model_path: PathLike | None = None,
-    resume: bool = False,
-    configuration: Literal["2d", "3d_fullres"] = "3d_fullres",
-    steps_per_epoch: int = 250,
-    batch_size: int | None = None,
-    learning_rate: float = 1e-3,
-    validate_every: int = 5,
-    seed: int = 0,
-    precision: Literal["float32", "bfloat16"] = "float32",
-    recompute: bool = False,
-    recompute_stages: int = 0,
-    augment: bool = True,
-    spatial_augment: bool = False,
-    focus_label: int | None = None,
-    best_label: int | None = None,
-    cosine_lr: bool = False,
-    compile_step: bool = True,
-) -> dict[str, object]:
-    """Train a 2-D or 3-D nnU-Net model natively on Apple Silicon Metal."""
-    from nnunet_mlx.training.medmlx import train_folder
-
-    return train_folder(
-        dataset_dir=dataset_dir,
-        model_dir=model_dir,
-        work_dir=work_dir,
-        device=device,
-        split=split,
-        epochs=epochs,
-        progress=progress,
-        stop_requested=stop_requested,
-        initial_model_path=initial_model_path,
-        resume=resume,
-        configuration=configuration,
-        steps_per_epoch=steps_per_epoch,
-        batch_size=batch_size,
-        learning_rate=learning_rate,
-        validate_every=validate_every,
-        seed=seed,
-        precision=precision,
-        recompute=recompute,
-        recompute_stages=recompute_stages,
-        augment=augment,
-        spatial_augment=spatial_augment,
-        focus_label=focus_label,
-        best_label=best_label,
-        cosine_lr=cosine_lr,
-        compile_step=compile_step,
     )

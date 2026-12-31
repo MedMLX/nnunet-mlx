@@ -12,7 +12,10 @@ from hypothesis import strategies as st
 from nnunet_mlx.data.resampling import resample_probabilities_or_data
 from nnunet_mlx.kernels.metal_restore import resample_class_logits_argmax_optimized
 from nnunet_mlx.plans import ResamplingContract
-from nnunet_mlx.prediction.restore import resample_class_logits_argmax_parallel
+from nnunet_mlx.prediction.restore import (
+    resample_class_logits_argmax_parallel,
+    separate_plane_argmax,
+)
 
 _size = st.integers(1, 13)
 
@@ -61,7 +64,11 @@ def test_separate_axis_restoration_matches_pinned_nnunet(
     )
     contract = ResamplingContract("resample_data_or_seg_to_shape", order, order_z, True)
     restored = resample_probabilities_or_data(logits, *args, contract)
-    labels = resample_class_logits_argmax_parallel(logits, *args, contract)
+    labels = (
+        separate_plane_argmax(logits, target_shape, axis, order=order)
+        if order_z == 0 and source_shape != target_shape
+        else resample_class_logits_argmax_parallel(logits, *args, contract)
+    )
     np.testing.assert_array_equal(restored, expected.astype(np.float32), strict=True)
     np.testing.assert_array_equal(labels, np.argmax(expected, axis=0).astype(np.uint16),
                                   strict=True)

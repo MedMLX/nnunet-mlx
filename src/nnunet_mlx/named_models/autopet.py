@@ -78,6 +78,7 @@ def run(
     """
     channels = input_channels(image_paths, CHANNELS)
     return medmlx.segment_case(
+        download_id=MODEL["id"] if weights_path is None else None,
         weights_path=lambda: model_folder("nnunet-autopet", weights_path),
         image_paths=list(channels.values()), output_dir=output_dir,
         configuration=_CONFIGURATION, overwrite=overwrite,

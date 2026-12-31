@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING, cast
 
@@ -200,21 +199,13 @@ class FusedRestoreRangeError(Exception):
     """Raised when finite logits exceed the stable fused-restoration magnitude bound."""
 
 
-@dataclass(frozen=True, slots=True)
-class FusedRestoreSupport:
-    """Whether the fused path is admitted and, if not, the reason it was declined."""
-
-    eligible: bool
-    reason: str | None = None
-
-
 def assess_fused_class_restore(
     logits: HostArray,
     new_shape: Sequence[int],
     current_spacing: Sequence[float],
     new_spacing: Sequence[float],
     contract: ResamplingContract,
-) -> FusedRestoreSupport:
+) -> bool:
     """Return the strict support decision without attempting the Metal kernel.
 
     The supported case is finite float32 or float16 CXYZ class logits, order-1
@@ -231,24 +222,20 @@ def assess_fused_class_restore(
         or int(values.shape[0]) < 1
         or any(int(value) < 1 for value in values.shape[1:])
     ):
-        return FusedRestoreSupport(False, "fused restoration requires non-empty CXYZ logits")
+        return False
     if values.dtype not in (np.dtype(np.float32), np.dtype(np.float16)):
-        return FusedRestoreSupport(False, "fused restoration requires float32 or float16 logits")
+        return False
     if int(values.shape[0]) > np.iinfo(np.uint16).max + 1:
-        return FusedRestoreSupport(False, "fused restoration exceeds the uint16 label range")
+        return False
     if contract.function_name != "resample_data_or_seg_to_shape" or contract.order != 1:
-        return FusedRestoreSupport(False, "fused restoration requires pinned order-1 resampling")
+        return False
     _validate_index_range(values.shape, target_shape)
     if values.shape[1:] == target_shape:
         validate_spacing(current_spacing, name="current spacing")
         validate_spacing(new_spacing, name="new spacing")
     elif plan_separate_axis(current_spacing, new_spacing, contract) is not None:
-        return FusedRestoreSupport(False, "fused restoration does not support separate-Z")
-    if not _within_fused_range(values):
-        return FusedRestoreSupport(
-            False, "fused restoration logits exceed the stable magnitude range"
-        )
-    return FusedRestoreSupport(True)
+        return False
+    return _within_fused_range(values)
 
 
 def resample_class_logits_argmax_optimized(
@@ -274,12 +261,12 @@ def resample_class_logits_argmax_optimized(
         contract,
     )
     if (
-        support.eligible
+        support
         and int(values.shape[0]) * math.prod(target_shape) >= MINIMUM_FUSED_CLASS_VOXELS
     ):
         return _run_metal_kernel(values, target_shape)
     return resample_class_logits_argmax_parallel(
-        values, target_shape, current_spacing, new_spacing, contract, automatic=True,
+        values, target_shape, current_spacing, new_spacing, contract,
     )
 
 

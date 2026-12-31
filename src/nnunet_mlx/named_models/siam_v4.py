@@ -7,11 +7,10 @@ import os
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Self, cast
+from typing import TYPE_CHECKING, Literal, Self, cast
 
 from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import (
-    AssetNotReadyError,
     InvalidInputError,
     MissingDependencyError,
     ModelExecutionError,
@@ -23,6 +22,7 @@ from nnunet_mlx.contracts import parse_boolean
 from nnunet_mlx.errors import ContractError
 from nnunet_mlx.named_models import READINESS, CheckpointSource
 from nnunet_mlx.plans import read_json_object
+from nnunet_mlx.siam_v4 import CaseInputError
 from nnunet_mlx.siam_v4.catalog import (
     TISSUE_LABELS,
     UPSTREAM_NNUNET_COMMIT,
@@ -131,6 +131,8 @@ def _validate_case_options(
     continue_existing: bool,
     plan: ModelPlan,
 ) -> tuple[Path, Path]:
+    from medmlx_core.volumes import inspect_volume
+
     from nnunet_mlx.medmlx import NIFTI_ENDINGS
     from nnunet_mlx.siam_v4.geometry import validate_zoom_options
 
@@ -169,6 +171,7 @@ def _validate_case_options(
         out = Path(output_dir).expanduser()
         if out.exists() and not out.is_dir():
             raise ContractError(f"output_dir must be a directory: {out}")
+        inspect_volume(source)
         return source, out
     except ContractError as error:
         raise InvalidInputError(str(error)) from error
@@ -191,7 +194,7 @@ def _build_run_result(
 ) -> RunResult[dict[str, object]]:
     from nnunet_mlx.siam_v4.regroup import load_label_table
 
-    tissue_label_items: list[dict[str, object]] = [
+    tissue_label_items: list[OutputLabel] = [
         {"value": value, "name": name} for value, name in sorted(TISSUE_LABELS.items())
     ]
     outputs: dict[str, str] = {"mask": result.tissue_path.resolve().as_posix()}
@@ -200,10 +203,7 @@ def _build_run_result(
             kind="label_map",
             coordinate_space="image_physical",
             grid_of="image_path",
-            labels=[
-                {"value": cast(int, item["value"]), "name": cast(str, item["name"])}
-                for item in tissue_label_items
-            ],
+            labels=tissue_label_items,
         )
     }
     if result.first_stage_path is not None:
@@ -212,10 +212,7 @@ def _build_run_result(
             kind="label_map",
             coordinate_space="image_physical",
             grid_of="image_path",
-            labels=[
-                {"value": cast(int, item["value"]), "name": cast(str, item["name"])}
-                for item in tissue_label_items
-            ],
+            labels=tissue_label_items,
         )
     if result.probabilities_path is not None:
         outputs["probabilities"] = result.probabilities_path.resolve().as_posix()
@@ -229,10 +226,7 @@ def _build_run_result(
         artifacts["highres_mask"] = artifact(
             kind="label_map",
             coordinate_space="image_physical",
-            labels=[
-                {"value": cast(int, item["value"]), "name": cast(str, item["name"])}
-                for item in tissue_label_items
-            ],
+            labels=tissue_label_items,
         )
     region_dataset_jsons = {
         rspec.region_name: weights_root / rspec.rel_dir / "dataset.json"
@@ -359,8 +353,8 @@ def _build_run_result(
 
 def _execute_case(
     *,
-    image_path: PathLike,
-    output_dir: PathLike,
+    image_path: Path,
+    output_dir: Path,
     weights_root: Path,
     weights_revision: str | None,
     plan: ModelPlan,
@@ -378,23 +372,10 @@ def _execute_case(
 ) -> RunResult[dict[str, object]]:
     from nnunet_mlx.siam_v4.engine import run_pipeline
 
-    source, out = _validate_case_options(
-        image_path=image_path,
-        output_dir=output_dir,
-        overwrite=overwrite,
-        zoom=zoom,
-        zoom_highres_only=zoom_highres_only,
-        save_probabilities=save_probabilities,
-        save_highres=save_highres,
-        regroup_regions=regroup_regions,
-        slicer_scene=slicer_scene,
-        continue_existing=continue_existing,
-        plan=plan,
-    )
     try:
         result = run_pipeline(
-            image_path=source,
-            output_dir=out,
+            image_path=image_path,
+            output_dir=output_dir,
             weights_root=weights_root,
             weights_revision=weights_revision,
             plan=plan,
@@ -409,20 +390,10 @@ def _execute_case(
             overwrite=overwrite,
             continue_existing=continue_existing,
         )
-    except (AssetNotReadyError, InvalidInputError, MissingDependencyError):
-        raise
+    except CaseInputError as error:
+        raise InvalidInputError(str(error)) from error
     except ContractError as error:
-        msg = str(error)
-        if (
-            "already exist" in msg
-            or "must differ" in msg
-            or "zoom" in msg
-            or "3-D" in msg
-            or "regroup" in msg
-            or "affine" in msg.lower()
-        ):
-            raise InvalidInputError(msg) from error
-        raise ModelExecutionError(msg) from error
+        raise ModelExecutionError(str(error)) from error
 
     return _build_run_result(
         result,
@@ -498,7 +469,7 @@ def run(
     save_highres: bool = False,
     regroup_regions: bool = False,
     slicer_scene: bool = False,
-    precision: str = "fast-fp32",
+    precision: Literal["fast-fp32", "fast-fp16"] = "fast-fp32",
     continue_existing: bool = False,
 ) -> RunResult[dict[str, object]]:
     """Segment head tissues and optional sub-regions of one MRI or CT volume as SIAM v4 does.
@@ -552,7 +523,7 @@ def run(
         regroup_regions=regroup_regions,
         precision=precision,
     )
-    _validate_case_options(
+    source, out = _validate_case_options(
         image_path=image_path,
         output_dir=output_dir,
         overwrite=overwrite,
@@ -566,6 +537,18 @@ def run(
         plan=plan,
     )
 
+    from nnunet_mlx.siam_v4.engine import check_pipeline_destinations
+
+    # Recheck in run_pipeline after a possible download and for direct engine callers.
+    try:
+        check_pipeline_destinations(
+            source, out, plan, save_probabilities=save_probabilities,
+            save_highres=save_highres, regroup_regions=regroup_regions,
+            slicer_scene=slicer_scene, overwrite=overwrite or continue_existing,
+        )
+    except ContractError as error:
+        raise InvalidInputError(str(error)) from error
+
     try:
         backend = runtime_info().backend
     except ContractError as error:
@@ -573,8 +556,8 @@ def run(
 
     weights_root, resolved_revision = ensure_plan_weights(plan, weights_path=weights_path)
     return _execute_case(
-        image_path=image_path,
-        output_dir=output_dir,
+        image_path=source,
+        output_dir=out,
         weights_root=weights_root,
         weights_revision=resolved_revision,
         plan=plan,
@@ -632,9 +615,22 @@ class SiamV4Model:
         if self._closed:
             raise RuntimeError("SIAM v4 model is closed")
         effective_regroup = self._regroup_regions if regroup_regions is None else regroup_regions
-        return _execute_case(
+        source, out = _validate_case_options(
             image_path=image_path,
             output_dir=output_dir,
+            overwrite=overwrite,
+            zoom=zoom,
+            zoom_highres_only=zoom_highres_only,
+            save_probabilities=save_probabilities,
+            save_highres=save_highres,
+            regroup_regions=effective_regroup,
+            slicer_scene=slicer_scene,
+            continue_existing=continue_existing,
+            plan=self._plan,
+        )
+        return _execute_case(
+            image_path=source,
+            output_dir=out,
             weights_root=self._weights_root,
             weights_revision=self._weights_revision,
             plan=self._plan,
@@ -679,7 +675,7 @@ def load_model(
     regions: str | Sequence[str] = "none",
     nb_fold: int = 0,
     regroup_regions: bool = False,
-    precision: str = "fast-fp32",
+    precision: Literal["fast-fp32", "fast-fp16"] = "fast-fp32",
 ) -> SiamV4Model:
     """Prepare SIAM v4 weights and plan once for cohort or warm-session inference.
 

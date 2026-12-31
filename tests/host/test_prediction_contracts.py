@@ -415,10 +415,10 @@ def _check_competing_publication(
     target = tmp_path / f"case{suffix}"
     link = os.link
 
-    def competing_link(source: Path, destination: Path) -> None:
+    def competing_link(source: Path, destination: Path, *, follow_symlinks: bool = True) -> None:
         if destination == target:
             target.write_bytes(contents)
-        link(source, destination)
+        link(source, destination, follow_symlinks=follow_symlinks)
 
     monkeypatch.setattr(os, "link", competing_link)
     with pytest.raises(ContractError):
@@ -710,10 +710,10 @@ def test_postprocessing_rejects_aliases_dirs_and_stages_atomically(
     raced_json = raced_out.with_suffix(".json")
     real_link = os.link
 
-    def competing_link(src: Path, dst: Path) -> None:
+    def competing_link(src: Path, dst: Path, *, follow_symlinks: bool = True) -> None:
         if dst == raced_json:
             raced_json.write_bytes(b"competitor")
-        real_link(src, dst)
+        real_link(src, dst, follow_symlinks=follow_symlinks)
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(os, "link", competing_link)
@@ -737,6 +737,32 @@ class _StubModel:
 
     def __call__(self, values: array) -> array:
         raise AssertionError("pipeline preflight tests must not execute inference")
+
+
+def test_predictor_rejects_misaligned_tiles(tiny_spec: PlainConvUNetSpec) -> None:
+    from nnunet_mlx.prediction.inference import ArrayPredictor
+
+    spec = replace(
+        tiny_spec, features=(4, 8, 16), kernel_sizes=((3, 3, 3),) * 3,
+        strides=((1, 1, 1), (1, 2, 2), (2, 2, 2)), encoder_convs=(2, 2, 2), decoder_convs=(2, 2),
+    )
+    model = _StubModel(spec)
+    with pytest.raises(ContractError, match="divisible"):
+        ArrayPredictor([model], patch_size=(10, 18, 14), num_outputs=3)
+    predictor = ArrayPredictor([model], patch_size=(10, 16, 12), num_outputs=3)
+    assert predictor.patch_size == (10, 16, 12)
+
+
+def test_all_zero_case_preserves_the_full_grid_with_masked_normalization() -> None:
+    plans = PlansContract.from_payload(raw_inference_fixture()[0], configuration="3d_fullres")
+    plans = replace(plans, configuration=replace(
+        plans.configuration, normalization_schemes=("ZScoreNormalization",),
+        use_mask_for_norm=(True,),
+    ))
+    data = np.zeros((1, 3, 4, 5), dtype=np.float32)
+    case = preprocess_raw_case(data, {"spacing": (1, 1, 1)}, plans)
+    assert case.geometry.bounding_box == ((0, 5), (0, 3), (0, 4))
+    np.testing.assert_array_equal(case.data, np.zeros((1, 5, 3, 4), dtype=np.float32))
 
 
 def _tiff_cascade_predictor(folder: Path, spec: PlainConvUNetSpec) -> ModelFolderPredictor:

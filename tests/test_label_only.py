@@ -13,8 +13,8 @@ from nnunet_reference.oracle.network import real_image_input
 
 from nnunet_mlx.errors import ContractError
 from nnunet_mlx.prediction.sliding_window import (
+    predict_host_logits,
     predict_labels,
-    predict_logits,
     visit_validation_label_slabs,
 )
 
@@ -39,7 +39,7 @@ def test_label_only_matches_normalized_host_logits(
         return mx.concatenate((values, -values, mx.zeros(values.shape) + 1e-5), axis=-1)
 
     data = real_image_input(shape, 1)
-    expected = predict_logits(
+    expected = predict_host_logits(
         model, data, patch_size=(4, 4, 4), num_classes=3,
         step_fraction=0.5, accumulation=accumulation,
     ).argmax(axis=0).astype(np.uint16)
@@ -263,4 +263,4 @@ def test_slab_normalizer_rejects_nonpositive_or_nonfinite_weights(
 
     data = np.ones((1, 4, 4, 4), dtype=np.float32)
     with pytest.raises(ContractError, match="non-finite logits"):
-        predict_logits(model, data, patch_size=(4, 4, 4), num_classes=2)
+        predict_host_logits(model, data, patch_size=(4, 4, 4), num_classes=2)

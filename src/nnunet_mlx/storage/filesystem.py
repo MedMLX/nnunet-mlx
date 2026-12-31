@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import errno
 import os
 import shutil
 import sys
@@ -10,9 +9,10 @@ import tempfile
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 
+from medmlx_core.files import publish_new_files
+
 from nnunet_mlx.errors import ContractError
 
-_NO_HARD_LINKS = frozenset({errno.ENOTSUP, errno.EOPNOTSUPP, errno.EPERM})
 _PC_CASE_SENSITIVE = 11  # <sys/unistd.h> on macOS; absent from os.pathconf_names.
 
 
@@ -64,39 +64,13 @@ def publish_files(
         for source, target in pairs:
             source.replace(target)
         return
-    published: list[tuple[Path, tuple[int, int]]] = []
+    files = {target: source for source, target in pairs}
+    if len(files) != len(pairs):
+        raise ContractError(f"cannot publish {name} with duplicate output paths")
     try:
-        for source, target in pairs:
-            try:
-                os.link(source, target)
-            except OSError as error:
-                if error.errno not in _NO_HARD_LINKS:
-                    raise
-                _copy_to_new_file(source, target)
-            published.append((target, _content_stamp(target)))
+        publish_new_files(files)
     except OSError as error:
-        for target, stamp in reversed(published):
-            if target.exists() and _content_stamp(target) == stamp:
-                target.unlink()
         raise ContractError(f"cannot publish {name} without overwrite: {error}") from error
-
-
-def _copy_to_new_file(source: Path, target: Path) -> None:
-    """Copy into an exclusively created file, removing a partial copy on failure."""
-    with source.open("rb") as staged, target.open("xb") as stream:
-        try:
-            shutil.copyfileobj(staged, stream)
-        except BaseException:
-            target.unlink()
-            raise
-    metadata = source.stat()
-    os.utime(target, ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
-
-
-def _content_stamp(path: Path) -> tuple[int, int]:
-    """Identify published content by size and modification time."""
-    metadata = path.stat()
-    return metadata.st_size, metadata.st_mtime_ns
 
 
 def require_distinct_outputs(names: Iterable[str], folder: Path) -> None:

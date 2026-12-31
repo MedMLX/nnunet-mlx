@@ -47,6 +47,7 @@ dependencies = [
   "nibabel>=5.3,<6",
   "numpy>=2.0,<3",
   "packaging>=24,<27",
+  # Keep the transitive Pillow dependency of scikit-image on the patched release.
   "pillow>=13.0.0,<14",
   "safetensors>=0.6,<1",
   "scikit-image>=0.26.0,<1",
@@ -186,8 +187,6 @@ required-environments = ["sys_platform == 'darwin' and platform_machine == 'arm6
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/nnunet_mlx"]
-# Oracle comparisons, benchmarks, and proofs run from a source checkout only.
-exclude = []
 
 
 [tool.pytest.ini_options]
@@ -232,4 +231,3 @@ only-include = [
   "LICENSE",
   "THIRD_PARTY_NOTICES.md",
 ]
-exclude = []

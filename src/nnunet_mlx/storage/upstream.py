@@ -21,6 +21,7 @@ import pickle
 import re
 import shutil
 import stat
+import warnings
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
@@ -517,9 +518,9 @@ def cached_conversion(
     while it came from the same folder, holds the requested folds, and each source
     checkpoint keeps its recorded stamp, source JSON metadata is unchanged, and all
     payload files exist. A conversion-contract revision also forces rebuilding. Every
-    available fold is converted for later fold selections. An obsolete cache owned by
-    this source is parked beside its replacement, not deleted. Backups use disk space
-    until removed. If exclusive rename is unsupported or the existing directory cannot
+    available fold is converted for later fold selections. After a successful refresh,
+    obsolete conversions are removed only when they contain just the expected files.
+    If exclusive rename is unsupported or the existing directory cannot
     be identified as this source's conversion, the files are preserved and the command
     reports an error; choose another cache.
     """
@@ -654,8 +655,35 @@ def _rename_cache_exclusive(source: Path, target: Path) -> None:
         raise OSError(detail, os.strerror(detail), target)
 
 
+def _discard_previous_conversion(previous: Path, folder: Path) -> None:
+    """Keep parked generations with unrecognized files or links for manual recovery."""
+    manifest = _owned_cache_manifest(previous, folder)
+    if manifest is None:
+        return
+    expected = {".source", CONVERSION_FILENAME, "plans.json", "dataset.json"}
+    for entry in cast(list[dict[str, object]], manifest["folds"]):
+        fold = str(entry.get("fold"))
+        if not re.fullmatch(r"all|[0-9]+", fold) or entry.get("checkpoint") != MLX_CHECKPOINT:
+            return
+        checkpoint = f"fold_{fold}/{MLX_CHECKPOINT}"
+        expected.update((f"fold_{fold}", checkpoint, f"{checkpoint}/weights.safetensors",
+                         f"{checkpoint}/state.json"))
+    paths = list(previous.rglob("*"))
+    for path in paths:
+        if path.is_symlink() or path.relative_to(previous).as_posix() not in expected:
+            return
+    # Only remove files we recognized. A concurrently added file keeps its directory.
+    for path in sorted(paths, key=lambda p: len(p.parts), reverse=True):
+        if path.is_dir():
+            path.rmdir()
+        else:
+            path.unlink()
+    previous.rmdir()
+    previous.parent.rmdir()
+
+
 def _publish_cache_refresh(staged: Path, target: Path, folder: Path) -> None:
-    """Publish a complete generation under the cache lock, preserving an owned original."""
+    """Retain the old generation until exclusive publication succeeds."""
     _require_cache_ownership(target, folder)
     previous: Path | None = None
     if target.exists():
@@ -680,6 +708,11 @@ def _publish_cache_refresh(staged: Path, target: Path, folder: Path) -> None:
                 ) from error
             previous.parent.rmdir()
         raise ContractError(f"cannot publish conversion cache {target}: {error}") from error
+    if previous is not None:
+        try:
+            _discard_previous_conversion(previous, folder)
+        except OSError as error:
+            warnings.warn(f"cannot clean previous conversion at {previous}: {error}", stacklevel=2)
 
 
 def _conversion_is_current(

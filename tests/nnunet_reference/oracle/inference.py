@@ -56,7 +56,7 @@ def run_sliding_window_parity(
     predictor's default float16 buffer. The pass gate is raw-logit allclose.
     """
 
-    from nnunet_mlx.prediction.sliding_window import predict_logits
+    from nnunet_mlx.prediction.sliding_window import predict_host_logits
 
     source = build_torch_plain_conv_unet(spec, seed=seed)
     from nnunet_mlx.model.network import PlainConvUNet
@@ -72,14 +72,14 @@ def run_sliding_window_parity(
         mirror_axes=mirror_axes,
         step_fraction=step_fraction,
     )
-    actual = predict_logits(
+    actual = predict_host_logits(
         candidate,
         values,
         patch_size=patch,
         num_classes=spec.num_classes,
         mirroring_axes=mirror_axes,
         step_fraction=step_fraction,
-    )
+    ).astype(np.float32, copy=False)
     return ForwardParityResult(
         expected=expected,
         actual=actual,

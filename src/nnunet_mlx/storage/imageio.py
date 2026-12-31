@@ -8,6 +8,7 @@ import os
 import warnings
 from collections.abc import Mapping, Sequence
 from importlib import import_module
+from itertools import product
 from math import prod
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast
@@ -31,6 +32,8 @@ type StoredLabels = npt.NDArray[np.uint8 | np.uint16]
 _MIN_BLOCK_GZIP_BYTES = 8 << 20
 _MAX_BLOCK_GZIP_BYTES = 512 << 20
 _DIRECTION_TOLERANCE = 1e-5
+# Channels are stacked by array index, so larger offsets would misalign the anatomy.
+_CHANNEL_TOLERANCE_VOXELS = 0.1
 _UNIT_TO_MM = {0: 1.0, 1: 1000.0, 2: 1.0, 3: 0.001}
 
 
@@ -134,8 +137,10 @@ def read_images(
     Complex input images are rejected before any real-valued conversion.
     Two-dimensional images use a singleton depth. For TIFF modalities, spacing
     comes from the first modality's case JSON sidecar, defaulting to unit spacing
-    with a warning if absent. With ``strict_geometry``, NIfTI modalities must
-    have matching source affines and, when reoriented, matching active affines.
+    with a warning if absent. Medical-image modalities must share shape, spacing
+    and, after any reorientation, voxel positions within a tenth of the smallest
+    voxel spacing. With ``strict_geometry``, Nibabel channels must also share
+    their original and active affines.
     """
     reader = resolve_image_reader(reader_name)
     data, properties = _read_voxels(
@@ -185,7 +190,11 @@ def read_exported_segmentation(
 def validate_segmentation_geometry(
     reader_name: str, shape: tuple[int, ...], properties: Mapping[str, object],
 ) -> None:
-    """Validate export shape and geometry metadata without scanning voxel values."""
+    """Validate export shape and geometry metadata without scanning voxel values.
+
+    NIfTI masks take their grid from the source affine, so the header spacing used
+    for preprocessing may differ from the affine's voxel sizes, as in nnU-Net.
+    """
     if len(shape) != 3:
         raise ContractError("export segmentation must be an integer XYZ array")
     reader = resolve_image_reader(reader_name)
@@ -204,18 +213,9 @@ def validate_segmentation_geometry(
         _three_positive_floats(properties.get("spacing"), name="TIFF spacing")
         return
     geometry = _mapping(properties.get("nibabel_stuff"), name="nibabel_stuff")
-    original_affine = _affine(geometry.get("original_affine"), name="Nibabel original affine")
-    active_affine = (
+    _affine(geometry.get("original_affine"), name="Nibabel original affine")
+    if reader == "NibabelIOWithReorient":
         _affine(geometry.get("reoriented_affine"), name="Nibabel reoriented affine")
-        if reader == "NibabelIOWithReorient"
-        else original_affine
-    )
-    if "spacing" in properties:
-        expected_spacing = _three_positive_floats(properties.get("spacing"), name="spacing")
-        norms = np.linalg.norm(active_affine[:3, :3], axis=0)
-        affine_spacing = tuple(float(value) for value in norms[::-1])
-        if not _same_spacing(affine_spacing, expected_spacing):
-            raise ContractError("segmentation has different spacing")
 
 
 def _read_voxels(
@@ -307,10 +307,10 @@ def _read_sitk_images(
     Each 2-D file becomes one channel with a singleton Z axis and the upstream
     placeholder spacing ``(max_spacing * 999, sy, sx)``; 4-D files already carry
     channels. Spacing is reversed from SimpleITK's (x, y, z) to nnU-Net's (z, y, x).
-    All files must share shape and geometry. The raw SimpleITK spacing, origin and
-    direction are kept under ``sitk_stuff`` for export. When ``reorient`` is true
-    (``SimpleITKIOWithReorient``), each image is reoriented to RAS with SimpleITK
-    ``DICOMOrient`` and its original orientation code is saved for write-back.
+    All files must share shape, spacing and voxel positions. The first file's spacing,
+    origin and direction are kept under ``sitk_stuff`` for export. When ``reorient`` is
+    true (``SimpleITKIOWithReorient``), each image is reoriented to RAS with SimpleITK
+    ``DICOMOrient`` and the first file's orientation code is saved for write-back.
     """
 
     paths = _input_paths(image_files)
@@ -319,7 +319,7 @@ def _read_sitk_images(
     spacings: list[tuple[float, ...]] = []
     origins: list[tuple[float, ...]] = []
     directions: list[tuple[float, ...]] = []
-    original_orientations: list[str] = []
+    original_orientation: str | None = None
     nnunet_spacings: list[tuple[float, float, float]] = []
     for path in paths:
         fast = None if reorient else _try_read_sitk_nifti_fast(path, label_data=label_data)
@@ -343,13 +343,12 @@ def _read_sitk_images(
                         f"SimpleITKIOWithReorient requires 3-D inputs, "
                         f"got {image.GetDimension()}-D"
                     )
-                original_orientations.append(
-                    str(
+                if original_orientation is None:
+                    original_orientation = str(
                         sitk.DICOMOrientImageFilter_GetOrientationFromDirectionCosines(
                             image.GetDirection()
                         )
                     )
-                )
                 image = sitk.DICOMOrient(image, "RAS")
             spacing = tuple(float(value) for value in image.GetSpacing())
             origin = tuple(float(value) for value in image.GetOrigin())
@@ -375,24 +374,19 @@ def _read_sitk_images(
         directions.append(direction)
         nnunet_spacings.append(cast(tuple[float, float, float], nnunet_spacing))
     _require_same_shapes(arrays)
-    for spacing, origin, direction in zip(spacings[1:], origins[1:], directions[1:], strict=True):
-        for name, same in (
-            ("spacing", _same_spacing(spacings[0], spacing)),
-            ("origin", _same_origin(origins[0], origin, spacings[0])),
-            ("direction", _same_direction(directions[0], direction)),
-        ):
-            if not same:
-                raise ContractError(f"input modalities have different {name}")
-    if reorient and any(code != original_orientations[0] for code in original_orientations[1:]):
-        raise ContractError("input modalities have different SimpleITK orientations")
+    _require_same_spacings(spacings)
+    _require_same_positions(
+        [_sitk_grid(*grid) for grid in zip(spacings, origins, directions, strict=True)],
+        arrays[0].shape, paths,
+    )
     data = arrays[0] if label_data else _stack_finite(arrays)
     sitk_stuff: dict[str, object] = {
         "spacing": spacings[0],
         "origin": origins[0],
         "direction": directions[0],
     }
-    if reorient:
-        sitk_stuff["original_orientation"] = original_orientations[0]
+    if original_orientation is not None:
+        sitk_stuff["original_orientation"] = original_orientation
     properties: dict[str, object] = {
         "sitk_stuff": sitk_stuff,
         "spacing": nnunet_spacings[0],
@@ -612,7 +606,8 @@ def _read_nibabel_images(
     With ``reorient`` volumes are first brought to the closest canonical (RAS+)
     axis order; both original and reoriented affines are stored under
     ``nibabel_stuff`` so export can restore the source orientation. Spacing is the
-    header zooms reversed to (z, y, x). Shape and spacing must match across files.
+    header zooms reversed to (z, y, x). Shape, spacing and voxel positions must match
+    across files.
     """
     paths = _input_paths(image_files)
     narrow_wide = not label_data and len(paths) > 1
@@ -622,17 +617,12 @@ def _read_nibabel_images(
         strict=True,
     )
     _require_same_shapes(arrays)
-    if any(not _same_spacing(spacings[0], spacing) for spacing in spacings[1:]):
-        raise ContractError("input modalities have different spacing")
+    _require_same_spacings(spacings)
     if strict_geometry:
-        compared = [("original affine", original_affines)]
-        if reorient:
-            compared.append(("reoriented affine", active_affines))
-        for name, affines in compared:
-            if any(not _same_affine(affines[0], affine) for affine in affines[1:]):
-                raise ContractError(f"input modalities have different {name}")
-    else:
-        _warn_different_affines(active_affines, paths)
+        for name, grids in (("original", original_affines), ("reoriented", active_affines)):
+            if any(not _same_affine(grids[0], grid) for grid in grids[1:]):
+                raise ContractError(f"input modalities have different {name} affine")
+    _require_same_positions(active_affines, arrays[0].shape, paths)
     geometry: dict[str, object] = {"original_affine": original_affines[0]}
     if reorient:
         geometry["reoriented_affine"] = active_affines[0]
@@ -881,6 +871,8 @@ def _write_nibabel_segmentation(
         if reorient else None
     )
     image = nifti_label_image(segmentation, original_affine, reoriented_affine=reoriented_affine)
+    if geometry.get("unit") == "mm":
+        cast(_Nifti1Header, image.header).set_xyzt_units("mm")
     output_affine = image.affine
     if reorient and (output_affine is None or not _same_affine(original_affine, output_affine)):
         warnings.warn(
@@ -921,6 +913,44 @@ def _require_same_shapes(arrays: Sequence[HostArray]) -> None:
         raise ContractError(f"input modalities have different shapes: {shapes}")
 
 
+def _require_same_spacings(spacings: Sequence[tuple[float, ...]]) -> None:
+    """Reject input modalities with different voxel spacings."""
+    if any(not _same_spacing(spacings[0], spacing) for spacing in spacings[1:]):
+        raise ContractError("input modalities have different spacing")
+
+
+def _sitk_grid(
+    spacing: tuple[float, ...], origin: tuple[float, ...], direction: tuple[float, ...],
+) -> npt.NDArray[np.float64]:
+    """Return the ``(axes, axes + 1)`` index-to-world matrix of the spatial axes."""
+    axes = min(len(spacing), 3)
+    matrix = np.asarray(direction, dtype=np.float64).reshape(len(spacing), -1)[:axes, :axes]
+    return np.column_stack((matrix * np.asarray(spacing[:axes]), origin[:axes]))
+
+
+def _require_same_positions(
+    grids: Sequence[npt.NDArray[np.float64]], shape: tuple[int, ...], paths: Sequence[Path],
+) -> None:
+    """Reject modalities whose voxels lie apart from the first modality's.
+
+    ``grids`` hold index-to-world matrices in (x, y, z) index order and ``shape`` is the
+    ``(C, Z, Y, X)`` array shape. The offset between two grids is largest at a corner.
+    """
+    if len(grids) == 1:
+        return
+    first = grids[0][:3]
+    axes = first.shape[1] - 1
+    corners = np.array([
+        (*corner, 1) for corner in product(*((0, size - 1) for size in shape[:0:-1][:axes]))
+    ], dtype=np.float64)
+    limit = _CHANNEL_TOLERANCE_VOXELS * np.linalg.norm(first[:, :axes], axis=0).min()
+    for path, grid in zip(paths[1:], grids[1:], strict=True):
+        if np.linalg.norm(corners @ (grid[:3] - first).T, axis=1).max() > limit:
+            raise ContractError(
+                f"input modalities have different voxel positions: {paths[0].name}, {path.name}"
+            )
+
+
 def _same_spacing(left: npt.ArrayLike, right: npt.ArrayLike) -> bool:
     """Compare voxel spacings with nnU-Net's ``np.allclose`` defaults."""
     return np.shape(left) == np.shape(right) and bool(np.allclose(left, right))
@@ -956,18 +986,6 @@ def _same_affine(left: npt.NDArray[np.float64], right: npt.NDArray[np.float64]) 
     )
 
 
-def _warn_different_affines(
-    affines: Sequence[npt.NDArray[np.float64]], paths: Sequence[Path]
-) -> None:
-    """Warn when Nibabel modality affines differ."""
-    if any(not _same_affine(affines[0], affine) for affine in affines[1:]):
-        warnings.warn(
-            f"input modalities have different Nibabel affines: {[path.name for path in paths]}",
-            RuntimeWarning,
-            stacklevel=2,
-        )
-
-
 def require_matching_geometry(
     reader: str,
     actual: Mapping[str, object],
@@ -991,12 +1009,13 @@ def require_matching_geometry(
         ):
             raise ContractError("segmentation has different orientation")
         return
-    actual_spacing = _three_positive_floats(actual.get("spacing"), name="spacing")
-    expected_spacing = _three_positive_floats(expected.get("spacing"), name="spacing")
-    if not _same_spacing(actual_spacing, expected_spacing):
-        raise ContractError("segmentation has different spacing")
     if not reader.startswith("NibabelIO"):
+        actual_spacing = _three_positive_floats(actual.get("spacing"), name="spacing")
+        expected_spacing = _three_positive_floats(expected.get("spacing"), name="spacing")
+        if not _same_spacing(actual_spacing, expected_spacing):
+            raise ContractError("segmentation has different spacing")
         return
+    # A mask's header spacing comes from its affine and can differ from the image's.
     actual_geometry = _mapping(actual.get("nibabel_stuff"), name="nibabel_stuff")
     expected_geometry = _mapping(expected.get("nibabel_stuff"), name="nibabel_stuff")
     keys = (

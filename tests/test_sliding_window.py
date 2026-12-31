@@ -17,7 +17,7 @@ from nnunet_reference.arrays import host_array
 from nnunet_reference.oracle.network import real_image_input
 
 from nnunet_mlx.model.topology import PlainConvUNetSpec, ResidualEncoderUNetSpec
-from nnunet_mlx.prediction.sliding_window import nnunet_fp16_gaussian, predict_logits
+from nnunet_mlx.prediction.sliding_window import nnunet_fp16_gaussian, predict_host_logits
 from nnunet_mlx.runtime import compile_inference_model, import_mlx
 
 
@@ -29,6 +29,33 @@ class PointwiseModel:
         """Return deterministic pointwise logits for tile tests."""
         mx, _ = import_mlx()
         return mx.concatenate((values * self.scale, -values * self.scale), axis=-1)
+
+
+@pytest.mark.metal
+@pytest.mark.parametrize("patch", [(4, 4, 4), (4, 4)])
+@pytest.mark.parametrize("accumulation", ["float32", "nnunet-fp16"])
+def test_cascade_tiles_match_dense_channels(patch: tuple[int, ...], accumulation: str) -> None:
+    """Exercise overlapping windows, odd padding, label order, and 2-D slice dispatch."""
+    from nnunet_mlx.data.preprocessing import labelmap_to_one_hot
+    from nnunet_mlx.prediction.inference import average_fold_logits
+    from nnunet_mlx.prediction.sliding_window import CascadeInput, HostArray
+
+    rng = np.random.default_rng(340)
+    images = rng.normal(size=(2, 5, 7, 3)).astype(np.float32)
+    labels = rng.choice([-1, 0, 1, 5], size=images.shape[1:]).astype(np.int32)
+    classes = (0, 5, 1, 300)
+    compact = CascadeInput.prepare(images, labels, classes)
+    dense = np.concatenate((images, labelmap_to_one_hot(labels, classes)))
+    assert compact.nbytes == images.nbytes + labels.size
+    assert compact.shape == dense.shape
+
+    def predict(data: HostArray | CascadeInput) -> HostArray:
+        return average_fold_logits(
+            [PointwiseModel()], data, patch_size=patch, num_outputs=10,
+            mirroring_axes=(0, 1), accumulation=accumulation,
+        )
+
+    np.testing.assert_array_equal(predict(compact), predict(dense), strict=True)
 
 
 @pytest.mark.metal
@@ -58,7 +85,7 @@ def test_ordered_multiclass_tiles_match_dense_sums(
         tiles.append(mx.array(scores[None]))
     predictions = iter(tiles)
     monkeypatch.setattr(sw, "_FINALIZE_SLAB_BUDGET_BYTES", 1)
-    actual = predict_logits(
+    actual = predict_host_logits(
         lambda _: next(predictions), np.zeros((1, *shape), dtype=np.float32),
         patch_size=patch, num_classes=classes, step_fraction=step,
     )
@@ -164,7 +191,9 @@ def test_constant_and_nearly_constant_host_tiles_match_all_device_views(
     data[1] = -2
     data[1, *coordinate] = changed
     from_host, from_device = (
-        predict_logits(model, source, patch_size=(8, 8, 8), num_classes=3, mirroring_axes=(0, 1, 2))
+        predict_host_logits(
+            model, source, patch_size=(8, 8, 8), num_classes=3, mirroring_axes=(0, 1, 2),
+        )
         for source in (data, mx.array(data))
     )
     np.testing.assert_array_equal(from_host.view(np.uint32), from_device.view(np.uint32))
@@ -187,7 +216,7 @@ def test_repeated_constant_tiles_match_separate_forwards(
     data[1, :, :, 16:] = -3
     data[1, 5, 5, 37] = 8
     from_host, from_device = (
-        predict_logits(
+        predict_host_logits(
             model, source, patch_size=(8, 8, 8), num_classes=3, step_fraction=1,
             mirroring_axes=axes, accumulation=accumulation,
         )
@@ -214,7 +243,7 @@ def test_constant_tile_preserves_stateful_callable_predictions(
     def next_score(tile: array) -> array:
         return mx.full(tile.shape, next(scores), dtype=mx.float32)
 
-    actual = predict_logits(
+    actual = predict_host_logits(
         next_score, np.zeros((1, 1, 1, 2), dtype=np.float32),
         patch_size=(1, 1, 1), num_classes=1, mirroring_axes=axes, step_fraction=1,
     )
@@ -249,13 +278,11 @@ def test_2d_volume_logits_match_ordered_slice_stack(
     expected = None
     for model in models:
         current = np.stack([
-            predict_logits(
+            predict_host_logits(
                 model, data[:, index], patch_size=(4, 5), num_classes=2,
                 mirroring_axes=axes, accumulation=accumulation,
             ) for index in range(shape[0])
         ], axis=1)
-        if accumulation == "nnunet-fp16":
-            current = current.astype(np.float16)
         if expected is None:
             expected = current
         else:
@@ -300,7 +327,7 @@ def test_native_2d_stack_preserves_independent_slice_bits(
     data = np.stack([image[:, index : index + height] for index in range(slices)], axis=1)
     patch_size = (64, 64)
     expected = np.stack([
-        predict_logits(
+        predict_host_logits(
             model, plane, patch_size=patch_size, num_classes=3,
             mirroring_axes=axes, accumulation=accumulation,
         ) for plane in np.moveaxis(data, 1, 0)
@@ -310,7 +337,7 @@ def test_native_2d_stack_preserves_independent_slice_bits(
         mirroring_axes=axes, accumulation=accumulation,
     )
     np.testing.assert_array_equal(
-        actual.astype(np.float32).view(np.uint32), expected.view(np.uint32),
+        actual.view(np.uint8), expected.view(np.uint8), strict=True,
     )
 
 
@@ -331,7 +358,7 @@ def test_cardiac_stack_matches_independent_unfused_slices(slices: int, accumulat
     data = np.random.default_rng(342).standard_normal((2, slices, 127, 199), dtype=np.float32)
     model.eval()
     expected = np.stack([
-        predict_logits(
+        predict_host_logits(
             model, plane, patch_size=(256, 256), num_classes=19, accumulation=accumulation,
         ) for plane in np.moveaxis(data, 1, 0)
     ], axis=1)
@@ -339,7 +366,7 @@ def test_cardiac_stack_matches_independent_unfused_slices(slices: int, accumulat
         [model], data, patch_size=(256, 256), num_outputs=19, accumulation=accumulation,
     )
     np.testing.assert_array_equal(
-        actual.astype(np.float32).view(np.uint32), expected.view(np.uint32),
+        actual.view(np.uint8), expected.view(np.uint8), strict=True,
     )
 
 
@@ -360,7 +387,7 @@ def test_fp16_window_releases_previous_tile_storage(patch: tuple[int, int, int])
         storage = mx.arange(backing_elements, dtype=mx.float32) / backing_elements
         return mx.reshape(storage, (*tile.shape[:-1], 2, stride))[..., 0]
 
-    predict_logits(
+    predict_host_logits(
         model, np.zeros(shape, dtype=np.float32), patch_size=patch, num_classes=2,
         accumulation="nnunet-fp16", step_fraction=1,
     )
@@ -460,12 +487,11 @@ def test_fp16_multitile_accumulation_matches_pinned_upstream(
     returned = predictor.predict_sliding_window_return_logits(torch.tensor(values))
     assert isinstance(returned, torch.Tensor)
     expected = returned.numpy()
-    actual = predict_logits(
+    actual = predict_host_logits(
         PointwiseModel(), values, patch_size=(4, 5, 6), num_classes=2,
         accumulation="nnunet-fp16", step_fraction=step,
     )
-    assert actual.dtype == np.float32
-    assert np.array_equal(actual, expected.astype(np.float32))
+    np.testing.assert_array_equal(actual, expected, strict=True)
 
 
 @pytest.mark.metal
@@ -565,7 +591,7 @@ def test_compiled_model_preserves_multitile_logits(
     model.eval()
     values = real_image_input(shape, 1)
     reference, compiled = (
-        predict_logits(
+        predict_host_logits(
             candidate, values, patch_size=(8, 8, 8), num_classes=3, mirroring_axes=(0, 1, 2),
         )
         for candidate in (model, compile_inference_model(model))

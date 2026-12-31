@@ -221,7 +221,7 @@ float32 softmax rather than of the logits, so near ties can segment differently.
 Saved probability metadata records the array shape, ZYX axis convention and active
 Nibabel array affine. Ensembling compares active reader grids as well as original
 geometry and rejects native/reoriented arrays that do not align.
-All file-based prediction APIs publish staged, read-back-validated outputs through one
+All file-based prediction APIs publish staged outputs through one
 helper. The completion receipt is written under the final names last. Overwrites remove
 obsolete probability sidecars; `overwrite=False` protects the complete generation and
 uses no-clobber publication, including on exFAT and FAT drives. Outputs that alias inputs,
@@ -819,6 +819,10 @@ Step-by-step memory profiling of the 75-tile 0.5 mm stage 2 showed two distinct 
    `sys` time from 2.5 to 22.3 s from Metal buffer reallocation. The pipeline retains the default
    cache limit within each stage and calls `mx.clear_cache()` between stages after releasing
    each stage's model bundle.
+
+The current cascade keeps the image and integer label map in memory and expands
+the eight binary channels only for each tile. The measurements above predate
+this change.
 
 ### Reproducible commands
 

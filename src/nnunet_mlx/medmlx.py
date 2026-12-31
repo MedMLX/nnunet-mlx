@@ -268,7 +268,7 @@ def run(
     folds: Sequence[int | str] | None = None,
     checkpoint_name: str = "checkpoint_final",
     source_profile: str | None = None,
-    precision: str = "fast-fp32",
+    precision: Literal["fast-fp32", "fast-fp16", "source-fp32"] = "fast-fp32",
     step_fraction: float = 0.5,
     use_mirroring: bool = True,
     save_probabilities: bool = False,
@@ -311,7 +311,7 @@ def run(
         ``probabilities.pkl``. ``artifacts`` describes the mask as a
         ``label_map`` (``binary_mask`` for a 0/1 label table) with the
         checkpoint's labels on the input grid, and the probabilities as a
-        ``scalar_field`` on nnU-Net's preprocessed grid. ``details`` holds the
+        ``scalar_field`` on the image reader's array grid. ``details`` holds the
         label table, selected options, checkpoint signatures and timings.
 
     Raises:
@@ -341,6 +341,7 @@ def segment_case(
     prepared: ModelFolderPredictor | None = None,
     case_adapter: CaseAdapter | None = None,
     named_model: NamedModel | None = None,
+    download_id: str | None = None,
     patch_size: tuple[int, ...] | None = None,
     grid_of: str = "image_paths",
     weights_path: PathLike | Callable[[], PathLike],
@@ -351,7 +352,7 @@ def segment_case(
     folds: Sequence[int | str] | None = None,
     checkpoint_name: str = "checkpoint_final",
     source_profile: str | None = None,
-    precision: str = "fast-fp32",
+    precision: Literal["fast-fp32", "fast-fp16", "source-fp32"] = "fast-fp32",
     step_fraction: float = 0.5,
     use_mirroring: bool = True,
     save_probabilities: bool = False,
@@ -379,7 +380,42 @@ def segment_case(
         _validate_checkpoint_name(checkpoint_name)
         if case_adapter is not None and (len(images) != 1 or save_probabilities):
             raise ContractError("Case adapters require one image and label-only output")
+    output = Path(output_dir).expanduser()
+    from nnunet_mlx.prediction.export import (
+        ExportedFiles,
+        completion_receipt_path,
+        require_prediction_destination,
+    )
+
+    prefix = output / SEGMENTATION_STEM
+
+    def check_destination(ending: str) -> ExportedFiles:
+        files = ExportedFiles(
+            output / f"{SEGMENTATION_STEM}{ending}", probabilities=output / PROBABILITIES,
+            properties=output / PROBABILITY_PROPERTIES,
+        )
+        with _reported_as("input"):
+            require_prediction_destination(
+                files, overwrite=overwrite, input_files=images,
+                extra_paths=(completion_receipt_path(prefix),),
+            )
+        return files
+
     if not isinstance(weights_path, str | os.PathLike):
+        import numpy as np
+        from medmlx_core.volumes import inspect_volume, read_volume
+        from medmlx_core.weights import cached_weights
+
+        # Released models write compressed NIfTI. Recheck the actual dataset
+        # ending below for local overrides and changes during the download.
+        check_destination(".nii.gz")
+        # Avoid a second voxel read unless the case would trigger a download.
+        downloading = download_id is not None and cached_weights(download_id) is None
+        for image in images:
+            if downloading:
+                read_volume(image, role="image_path", dtype=np.float32)
+            else:
+                inspect_volume(image)
         weights_path = weights_path()
     folder = Path(cast(PathLike, weights_path)).expanduser()
     with _reported_as("asset"):
@@ -407,23 +443,11 @@ def segment_case(
             )
     if source_profile is None:
         source_profile = DEFAULT_INFERENCE_SOURCE_PROFILE
-    output = Path(output_dir).expanduser()
-    from nnunet_mlx.prediction.export import (
-        ExportedFiles,
-        completion_receipt_path,
-        require_prediction_destination,
-    )
-
-    targets = {"mask": output / f"{SEGMENTATION_STEM}{file_ending}"}
+    generation = check_destination(file_ending)
+    targets = {"mask": generation.segmentation}
     if save_probabilities:
         targets["probabilities"] = output / PROBABILITIES
         targets["probability_properties"] = output / PROBABILITY_PROPERTIES
-    generation = ExportedFiles(targets["mask"], probabilities=output / PROBABILITIES,
-                              properties=output / PROBABILITY_PROPERTIES)
-    prefix = output / SEGMENTATION_STEM
-    with _reported_as("input"):
-        require_prediction_destination(generation, overwrite=overwrite, input_files=images,
-                                       extra_paths=(completion_receipt_path(prefix),))
 
     from nnunet_mlx.runtime import import_mlx, runtime_info
 
@@ -597,7 +621,7 @@ class _Preparation:
     folds: tuple[int | str, ...] | None
     checkpoint_name: str
     source_profile: str
-    precision: str
+    precision: Literal["fast-fp32", "fast-fp16", "source-fp32"]
     step_fraction: float
     use_mirroring: bool
 
@@ -617,7 +641,8 @@ class NnUNetModel:
     def __init__(
         self, *, weights_path: PathLike | Callable[[], PathLike], configuration: str | None = None,
         folds: Sequence[int | str] | None = None, checkpoint_name: str = "checkpoint_final",
-        source_profile: str | None = None, precision: str = "fast-fp32",
+        source_profile: str | None = None,
+        precision: Literal["fast-fp32", "fast-fp16", "source-fp32"] = "fast-fp32",
         step_fraction: float = 0.5, use_mirroring: bool = True,
         patch_size: tuple[int, ...] | None = None,
     ) -> None:
@@ -755,7 +780,9 @@ class NnUNetModel:
 def load_model(
     *, weights_path: PathLike | Callable[[], PathLike], configuration: str | None = None,
     folds: Sequence[int | str] | None = None, checkpoint_name: str = "checkpoint_final",
-    source_profile: str | None = None, precision: str = "fast-fp32", step_fraction: float = 0.5,
+    source_profile: str | None = None,
+    precision: Literal["fast-fp32", "fast-fp16", "source-fp32"] = "fast-fp32",
+    step_fraction: float = 0.5,
     use_mirroring: bool = True, patch_size: tuple[int, ...] | None = None,
 ) -> NnUNetModel:
     """Load a converted model folder once to segment several cases.

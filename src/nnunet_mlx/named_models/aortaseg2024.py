@@ -58,6 +58,9 @@ def run(
 
     Args:
         image_path: One 3D NIfTI CT angiogram (``.nii`` or ``.nii.gz``) in Hounsfield units.
+        output_dir: Directory for the mask and completion receipt.
+        weights_path: Local model folder. Omit to use the pinned Hub weights.
+        overwrite: Replace existing prediction files.
     """
     return _model.run(
         image_path=image_path, output_dir=output_dir, weights_path=weights_path,

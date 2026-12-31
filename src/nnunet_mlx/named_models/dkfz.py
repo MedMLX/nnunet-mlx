@@ -1647,7 +1647,7 @@ verse2019 = HubModel(
     example="spine_ct.nii.gz", peak_memory_gb=3.92,
 )
 
-# VerSe 2020 segments 28 vertebrae, sacrum, coccyx and T13 on spine CT.
+# VerSe 2020 segments 26 vertebrae (C1-L6, T13), sacrum and coccyx on spine CT.
 verse2020 = HubModel(
     "nnunet-verse2020", "Dataset079_VerSe2020", "CT",
     foreground=(
@@ -1680,10 +1680,10 @@ verse2020 = HubModel(
         ("coccyx", "coccyx"),
         ("T13", "vertebra T13"),
     ),
-    asset_note="28 vertebrae, sacrum, coccyx and T13 on spine CT. Weights use CC BY-NC-SA 4.0.",
+    asset_note="26 vertebrae, sacrum and coccyx on spine CT. Weights use CC BY-NC-SA 4.0.",
     channel_label="Spine CT (HU)",
     label="nnU-Net VerSe 2020 vertebrae CT",
-    summary="28 vertebrae (C1-L6, T13), sacrum and coccyx on spine CT.",
+    summary="26 vertebrae (C1-L6, T13), sacrum and coccyx on spine CT.",
     image={"modality": "CT", "units": "HU"},
     example="spine_ct.nii.gz", peak_memory_gb=4.84,
 )

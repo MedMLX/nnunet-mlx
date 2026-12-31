@@ -13,7 +13,6 @@ from typing import cast
 
 from nnunet_mlx.errors import ContractError
 
-UPSTREAM_SIAM_REPO = "https://github.com/romainVala/SIAM"
 UPSTREAM_SIAM_COMMIT = "44c72643424f19cadc41885b7871830929d6bec9"
 UPSTREAM_NNUNET_COMMIT = "9920db74331c3a8a6813357c9ba4fde5e5104998"
 HF_REPO = "RomainValabregue/siam-model-v04"
@@ -282,8 +281,6 @@ REGION_MODELS: tuple[ModelSpec, ...] = (
         force_no_background=False,
     ),
 )
-
-ALL_MODELS: tuple[ModelSpec, ...] = (TISSUE_LOWRES, TISSUE_CASCADE_FULLRES, *REGION_MODELS)
 
 
 @dataclass(frozen=True, slots=True)

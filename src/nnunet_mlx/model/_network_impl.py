@@ -8,11 +8,7 @@ names defined here. The forward returns the finest decoder logits.
 
 from __future__ import annotations
 
-import weakref
-from collections.abc import Callable, Generator
-from contextlib import contextmanager
-from contextvars import ContextVar
-from dataclasses import dataclass
+from collections.abc import Callable
 from functools import lru_cache
 from math import prod
 from typing import TYPE_CHECKING, cast
@@ -20,32 +16,18 @@ from typing import TYPE_CHECKING, cast
 from medmlx_core.nax_conv import (
     nax_available,
     nax_conv3d,
-    nax_conv3d_beneficial,
-    nax_eligible,
-    nax_single_slab,
-    pack_weight,
 )
 from medmlx_core.nax_dual_conv import (
     SKIP_SHAPES,
     NaxActivation,
     nax_add_projected_skip,
     nax_conv3d_with_sums,
-    nax_dual_conv3d,
+    nax_skip_and_downsample,
     supports_nax_sums,
 )
 from medmlx_core.runtime import apple_gpu_generation, tf32_active
-from medmlx_core.small_channel_conv import (
-    small_channel_conv3d,
-    small_channel_conv3d_eligible,
-)
 
 from nnunet_mlx.errors import ContractError
-from nnunet_mlx.kernels.metal_conv3d_32 import (
-    bottleneck_conv3d,
-    conv3d_32,
-    conv3d_to_16,
-    wide_conv3d,
-)
 from nnunet_mlx.kernels.metal_native_norm import (
     instance_norm,
     instance_norm_parameters,
@@ -56,12 +38,35 @@ from nnunet_mlx.kernels.metal_residual_ops import (
     project_2x2x2,
     unpack_conv_transpose_3d,
 )
-from nnunet_mlx.kernels.metal_single_channel_conv import single_channel_conv3d, stem_with_sums
-from nnunet_mlx.model import network as _facade
-from nnunet_mlx.model.topology import PlainConvUNetSpec, ResidualEncoderUNetSpec, SpatialShape
+from nnunet_mlx.kernels.metal_single_channel_conv import stem_with_sums
+from nnunet_mlx.model import convolution
+from nnunet_mlx.model.convolution import (
+    CompiledTrace,
+    LayerInput,
+    all_ones,
+    compiled_trace,
+    convolve_for_norm,
+    convolve_with_sums,
+    large_nax_grid,
+    nax_applies,
+    single_channel_kernel_applies,
+    split_packed_weight,
+    unbiased_convolution,
+    zero_bias,
+)
+from nnunet_mlx.model.topology import (
+    PlainConvUNetSpec,
+    ResidualEncoderUNetSpec,
+    SpatialShape,
+    validate_tile,
+)
 from nnunet_mlx.runtime import import_mlx
 
 _, _nn = import_mlx()
+
+_SETTLE_BYTES = 512 << 20
+_RESIDUAL_BLOCK_BYTES = 192 << 20
+_PLAIN_SETTLE_BYTES = 128 << 20
 
 if TYPE_CHECKING:
     from mlx.core import Dtype, array
@@ -74,7 +79,6 @@ else:
 type NetworkSpec = PlainConvUNetSpec | ResidualEncoderUNetSpec
 type Network = PlainConvUNet | ResidualEncoderUNet
 type ArrayTransform = Callable[[array], array]
-type _LayerInput = array | tuple[array, array]
 
 
 def _convolution(spatial_dims: int):
@@ -349,7 +353,7 @@ class ConvNorm(MlxModule):
             and type(norm) is SpatialInstanceNorm
             and not norm.differentiable
         ):
-            convolved, sums = _convolve_for_norm(conv, values, compute_fp16=self.compute_fp16)
+            convolved, sums = convolve_for_norm(conv, values, compute_fp16=self.compute_fp16)
             return norm.normalize(
                 convolved, raw_sums=sums,
                 input_bias=conv.bias if "bias" in conv else None,
@@ -375,7 +379,7 @@ class ConvNorm(MlxModule):
             return normalized
         return _nn.leaky_relu(normalized, negative_slope=negative_slope)
 
-    def settled(self, inputs: list[_LayerInput]) -> array:
+    def settled(self, inputs: list[LayerInput]) -> array:
         """Apply the layer to the only entry of ``inputs`` and evaluate the result.
 
         ``inputs`` gives up its entry, and a native 3-D layer evaluates its
@@ -390,7 +394,7 @@ class ConvNorm(MlxModule):
             and type(norm) is SpatialInstanceNorm
             and not norm.differentiable
         ):
-            convolved, sums = _convolve_for_norm(conv, inputs.pop(), compute_fp16=self.compute_fp16)
+            convolved, sums = convolve_for_norm(conv, inputs.pop(), compute_fp16=self.compute_fp16)
             mx.eval(convolved)
             result = norm.normalize(
                 convolved, raw_sums=sums,
@@ -412,7 +416,7 @@ class ConvNorm(MlxModule):
             and not norm.differentiable
             and residual.dtype == _mx().float32
         ):
-            convolved = _unbiased_convolution(conv, values, compute_fp16=self.compute_fp16)
+            convolved = unbiased_convolution(conv, values, compute_fp16=self.compute_fp16)
             if convolved.shape != residual.shape:
                 raise ContractError("residual convolution and shortcut must share a shape")
             return norm.normalize(
@@ -427,7 +431,7 @@ class ConvNorm(MlxModule):
         return _nn.leaky_relu(normalized + residual, negative_slope=negative_slope)
 
     def settled_with_residual(
-        self, inputs: list[_LayerInput], residual: list[array], *, negative_slope: float,
+        self, inputs: list[LayerInput], residual: list[array], *, negative_slope: float,
     ) -> array:
         """Inference form of ``with_residual`` that evaluates conv before fused norm+add+act."""
         mx = _mx()
@@ -438,7 +442,7 @@ class ConvNorm(MlxModule):
             and not norm.differentiable
             and residual[0].dtype == mx.float32
         ):
-            convolved = _unbiased_convolution(conv, inputs.pop(), compute_fp16=self.compute_fp16)
+            convolved = unbiased_convolution(conv, inputs.pop(), compute_fp16=self.compute_fp16)
             skip = residual.pop()
             if convolved.shape != skip.shape:
                 raise ContractError("residual convolution and shortcut must share a shape")
@@ -465,145 +469,10 @@ class ConvNorm(MlxModule):
         return result
 
 
-_SPLIT_WEIGHT_CACHE: dict[tuple[int, int, int, object], tuple[weakref.ref[array], array]] = {}
-_ZERO_BIAS_CACHE: dict[tuple[int, object], array] = {}
-
-
-@dataclass(slots=True)
-class _CompiledTrace:
-    """Record whether a traced forward reached a layer that must evaluate internally."""
-
-    needs_evaluation: bool = False
-
-
-_COMPILED_TRACE: ContextVar[_CompiledTrace | None] = ContextVar("_COMPILED_TRACE", default=None)
-
-
-@contextmanager
-def _compiled_trace(trace: _CompiledTrace) -> Generator[None]:
-    """Collect layers that cannot be traced while MLX compiles a forward."""
-    token = _COMPILED_TRACE.set(trace)
-    try:
-        yield
-    finally:
-        _COMPILED_TRACE.reset(token)
-
-
-def _traceable_nax(
-    conv: Conv3d, values: array, weight: array, *, in_channels: int, exact: bool,
-) -> bool:
-    """Reject packed layers that evaluate between slabs, which MLX cannot trace."""
-    trace = _COMPILED_TRACE.get()
-    if trace is None or nax_single_slab(
-        int(values.shape[0]), int(values.shape[1]), int(values.shape[2]), int(values.shape[3]),
-        in_channels, exact=exact, stride=conv.stride, channels_last=True,
-        out_channels=int(weight.shape[0]),
-    ):
-        return True
-    trace.needs_evaluation = True
-    return False
-
-
-def _zero_bias(channels: int, dtype: Dtype) -> array:
-    """Return a cached zero-bias vector for ``nax_conv3d``."""
-    key = (channels, dtype)
-    hit = _ZERO_BIAS_CACHE.get(key)
-    if hit is not None:
-        return hit
-    zeros = _mx().zeros((channels,), dtype=dtype)
-    _ZERO_BIAS_CACHE[key] = zeros
-    return zeros
-
-
 @lru_cache(maxsize=8)
 def _scalar_f32(value: float) -> array:
     mx = _mx()
     return mx.array([value], dtype=mx.float32)
-
-
-def _split_packed_weight(
-    weight: array, start: int, end: int, *, dtype: Dtype | None = None
-) -> array:
-    """Return the cached packed NAX weight for ``weight[..., start:end]``."""
-    mx = _mx()
-    target_dtype = weight.dtype if dtype is None else dtype
-    key = (id(weight), start, end, target_dtype)
-    hit = _SPLIT_WEIGHT_CACHE.get(key)
-    if hit is not None and hit[0]() is weight:
-        return hit[1]
-    sliced = mx.contiguous(weight[..., start:end])
-    source = sliced if sliced.dtype == target_dtype else sliced.astype(target_dtype)
-    packed = pack_weight(source, mx, layout="ndhwc")
-    ref_holder: list[weakref.ref[array]] = []
-
-    def _evict(_dead: weakref.ref[array]) -> None:
-        current = _SPLIT_WEIGHT_CACHE.get(key)
-        if current is not None and ref_holder and current[0] is ref_holder[0]:
-            _SPLIT_WEIGHT_CACHE.pop(key, None)
-
-    entry_ref = weakref.ref(weight, _evict)
-    ref_holder.append(entry_ref)
-    _SPLIT_WEIGHT_CACHE[key] = (entry_ref, packed)
-    return packed
-
-
-def _nax_applies(
-    conv: Conv3d,
-    values: array,
-    weight: array,
-    *,
-    in_channels: int | None = None,
-) -> bool:
-    """Return whether ``nax_conv3d`` supports and speeds up this 3x3x3 layer."""
-    mx = _mx()
-    if values.ndim != 5 or values.dtype != weight.dtype:
-        return False
-    if values.dtype not in (mx.float32, mx.float16):
-        return False
-    if not (_all_ones(conv.stride) and _all_ones(conv.padding) and _all_ones(conv.dilation)):
-        return False
-    if not (nax_available(mx) and nax_eligible(weight, layout="ndhwc")):
-        return False
-    spatial = (int(values.shape[1]), int(values.shape[2]), int(values.shape[3]))
-    channels = int(values.shape[-1]) if in_channels is None else in_channels
-    exact = values.dtype == mx.float32
-    return nax_conv3d_beneficial(
-        spatial,
-        channels,
-        int(weight.shape[0]),
-        stride=conv.stride,
-        dtype_bits=32 if exact else 16,
-    ) and _traceable_nax(conv, values, weight, in_channels=channels, exact=exact)
-
-
-def _nax_applies_fp16(
-    conv: Conv3d,
-    values: array,
-    weight: array,
-    *,
-    in_channels: int | None = None,
-) -> bool:
-    """Return whether FP16 ``nax_conv3d`` applies to this 3x3x3 layer with FP32 weights."""
-    mx = _mx()
-    if (
-        values.ndim != 5
-        or values.dtype != mx.float16
-        or weight.dtype not in (mx.float32, mx.float16)
-    ):
-        return False
-    if not (_all_ones(conv.stride) and _all_ones(conv.padding) and _all_ones(conv.dilation)):
-        return False
-    if not (nax_available(mx) and nax_eligible(weight, layout="ndhwc")):
-        return False
-    spatial = (int(values.shape[1]), int(values.shape[2]), int(values.shape[3]))
-    channels = int(values.shape[-1]) if in_channels is None else in_channels
-    return nax_conv3d_beneficial(
-        spatial,
-        channels,
-        int(weight.shape[0]),
-        stride=conv.stride,
-        dtype_bits=16,
-    ) and _traceable_nax(conv, values, weight, in_channels=channels, exact=False)
 
 
 def configure_fast_fp16(model: Network) -> None:
@@ -614,361 +483,6 @@ def configure_fast_fp16(model: Network) -> None:
     for _, layer in model.named_modules():
         if isinstance(layer, (ConvNorm, NonOverlappingConvTranspose3d)):
             layer.compute_fp16 = True
-
-
-def _convolve_part_fp16(conv: Conv3d, values: array, weight: array) -> array:
-    """Dispatch FP16 3-D convolution to NAX or native MLX ``mx.conv3d``."""
-    mx = _mx()
-    if _nax_applies_fp16(conv, values, weight):
-        packed = _facade.packed_weight_cache().get(
-            weight, layout="ndhwc", dtype=mx.float16, mx=mx,
-        )
-        zero_bias = _zero_bias(int(weight.shape[0]), mx.float16)
-        return nax_conv3d(values, packed, zero_bias, layout="ndhwc", mx=mx)
-    return mx.conv3d(
-        values, weight.astype(mx.float16), conv.stride, conv.padding, conv.dilation,
-    )
-
-
-def _large_nax_grid(x: array) -> bool:
-    """Use the M5 Max tile schedule only for large, aligned FP32 inference grids."""
-    if x.ndim != 5 or x.shape[0] not in (1, 2, 4):
-        return False
-    # The 32-channel decoder handles tiles that straddle two MRI rows.
-    # The ordered sums still require complete 256-voxel groups.
-    if x.shape[3] % (16 if x.shape[-1] == 32 else 32):
-        return False
-    spatial = prod(x.shape[1:4])
-    return (
-        spatial >= 2**19 and x.shape[0] * spatial * max(32, x.shape[-1]) < 2**32
-        and spatial % 256 == 0 and x.dtype == _mx().float32
-        and nax_available(_mx()) and apple_gpu_generation(_mx()) == 17
-        and not tf32_active()
-    )
-
-
-def _convolve_with_sums(conv: Conv3d, values: _LayerInput) -> tuple[array, array]:
-    """Pack the two decoder filters independently to preserve the sum's rounding."""
-    mx = _mx()
-    weight = conv.weight
-    if isinstance(values, tuple):
-        x, right = values
-        channels = x.shape[-1]
-        packed = _split_packed_weight(weight, 0, channels)
-        skip = (right, _split_packed_weight(weight, channels, 2 * channels))
-    else:
-        x = values
-        packed = _facade.packed_weight_cache().get(weight, layout="ndhwc", mx=mx)
-        skip = None
-    return nax_conv3d_with_sums(x, packed, conv.bias, skip=skip, mx=mx)
-
-
-def _convolve_for_norm(
-    conv: Conv3d, values: _LayerInput, *, compute_fp16: bool,
-) -> tuple[array, array | None]:
-    """Collect ordered sums while the convolution output is still in cache."""
-    x = values[0] if isinstance(values, tuple) else values
-    weight = conv.weight
-    channels = x.shape[-1]
-    if (
-        not isinstance(values, tuple) and not compute_fp16 and not conv.training
-        and weight.shape == (32, 3, 3, 3, 1) and "bias" in conv
-        and conv.bias.shape == (32,) and conv.bias.dtype == x.dtype
-        and _large_nax_grid(x) and _single_channel_kernel_applies(conv, x)
-    ):
-        return stem_with_sums(x, weight, conv.bias)
-    if (
-        not compute_fp16 and not conv.training and "bias" in conv
-        and supports_nax_sums(x.shape)
-        and (x.shape == (1, 128, 128, 128, 32) or _large_nax_grid(x))
-        and x.dtype == _mx().float32
-        and conv.bias.shape == (channels,) and conv.bias.dtype == x.dtype
-        and weight.shape == (
-            channels, 3, 3, 3, 2 * channels if isinstance(values, tuple) else channels,
-        )
-        and (not isinstance(values, tuple) or (
-            values[1].shape == x.shape and values[1].dtype == x.dtype
-        ))
-        and _nax_applies(conv, x, weight)
-    ):
-        return _convolve_with_sums(conv, values)
-    return _unbiased_convolution(conv, values, compute_fp16=compute_fp16), None
-
-
-def _use_wide_strips(conv: Conv3d) -> bool:
-    """Only the M1 generation has been qualified for these register tiles."""
-    return (
-        not conv.training
-        and apple_gpu_generation(_mx()) == 13
-        and not tf32_active()
-    )
-
-
-def _wide_conv_applies(conv: Conv3d, values: _LayerInput) -> bool:
-    """Use direct FP32 strips on the measured liver and pancreas stages."""
-    first = values[0] if isinstance(values, tuple) else values
-    if first.shape not in (
-        (1, 96, 96, 96, 64), (1, 48, 48, 48, 128), (1, 24, 24, 24, 256),
-        (1, 64, 64, 64, 64), (1, 32, 32, 32, 128),
-    ):
-        return False
-    channels = first.shape[-1]
-    inputs = channels
-    if isinstance(values, tuple):
-        if first.shape != values[1].shape or first.dtype != values[1].dtype:
-            return False
-        inputs *= 2
-    mx = _mx()
-    return (
-        conv.weight.shape == (channels, 3, 3, 3, inputs)
-        and first.dtype == conv.weight.dtype == mx.float32
-        and _all_ones(conv.stride) and _all_ones(conv.dilation) and _all_ones(conv.padding)
-        and _use_wide_strips(conv)
-    )
-
-
-def _unbiased_convolution(
-    conv: Conv3d, values: array | tuple[array, array], *, compute_fp16: bool = False
-) -> array:
-    """Apply ``conv`` without its bias to ``values`` or to a channel-concatenated pair.
-
-    On Apple M5 GPUs, qualified 3x3x3 stride-1 layers dispatch through
-    ``medmlx_core.nax_conv.nax_conv3d`` with cached packed weights. Decoder
-    pairs at qualified 32- and 64-channel stages feed one dual-input kernel.
-    Other aligned 3x3x3 pairs use two split NAX calls. One-channel 3x3x3 FP32
-    stems stay on ``small_channel_conv3d`` (bit-identical to ``mx.conv3d``);
-    2..4-channel FP32 stems use ``nax_conv3d`` on M5 and ``small_channel_conv3d``
-    on M1--M4. Under ``fast-fp16``, 3-D layers with ``C_in > 1`` run in FP16 and
-    cast back to FP32 before normalization.
-    """
-    mx = _mx()
-    weight = conv.weight
-    if not compute_fp16 and _wide_conv_applies(conv, values):
-        return wide_conv3d(values, weight)
-    if (
-        not compute_fp16 and weight.shape[:4] == (16, 1, 3, 3)
-        and _in_plane_conv_applies(conv, values)
-    ):
-        if not isinstance(values, tuple) and values.shape[-1] == 1:
-            # The depth-one stem treats every plane independently. Restore
-            # the tile axis before computing per-volume normalization.
-            planes = mx.reshape(values, (-1, *values.shape[2:]))
-            result = mx.conv2d(planes, weight[:, 0], padding=1)
-            return mx.reshape(result, (*values.shape[:2], *result.shape[1:]))
-        return conv3d_to_16(values, weight)
-    if not isinstance(values, tuple):
-        if _single_channel_kernel_applies(conv, values):
-            return single_channel_conv3d(values, weight)
-        if (
-            compute_fp16
-            and values.ndim == 5
-            and values.dtype == mx.float32
-            and int(values.shape[-1]) > 1
-        ):
-            return _convolve_part_fp16(conv, values.astype(mx.float16), weight).astype(mx.float32)
-        return _convolve_part(conv, values, weight)
-    first, second = values
-    c_first = int(first.shape[-1])
-    c_second = int(second.shape[-1])
-    # These high-resolution decoder stages benefit from reading both inputs
-    # directly. Larger channel counts retain the existing split-NAX dispatch.
-    if (
-        first.shape == second.shape and first.dtype == second.dtype == mx.float32
-        and c_first == int(weight.shape[0]) and c_first in (32, 64)
-        and first.size // (first.shape[0] * c_first) >= 32768
-        and _nax_applies(conv, first, weight, in_channels=c_first)
-    ):
-        dtype = mx.float16 if compute_fp16 else mx.float32
-        return nax_dual_conv3d(
-            first, second, _split_packed_weight(weight, 0, c_first, dtype=dtype),
-            _split_packed_weight(weight, c_first, c_first + c_second, dtype=dtype),
-            compute_fp16=compute_fp16, mx=mx,
-        )
-    if (
-        compute_fp16
-        and first.ndim == 5
-        and first.dtype == mx.float32
-        and second.dtype == mx.float32
-    ):
-        first16 = first.astype(mx.float16)
-        second16 = second.astype(mx.float16)
-        if (
-            c_first % 16 == 0
-            and c_second % 16 == 0
-            and _nax_applies_fp16(conv, first16, weight, in_channels=c_first)
-            and _nax_applies_fp16(conv, second16, weight, in_channels=c_second)
-        ):
-            packed_first = _split_packed_weight(weight, 0, c_first, dtype=mx.float16)
-            packed_second = _split_packed_weight(
-                weight, c_first, int(weight.shape[-1]), dtype=mx.float16
-            )
-            zero_bias = _zero_bias(int(weight.shape[0]), mx.float16)
-            return (
-                nax_conv3d(first16, packed_first, zero_bias, layout="ndhwc", mx=mx).astype(
-                    mx.float32
-                )
-                + nax_conv3d(second16, packed_second, zero_bias, layout="ndhwc", mx=mx).astype(
-                    mx.float32
-                )
-            )
-        joined = mx.concatenate((first16, second16), axis=-1)
-        return _convolve_part_fp16(conv, joined, weight).astype(mx.float32)
-    if (
-        c_first % 16 == 0
-        and c_second % 16 == 0
-        and _nax_applies(conv, first, weight, in_channels=c_first)
-        and _nax_applies(conv, second, weight, in_channels=c_second)
-    ):
-        packed_first = _split_packed_weight(weight, 0, c_first)
-        packed_second = _split_packed_weight(weight, c_first, int(weight.shape[-1]))
-        zero_bias = _zero_bias(int(weight.shape[0]), first.dtype)
-        return (
-            _native_nax(conv, first, packed_first, zero_bias)
-            + _native_nax(conv, second, packed_second, zero_bias)
-        )
-    if not _split_concatenated_input(conv, values):
-        concatenated = mx.concatenate(values, axis=-1)
-        return _convolve_part(conv, concatenated, weight)
-    return _convolve_part(conv, first, weight[..., :c_first]) + _convolve_part(
-        conv, second, weight[..., c_first:]
-    )
-
-
-def _native_nax(conv: Conv3d, values: array, packed: array, bias: array) -> array:
-    """Keep the same tap sums as a single forward for native FP32 inference batches."""
-    mx = _mx()
-    independent = not conv.training and values.shape[0] in (2, 4) and values.dtype == mx.float32
-    return nax_conv3d(values, packed, bias, layout="ndhwc", match_single=independent, mx=mx)
-
-
-def _convolve_part(conv: Conv3d, values: array, weight: array) -> array:
-    """Dispatch 3-D convolution to NAX, small-channel, or tiled Metal kernels."""
-    mx = _mx()
-    if _nax_applies(conv, values, weight):
-        packed = _facade.packed_weight_cache().get(weight, layout="ndhwc", mx=mx)
-        zero_bias = _zero_bias(int(weight.shape[0]), values.dtype)
-        return _native_nax(conv, values, packed, zero_bias)
-    if small_channel_conv3d_eligible(
-        values,
-        weight,
-        layout="ndhwc",
-        padding=conv.padding,
-        stride=conv.stride,
-        dilation=conv.dilation,
-    ):
-        return small_channel_conv3d(values, weight, layout="ndhwc", mx=mx)
-    if _conv3d_to_16_applies(conv, values, weight):
-        return conv3d_to_16(values, weight)
-    if (
-        conv.stride == (2, 2, 2) and not conv.training
-        and _all_ones(conv.padding) and _all_ones(conv.dilation) and nax_available(mx)
-        and not tf32_active()
-    ):
-        result = bottleneck_conv3d(values, weight)
-        if result is not None:
-            return result
-    if (
-        values.shape in (
-            (1, 48, 48, 48, 32), (1, 128, 128, 128, 32), (1, 192, 192, 192, 32),
-        )
-        and weight.shape == (32, 3, 3, 3, 32)
-        and values.dtype == weight.dtype == mx.float32
-        and _all_ones(conv.stride)
-        and _all_ones(conv.dilation)
-        and _all_ones(conv.padding)
-    ):
-        if values.shape[3] >= 128 and _use_wide_strips(conv):
-            return wide_conv3d(values, weight)
-        if values.shape[3] != 192:
-            return conv3d_32(values, weight)
-    return mx.conv3d(values, weight, conv.stride, conv.padding, conv.dilation)
-
-
-def _in_plane_conv_applies(conv: Conv3d, values: _LayerInput) -> bool:
-    """Restrict 1x3x3 dispatch to the measured full-resolution FP32 layers."""
-    first = values[0] if isinstance(values, tuple) else values
-    if (
-        first.ndim != 5 or first.shape[1] not in (64, 80, 96)
-        or (first.shape[0] != 1 and (first.shape[0] != 4 or conv.training))
-        or first.shape[2:4] != (96, 96)
-        or first.dtype != _mx().float32 or conv.weight.dtype != first.dtype
-        or conv.padding != (0, 1, 1) or not _all_ones(conv.stride) or not _all_ones(conv.dilation)
-    ):
-        return False
-    if isinstance(values, tuple):
-        return (
-            first.shape[-1] == 16 and conv.weight.shape[-1] == 32
-            and values[1].shape == first.shape and values[1].dtype == first.dtype
-        )
-    return first.shape[-1] in (1, 16) and conv.weight.shape[-1] == first.shape[-1]
-
-
-def _conv3d_to_16_applies(conv: Conv3d, values: array, weight: array) -> bool:
-    """Select the two 16-output convolutions compared with native MLX at 96³."""
-    if values.shape[:4] != (1, 96, 96, 96) or values.shape[-1] not in (16, 32):
-        return False
-    mx = _mx()
-    return (
-        weight.shape == (16, 3, 3, 3, values.shape[-1])
-        and values.dtype == weight.dtype == mx.float32
-        and _all_ones(conv.stride)
-        and _all_ones(conv.dilation)
-        and _all_ones(conv.padding)
-    )
-
-
-def _single_channel_kernel_applies(conv: Conv3d, values: array) -> bool:
-    """Return whether ``conv`` is the one-channel convolution compared bit for bit with MLX.
-
-    This covers the first convolution of the released liver model (32
-    outputs) and the narrower native training plans (16 outputs). MLX 0.32.5
-    pads one input channel to 16; the direct kernel matched the native
-    result on CT tiles and odd-sized batches. Other output counts can select
-    different MLX tiles and keep the native path. The direct output index
-    is uint32; use MLX when the output would exceed its range.
-    """
-    mx = _mx()
-    return (
-        values.ndim == 5
-        and values.shape[-1] == 1
-        and values.dtype == mx.float32
-        and conv.weight.dtype == mx.float32
-        and conv.weight.shape[0] in (16, 32)
-        and tuple(conv.weight.shape[1:]) == (3, 3, 3, 1)
-        and values.size * conv.weight.shape[0] < (1 << 32)
-        and _all_ones(conv.stride)
-        and _all_ones(conv.padding)
-        and _all_ones(conv.dilation)
-    )
-
-
-def _all_ones(setting: int | tuple[int, ...]) -> bool:
-    """Return whether a convolution setting is 1 on every axis.
-
-    ``mlx.nn.Conv3d`` stores stride and padding as tuples and leaves dilation
-    as passed, an integer by default.
-    """
-    return setting == 1 if isinstance(setting, int) else all(item == 1 for item in setting)
-
-
-def _split_concatenated_input(conv: Conv3d, parts: tuple[array, array]) -> bool:
-    """Return whether per-part convolution avoids MLX's oversized 3-D output tiles.
-
-    Mirrors the tile choice in MLX 0.32.5 ``implicit_gemm_conv_3D_gpu``: 64-row
-    tiles (and therefore 64-column tiles) when the input has at least 64
-    channels and the output at least 8192 voxels. With 17 to 32 output channels
-    and parts of fewer than 64 channels (multiples of 16, so each part stays on
-    the implicit-GEMM path), every part runs on 32-wide tiles instead.
-    """
-    channels = [int(part.shape[-1]) for part in parts]
-    output_channels = int(conv.weight.shape[0])
-    voxels = int(parts[0].size // (parts[0].shape[0] * channels[0]))
-    return (
-        sum(channels) >= 64
-        and 16 < output_channels <= 32
-        and all(value < 64 and value % 16 == 0 for value in channels)
-        and voxels >= 8192
-    )
 
 
 class ConvNormAct(ConvNorm):
@@ -987,9 +501,9 @@ class ConvNormAct(ConvNorm):
         x, skip = parts
         c = x.shape[-1]
         mx = _mx()
-        packed = _split_packed_weight(self.conv.weight, 0, c)
+        packed = split_packed_weight(self.conv.weight, 0, c)
         if c == 128:
-            left = nax_conv3d(x, packed, _zero_bias(c, mx.float32), layout="ndhwc", mx=mx)
+            left = nax_conv3d(x, packed, zero_bias(c, mx.float32), layout="ndhwc", mx=mx)
             return left + skip, None
         return nax_add_projected_skip(
             x, packed, skip, mx=mx, shift=self.conv.bias if c == 32 else None,
@@ -1021,7 +535,7 @@ class ConvNormAct(ConvNorm):
         slope = _scalar_f32(self._leaky_slope)
         activation = NaxActivation(mean, scale, bias, self.conv.bias, slope)
         conv = following.conv
-        packed = _facade.packed_weight_cache().get(conv.weight, layout="ndhwc", mx=mx)
+        packed = convolution.PACKED_WEIGHTS.get(conv.weight, layout="ndhwc", mx=mx)
         return nax_conv3d_with_sums(
             values, packed, conv.bias, activation=activation, reuse_rows=reuse_rows, mx=mx,
         )
@@ -1042,7 +556,7 @@ class ConvNormAct(ConvNorm):
             isinstance(conv, _nn.Conv3d) and type(norm) is SpatialInstanceNorm
             and not norm.differentiable and not self.compute_fp16
         ):
-            values, sums = _convolve_for_norm(conv, features, compute_fp16=False)
+            values, sums = convolve_for_norm(conv, features, compute_fp16=False)
             if sums is not None:
                 return self.project_convolution(values, sums, head)
             activated = norm.normalize(
@@ -1072,7 +586,7 @@ def _can_feed_next(
     """Require a channel-preserving NAX convolution at the input's spatial resolution."""
     return (
         _native_block(layer, kind) and layer.conv.weight.shape == (channels, 3, 3, 3, channels)
-        and _nax_applies(cast("Conv3d", layer.conv), x, layer.conv.weight, in_channels=channels)
+        and nax_applies(cast("Conv3d", layer.conv), x, layer.conv.weight, in_channels=channels)
     )
 
 
@@ -1119,13 +633,13 @@ class StackedConvs(MlxModule):
         if (
             self._count == 2 and not tf32_active()
             and (x.shape == (1, 128, 128, 128, 1) or (
-                x.shape[-1] == 1 and _large_nax_grid(x)
+                x.shape[-1] == 1 and large_nax_grid(x)
             ))
         ):
             first, last = self._block(0), self._block(1)
             if (
                 _native_block(first) and first.conv.weight.shape[0] == 32
-                and _single_channel_kernel_applies(cast("Conv3d", first.conv), x)
+                and single_channel_kernel_applies(cast("Conv3d", first.conv), x)
                 and _can_feed_next(last, x)
             ):
                 values, sums = stem_with_sums(x, first.conv.weight, first.conv.bias)
@@ -1151,12 +665,12 @@ class StackedConvs(MlxModule):
         down, join = first.conv, cast("Conv3d", merge.conv)
         if (
             down.weight.shape != (2 * c, 3, 3, 3, c) or down.stride != (2, 2, 2)
-            or not _all_ones(down.padding) or not _all_ones(down.dilation)
-            or join.weight.shape != (c, 3, 3, 3, 2 * c) or not _nax_applies(join, x, join.weight)
+            or not all_ones(down.padding) or not all_ones(down.dilation)
+            or join.weight.shape != (c, 3, 3, 3, 2 * c) or not nax_applies(join, x, join.weight)
         ):
             return None
-        packed = _split_packed_weight(join.weight, c, 2 * c)
-        skip, values = _facade.nax_skip_and_downsample(x, packed, down.weight, mx=_mx())
+        packed = split_packed_weight(join.weight, c, 2 * c)
+        skip, values = nax_skip_and_downsample(x, packed, down.weight, mx=_mx())
         return self._remaining(first.normalize_convolution(values)), skip
 
     def concatenated(self, parts: tuple[array, array]) -> array:
@@ -1172,13 +686,13 @@ class StackedConvs(MlxModule):
         """Consume a skip projected during downsampling."""
         return self._remaining(self._block(0).add_skip(parts))
 
-    def settled(self, inputs: list[_LayerInput]) -> array:
+    def settled(self, inputs: list[LayerInput]) -> array:
         """Apply the blocks to the only entry of ``inputs``, evaluating each in turn.
 
         The inference form of ``concatenated`` for large tensors: every block
         finishes, and releases its input, before the next block allocates.
         """
-        cell: list[_LayerInput] = [_settled_layer(self._block(0), inputs)]
+        cell: list[LayerInput] = [_settled_layer(self._block(0), inputs)]
         for index in range(1, self._count):
             cell.append(_settled_layer(self._block(index), cell))
         return cast("array", cell.pop())
@@ -1187,7 +701,7 @@ class StackedConvs(MlxModule):
         """Return the convolution block at ``index``."""
         return getattr(self, f"block{index}")
 
-    def settled_logits(self, inputs: list[_LayerInput], head: MlxModule) -> array | None:
+    def settled_logits(self, inputs: list[LayerInput], head: MlxModule) -> array | None:
         """Consume the last decoder pair before allocating logits or the next convolution."""
         if self.training or self._count not in (1, 2) or type(head) is not _nn.Conv3d:
             return None
@@ -1198,8 +712,8 @@ class StackedConvs(MlxModule):
         if (
             not _native_block(first) or first.conv.weight.shape != (32, 3, 3, 3, 64)
             or x.shape != skip.shape or x.shape[-1] != 32 or x.dtype != skip.dtype
-            or not supports_nax_sums(x.shape) or not _large_nax_grid(x)
-            or not _nax_applies(cast("Conv3d", first.conv), x, first.conv.weight)
+            or not supports_nax_sums(x.shape) or not large_nax_grid(x)
+            or not nax_applies(cast("Conv3d", first.conv), x, first.conv.weight)
         ):
             return None
         last = self._block(self._count - 1)
@@ -1211,7 +725,7 @@ class StackedConvs(MlxModule):
         if (self._count == 1 and not project) or (self._count == 2 and not _can_feed_next(last, x)):
             return None
         del x, skip
-        values, sums = _convolve_with_sums(cast("Conv3d", first.conv), inputs.pop())
+        values, sums = convolve_with_sums(cast("Conv3d", first.conv), inputs.pop())
         mx = _mx()
         mx.eval(values, sums)
         if self._count == 2:
@@ -1309,6 +823,7 @@ class PlainConvUNet(MlxModule):
         self, values: array, *, head: MlxModule | None, materialize: bool,
     ) -> array:
         """Run the encoder and decoder, optionally including the final projection."""
+        validate_tile(self.spec, values.shape[1:-1])
         recompute = self.activation_checkpointing if self.training else 0
         skips: list[array] = []
         early = (
@@ -1335,7 +850,7 @@ class PlainConvUNet(MlxModule):
                 del pair
             skips.append(hidden)
             if materialize and (
-                hidden.nbytes >= _facade.plain_settle_bytes_threshold()
+                hidden.nbytes >= _PLAIN_SETTLE_BYTES
                 or (head is None and index == 0)
             ):
                 _mx().eval(hidden)
@@ -1345,7 +860,7 @@ class PlainConvUNet(MlxModule):
             self._decoders,
             head=head,
             projected_skips=projected,
-            settle_bytes=_facade.plain_settle_bytes_threshold(),
+            settle_bytes=_PLAIN_SETTLE_BYTES,
             materialize=materialize,
             recompute=recompute,
         )
@@ -1453,14 +968,14 @@ class ResidualBlock(MlxModule):
         """
         if (
             self.conv3 is None and self.pool is None and self.proj is None
-            and supports_nax_sums(values.shape) and _large_nax_grid(values)
+            and supports_nax_sums(values.shape) and large_nax_grid(values)
             and _can_feed_next(self.conv1, values, channels=values.shape[-1])
             and _can_feed_next(self.conv2, values, channels=values.shape[-1], kind=ConvNorm)
         ):
             # Keep the shortcut until the final affine pass. Retire the first
             # raw volume before allocating the residual output.
             mx = _mx()
-            first, sums = _convolve_with_sums(cast("Conv3d", self.conv1.conv), values)
+            first, sums = convolve_with_sums(cast("Conv3d", self.conv1.conv), values)
             result, raw = self.conv1.feed_convolution(first, sums, self.conv2, reuse_rows=True)
             del first, sums
             mx.eval(result, raw)
@@ -1475,7 +990,7 @@ class ResidualBlock(MlxModule):
             _mx().eval(residual)
         else:
             residual = values
-        cell: list[_LayerInput] = [_settled_layer(self.conv1, [values])]
+        cell: list[LayerInput] = [_settled_layer(self.conv1, [values])]
         del values
         if self.conv3 is None:
             last = self.conv2
@@ -1571,11 +1086,11 @@ class ResidualStack(MlxModule):
         for index in range(self._count):
             block = getattr(self, f"block{index}")
             if type(block) is ResidualBlock:
-                large_grid = _large_nax_grid(values)
+                large_grid = large_nax_grid(values)
                 limit = (
-                    _facade.residual_block_bytes_threshold()
+                    _RESIDUAL_BLOCK_BYTES
                     if large_grid and _native_block(block.conv1)
-                    else _facade.settle_bytes_threshold()
+                    else _SETTLE_BYTES
                 )
                 if values.nbytes >= limit and block.output_bytes(values) >= limit:
                     values = block.settled(values)
@@ -1644,6 +1159,7 @@ class ResidualEncoderUNet(MlxModule):
             and tuple(values.shape) != self.inference_input_shape
         ):
             raise ContractError("ordered residual inference requires its qualified input shape")
+        validate_tile(self.spec, values.shape[1:-1])
         materialize = _metal_residual_inference_materialization(self)
         recompute = self.activation_checkpointing if self.training else 0
         hidden = _run_stage(self.stem, values, recompute=recompute > 0)
@@ -1652,7 +1168,7 @@ class ResidualEncoderUNet(MlxModule):
             stage = cast(MlxModule, getattr(self, f"res{index}"))
             if (
                 materialize
-                and hidden.nbytes >= _facade.settle_bytes_threshold()
+                and hidden.nbytes >= _SETTLE_BYTES
                 and type(stage) is ResidualStack
             ):
                 # One graph for the whole encoder keeps every activation of a
@@ -1690,11 +1206,12 @@ class _CompiledPlainInference:
     def __init__(self, model: PlainConvUNet) -> None:
         """Compile the complete forward against the model's current state."""
         self._model = model
-        self._trace = _CompiledTrace()
+        self.spec = model.spec
+        self._trace = CompiledTrace()
         self._uncompiled: set[tuple[tuple[int, ...], Dtype]] = set()
 
         def forward(values: array) -> array:
-            with _compiled_trace(self._trace):
+            with compiled_trace(self._trace):
                 return model.lazy_logits(values)
 
         self._compiled = _mx().compile(forward, inputs=model.state)
@@ -1840,7 +1357,7 @@ def _decode(
     Consumed skips leave the caller-owned list before evaluation, so Python
     references do not retain their buffers after the graph's last use.
     """
-    resolved_settle = _facade.settle_bytes_threshold() if settle_bytes is None else settle_bytes
+    resolved_settle = _SETTLE_BYTES if settle_bytes is None else settle_bytes
     hidden = skips.pop()
     for index in range(decoders):
         upsample = (
@@ -1873,7 +1390,7 @@ def _decode(
             )
             hidden = _match_spatial(raise_(hidden), skip)
             _mx().eval(hidden)
-            parts: list[_LayerInput] = [(hidden, skip)]
+            parts: list[LayerInput] = [(hidden, skip)]
             del hidden, skip
             if head is not None and index == decoders - 1 and not owner.training:
                 logits = decoder.settled_logits(parts, head)
@@ -1924,7 +1441,7 @@ def _pointwise_head(head: Conv3d) -> bool:
     """Identify an FP32 projection that preserves spatial indices."""
     return (
         head.weight.dtype == _mx().float32 and tuple(head.weight.shape[1:4]) == (1, 1, 1)
-        and _all_ones(head.stride) and head.padding == (0, 0, 0) and _all_ones(head.dilation)
+        and all_ones(head.stride) and head.padding == (0, 0, 0) and all_ones(head.dilation)
     )
 
 
@@ -1980,7 +1497,7 @@ def _metal_residual_inference_materialization(model: ResidualEncoderUNet) -> boo
     return not bool(getattr(model, "training", True)) and model.spec.spatial_dims == 3
 
 
-def _settled_layer(layer: ConvNorm, inputs: list[_LayerInput]) -> array:
+def _settled_layer(layer: ConvNorm, inputs: list[LayerInput]) -> array:
     """Apply ``layer`` to the only entry of ``inputs`` and evaluate its output.
 
     A layer swapped for an inference-arithmetic subclass runs through its own
