@@ -208,11 +208,15 @@ rejected.
 
 ### Other model folders
 
-`nnunet_mlx.run(weights_path=..., image_paths=[...], output_dir=...)` runs any
-converted MLX model folder within the
-[supported configurations](https://github.com/MedMLX/nnunet-mlx/blob/main/docs/reference.md#supported-configurations), and
-`nnunet_mlx.load_model(weights_path=..., ...)` loads one for several cases; its
-`run` takes `image_paths`, `output_dir`, `overwrite` and `save_probabilities`.
+Pass `weights_path`, `image_paths` and `output_dir` by keyword to `nnunet_mlx.run`
+for a converted model in a [supported configuration](https://github.com/MedMLX/nnunet-mlx/blob/main/docs/reference.md#supported-configurations).
+List the input NIfTI files in `dataset.json` channel-index order.
+
+For several cases, open `nnunet_mlx.load_model(weights_path="mlx-model")` as a
+context manager. Its `run` takes `image_paths`, `output_dir`, `overwrite=False`
+and `save_probabilities=False`. The mask uses the input grid. Saved probabilities
+use the preprocessed grid.
+
 Keep the complete layout:
 
 ```text
