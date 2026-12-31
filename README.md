@@ -29,7 +29,7 @@ Train and run nnU-Net models for 3D medical image segmentation.
 | Segment a scan with a released model | [Named models](https://github.com/MedMLX/nnunet-mlx#named-models) · [DKFZ Hub models](https://github.com/MedMLX/nnunet-mlx#dkfz-hub-models) |
 | Segment many scans | [Run a cohort](https://github.com/MedMLX/nnunet-mlx#run-a-cohort) |
 | Train on your own data | [Train a model](https://github.com/MedMLX/nnunet-mlx#train-a-model) |
-| Run a model trained with PyTorch nnU-Net | [Convert a PyTorch-trained model](https://github.com/MedMLX/nnunet-mlx#convert-a-pytorch-trained-model) |
+| Run a PyTorch nnU-Net v2 checkpoint on a Mac | [Convert a supported checkpoint](https://github.com/MedMLX/nnunet-mlx#convert-a-pytorch-trained-model) · [Troubleshoot MPS errors](https://medmlx.org/workflows/nnunet-checkpoints/) |
 | Run an MLX model folder | [Other model folders](https://github.com/MedMLX/nnunet-mlx#other-model-folders) · [Command line](https://github.com/MedMLX/nnunet-mlx#command-line) · [Python API](https://github.com/MedMLX/nnunet-mlx#python-api) |
 | Run models from an MCP client | [Use with MedMLX](https://github.com/MedMLX/nnunet-mlx#use-with-medmlx) |
 
