@@ -18,7 +18,7 @@ PROJECT = Path(__file__).resolve().parents[1] / "pyproject.toml"
 PREFIX = "MIC-DKFZ/nnUNet_"
 
 
-def hub_source(model: NamedModel, label: str) -> CheckpointSource:
+def hub_source(model: NamedModel) -> CheckpointSource:
     """Use the same dataset, channel order and weight mapping as inference."""
     repo = weights_repo(model.model_id)
     if not repo or not repo.startswith(PREFIX):
@@ -31,7 +31,7 @@ def hub_source(model: NamedModel, label: str) -> CheckpointSource:
         channels = tuple(model.channel_labels.get(key, raw) for key, raw in model.channels)
     return CheckpointSource(
         id=repo.removeprefix(PREFIX),
-        label=model.checkpoint_label or label.removeprefix("nnU-Net "),
+        label=model.checkpoint_label or model.label.removeprefix("nnU-Net "),
         dataset=model.dataset,
         input_channels=channels,
         asset_hint=f"Automatic fold_all download. {model.asset_note}",
@@ -50,13 +50,16 @@ def export() -> str:
             continue
         module_name, attribute = target.split(":")
         module = import_module(module_name)
-        declaration = getattr(module, attribute)
+        owner, _, member = attribute.rpartition(".")
+        holder: object = getattr(module, owner) if owner else module
+        declaration = getattr(holder, member)
         if declaration["id"] != name:
             raise ValueError(f"{name}: entry point and declaration disagree")
         source: CheckpointSource
-        model = getattr(module, "_model", None)
+        # A table entry owns its declaration; a module keeps its model in _model.
+        model = holder if owner else getattr(module, "_model", None)
         if isinstance(model, (HubModel, MultiChannelHubModel)):
-            source = hub_source(model, declaration["label"])
+            source = hub_source(model)
         else:
             source = module.SOURCE
         if source.id in seen:

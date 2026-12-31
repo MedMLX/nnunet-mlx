@@ -114,40 +114,65 @@ def _declared_labels(
 
 
 @dataclass(frozen=True, slots=True)
-class HubModel:
-    """Bind one single-channel dataset's channel and class order to its fold_all model."""
+class _DatasetModel:
+    """One dataset's classes, weights and MedMLX declaration, whatever its channel count."""
 
     model_id: str
     dataset: str
-    channel: str
+    label: str = field(kw_only=True)
+    summary: str = field(kw_only=True)
+    peak_memory_gb: float = field(kw_only=True)
     asset_note: str = field(kw_only=True)
     checkpoint_label: str | None = field(default=None, kw_only=True)
-    channel_label: str | None = field(default=None, kw_only=True)
     # Publisher keys and searchable anatomical names, in voxel-value order.
-    foreground: tuple[tuple[str, str], ...] = ()
-    dataset_labels: Mapping[str, DatasetLabelValue] | None = None
-    regions_class_order: tuple[int, ...] | None = None
-    ignore_label: int | None = None
-    declared_labels: tuple[tuple[int, str], ...] | None = None
+    foreground: tuple[tuple[str, str], ...] = field(default=(), kw_only=True)
+    dataset_labels: Mapping[str, DatasetLabelValue] | None = field(default=None, kw_only=True)
+    regions_class_order: tuple[int, ...] | None = field(default=None, kw_only=True)
+    ignore_label: int | None = field(default=None, kw_only=True)
+    declared_labels: tuple[tuple[int, str], ...] | None = field(default=None, kw_only=True)
 
-    def declaration(
-        self, module: str, *, label: str, summary: str, image: ImageInput, example: str,
-        peak_memory_gb: float, extra_images: tuple[ImageInput, ...] = (),
-    ) -> ModelDeclaration:
-        """Expose identical single-case and cohort settings through MedMLX."""
-        options: list[InputOption] = [
-            {"images": {"image_path": item}} for item in (image, *extra_images)
-        ]
+    @property
+    def declaration(self) -> ModelDeclaration:
+        """Declare a ``dkfz`` table entry, whose name is its model ID in identifier form."""
+        name = self.model_id.removeprefix("nnunet-").replace("-", "_")
+        return self.declare(f"nnunet_mlx.named_models.dkfz:{name}.")
+
+    def declare(self, prefix: str) -> ModelDeclaration:
+        """Expose identical single-case and cohort settings through MedMLX.
+
+        Args:
+            prefix: Reference text before ``run`` and ``load_model``, ending in ``:`` or ``.``.
+        """
+        options, examples = self._inputs()
         return {
-            "id": self.model_id, "label": label, "task": "segmentation",
-            "readiness": READINESS, "run": f"{module}:run", "cohort": f"{module}:load_model",
+            "id": self.model_id, "label": self.label, "task": "segmentation",
+            "readiness": READINESS, "run": f"{prefix}run", "cohort": f"{prefix}load_model",
             "input_requirements": options,
             "validate_arguments": "nnunet_mlx.medmlx:validate_arguments",
             "estimate_peak_bytes": "nnunet_mlx.medmlx:estimate_peak_bytes",
-            "summary": summary, "peak_memory_gb": peak_memory_gb,
+            "summary": self.summary, "peak_memory_gb": self.peak_memory_gb,
             "labels": _declared_labels(self.foreground, self.declared_labels),
-            "example_arguments": {"image_path": example, "output_dir": f"{self.model_id}_out"},
+            "example_arguments": {**examples, "output_dir": f"{self.model_id}_out"},
         }
+
+    def _inputs(self) -> tuple[list[InputOption], dict[str, object]]:
+        """Return the accepted image inputs and the matching example arguments."""
+        raise NotImplementedError
+
+
+@dataclass(frozen=True, slots=True)
+class HubModel(_DatasetModel):
+    """Bind one single-channel dataset's channel and class order to its fold_all model."""
+
+    channel: str
+    channel_label: str | None = field(default=None, kw_only=True)
+    image: ImageInput = field(kw_only=True)
+    extra_images: tuple[ImageInput, ...] = field(default=(), kw_only=True)
+    example: str = field(kw_only=True)
+
+    def _inputs(self) -> tuple[list[InputOption], dict[str, object]]:
+        images = (self.image, *self.extra_images)
+        return [{"images": {"image_path": item}} for item in images], {"image_path": self.example}
 
     def run(
         self, *, image_path: PathLike, output_dir: PathLike, weights_path: PathLike | None = None,
@@ -180,48 +205,24 @@ class HubModel:
 
 
 @dataclass(frozen=True, slots=True)
-class MultiChannelHubModel:
+class MultiChannelHubModel(_DatasetModel):
     """Bind one multi-channel dataset's channel order and classes to its fold_all model."""
 
-    model_id: str
-    dataset: str
     # (caller argument key, dataset.json channel name) in network channel order.
     channels: tuple[tuple[str, str], ...]
-    asset_note: str = field(kw_only=True)
-    checkpoint_label: str | None = field(default=None, kw_only=True)
     channel_labels: Mapping[str, str] = field(default_factory=dict[str, str], kw_only=True)
-    foreground: tuple[tuple[str, str], ...] = ()
-    dataset_labels: Mapping[str, DatasetLabelValue] | None = None
-    regions_class_order: tuple[int, ...] | None = None
-    ignore_label: int | None = None
-    declared_labels: tuple[tuple[int, str], ...] | None = None
+    images: Mapping[str, ImageInput] = field(kw_only=True)
+    examples: Mapping[str, str] = field(kw_only=True)
 
     @property
     def channel_keys(self) -> tuple[str, ...]:
         """Return caller ``image_paths`` keys in network channel order."""
         return tuple(key for key, _ in self.channels)
 
-    def declaration(
-        self, module: str, *, label: str, summary: str, images: Mapping[str, ImageInput],
-        examples: Mapping[str, str], peak_memory_gb: float,
-    ) -> ModelDeclaration:
-        """Expose identical single-case and cohort multi-channel settings through MedMLX."""
-        return {
-            "id": self.model_id, "label": label, "task": "segmentation",
-            "readiness": READINESS, "run": f"{module}:run", "cohort": f"{module}:load_model",
-            "input_requirements": [{
-                "images": {f"image_paths.{key}": images[key] for key in self.channel_keys},
-                "same_grid": True,
-            }],
-            "validate_arguments": "nnunet_mlx.medmlx:validate_arguments",
-            "estimate_peak_bytes": "nnunet_mlx.medmlx:estimate_peak_bytes",
-            "summary": summary, "peak_memory_gb": peak_memory_gb,
-            "labels": _declared_labels(self.foreground, self.declared_labels),
-            "example_arguments": {
-                "image_paths": {key: examples[key] for key in self.channel_keys},
-                "output_dir": f"{self.model_id}_out",
-            },
-        }
+    def _inputs(self) -> tuple[list[InputOption], dict[str, object]]:
+        images = {f"image_paths.{key}": self.images[key] for key in self.channel_keys}
+        examples = {key: self.examples[key] for key in self.channel_keys}
+        return [{"images": images, "same_grid": True}], {"image_paths": examples}
 
     def run(
         self, *, image_paths: Mapping[str, PathLike], output_dir: PathLike,

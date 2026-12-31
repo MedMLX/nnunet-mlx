@@ -1,7 +1,7 @@
 # nnU-Net models
 
 The 82 hosted models with their download sizes and peak MLX memory, the settings of
-released models, and the module, inputs, and weights of all 83 named runners (adding
+released models, and the import name, inputs, and weights of all 83 named runners (adding
 `mrsegmentator` with local weights). Including the generic `nnunet` folder runner and
 trainer, `nnunet-mlx` declares 84 `medmlx.models` entry points. The
 [README](https://github.com/MedMLX/nnunet-mlx#named-models) shows how to call them.
@@ -162,87 +162,90 @@ separately from `siam` v0.3, leaving v0.3 weights and defaults unchanged.
 
 ## Named model runners
 
-Each model in `nnunet_mlx.named_models` provides its own `run` function.
+Each model provides its own `run` and `load_model` functions. The import column is
+relative to `nnunet_mlx.named_models`: `liver` is a module, and `dkfz.hepaticvessel`
+is an entry in the `dkfz` table
+(`from nnunet_mlx.named_models.dkfz import hepaticvessel`).
 
-| MedMLX model | Module | Inputs | Weights |
+| MedMLX model | Import | Inputs | Weights |
 | --- | --- | --- | --- |
 | `nnunet-liver` | `liver` | `image_path`: CT | [MedMLX/nnunet-liver-mlx](https://huggingface.co/MedMLX/nnunet-liver-mlx) |
-| `nnunet-hepaticvessel` | `hepaticvessel` | Portal venous CT in HU | [MSD HepaticVessel](https://huggingface.co/MIC-DKFZ/nnUNet_msd-hepaticvessel) · CC BY-SA 4.0 |
-| `nnunet-veela` | `veela` | Portal venous CT in HU | [VEELA](https://huggingface.co/MIC-DKFZ/nnUNet_veela) · CC BY-NC-SA 4.0 |
-| `nnunet-atlas2023-liver` | `atlas2023_liver` | Contrast-enhanced T1 liver MRI | [ATLAS 2023](https://huggingface.co/MIC-DKFZ/nnUNet_atlas2023-liver) · CC BY-NC-SA 4.0 |
+| `nnunet-hepaticvessel` | `dkfz.hepaticvessel` | Portal venous CT in HU | [MSD HepaticVessel](https://huggingface.co/MIC-DKFZ/nnUNet_msd-hepaticvessel) · CC BY-SA 4.0 |
+| `nnunet-veela` | `dkfz.veela` | Portal venous CT in HU | [VEELA](https://huggingface.co/MIC-DKFZ/nnUNet_veela) · CC BY-NC-SA 4.0 |
+| `nnunet-atlas2023-liver` | `dkfz.atlas2023_liver` | Contrast-enhanced T1 liver MRI | [ATLAS 2023](https://huggingface.co/MIC-DKFZ/nnUNet_atlas2023-liver) · CC BY-NC-SA 4.0 |
 | `nnunet-aortaseg2024` | `aortaseg2024` | CTA in HU | [AortaSeg24](https://huggingface.co/MIC-DKFZ/nnUNet_aortaseg2024) · CC BY-NC 4.0 |
-| `nnunet-panorama` | `panorama` | Contrast-enhanced abdominal CT in HU | [PANORAMA](https://huggingface.co/MIC-DKFZ/nnUNet_panorama) · CC BY-NC-SA 4.0 |
-| `nnunet-kits2023` | `kits2023` | Contrast-enhanced abdominal CT in HU | [KiTS23](https://huggingface.co/MIC-DKFZ/nnUNet_kits2023) · CC BY-NC-SA 4.0 |
-| `nnunet-kipa2022` | `kipa2022` | Renal CTA in HU | [KiPA22](https://huggingface.co/MIC-DKFZ/nnUNet_kipa2022) · CC BY-NC 4.0 |
-| `nnunet-topcow2024` | `topcow2024` | Brain CTA in HU or MRA | [TopCoW24](https://huggingface.co/MIC-DKFZ/nnUNet_topcow2024) · CC BY-NC 4.0 |
-| `nnunet-parse2022` | `parse2022` | CT pulmonary angiography in HU | [PARSE22](https://huggingface.co/MIC-DKFZ/nnUNet_parse2022) · CC BY-NC 4.0 |
-| `nnunet-spider` | `spider` | Sagittal lumbar spine MRI | [SPIDER](https://huggingface.co/MIC-DKFZ/nnUNet_spider) · CC BY 4.0 |
-| `nnunet-mnms` | `mnms` | Short-axis cine cardiac MRI | [M&Ms](https://huggingface.co/MIC-DKFZ/nnUNet_mnms) · CC BY-NC 4.0 |
-| `nnunet-imagecas` | `imagecas` | Coronary CTA in HU | [ImageCAS](https://huggingface.co/MIC-DKFZ/nnUNet_imagecas) · CC BY-NC 4.0 |
-| `nnunet-isles2022` | `isles2022` | `image_paths={"adc": ..., "dwi": ...}`: co-registered brain MRI | [ISLES 2022](https://huggingface.co/MIC-DKFZ/nnUNet_isles2022) · CC BY 4.0 |
-| `nnunet-mama-mia` | `mama_mia` | `image_paths={"baseline": ..., "post1": ..., "post2": ...}`: co-registered breast DCE-MRI | [MAMA-MIA](https://huggingface.co/MIC-DKFZ/nnUNet_mama-mia) · CC BY-NC 4.0 |
-| `nnunet-lidc-idri` | `lidc_idri` | Chest CT in HU | [LIDC-IDRI](https://huggingface.co/MIC-DKFZ/nnUNet_lidc-idri) · CC BY 3.0 |
-| `nnunet-msd-lung` | `msd_lung` | Chest CT in HU | [MSD Lung](https://huggingface.co/MIC-DKFZ/nnUNet_msd-lung) · CC BY-SA 4.0 |
-| `nnunet-atm2022` | `atm2022` | Chest CT in HU | [ATM22](https://huggingface.co/MIC-DKFZ/nnUNet_atm2022) · CC BY-NC 4.0 |
-| `nnunet-aeropath` | `aeropath` | Chest CT in HU | [AeroPath](https://huggingface.co/MIC-DKFZ/nnUNet_aeropath) · CC BY 4.0 |
-| `nnunet-ribfrac` | `ribfrac` | Chest CT in HU | [RibFrac](https://huggingface.co/MIC-DKFZ/nnUNet_ribfrac) · CC BY-NC 4.0 |
-| `nnunet-cirrmri600` | `cirrmri600` | T1 or T2 abdominal MRI | [CirrMRI600+](https://huggingface.co/MIC-DKFZ/nnUNet_cirrmri600) · CC BY 4.0 |
-| `nnunet-lld-mmri` | `lld_mmri` | Abdominal MRI | [LLD-MMRI](https://huggingface.co/MIC-DKFZ/nnUNet_lld-mmri) · CC BY-NC 4.0 |
-| `nnunet-trials2025-task3` | `trials2025_task3` | Abdominal CT in HU | [TriALS 2025](https://huggingface.co/MIC-DKFZ/nnUNet_trials2025-task3) · CC BY-NC 4.0 |
-| `nnunet-mre-bowel` | `mre_bowel` | MR enterography | [MRE-Bowel](https://huggingface.co/MIC-DKFZ/nnUNet_mre-bowel) · CC BY 4.0 |
-| `nnunet-msd-colon` | `msd_colon` | Abdominal CT in HU | [MSD Colon](https://huggingface.co/MIC-DKFZ/nnUNet_msd-colon) · CC BY-SA 4.0 |
-| `nnunet-nci-isbi2013` | `nci_isbi2013` | T2-weighted prostate MRI | [NCI-ISBI 2013](https://huggingface.co/MIC-DKFZ/nnUNet_nci-isbi2013) · CC BY 3.0 |
-| `nnunet-msd-prostate` | `msd_prostate` | `image_paths={"t2": ..., "adc": ...}`: co-registered prostate MRI | [MSD Prostate](https://huggingface.co/MIC-DKFZ/nnUNet_msd-prostate) · CC BY-SA 4.0 |
-| `nnunet-fedbca` | `fedbca` | Pelvic MRI | [FedBCa](https://huggingface.co/MIC-DKFZ/nnUNet_fedbca) · CC BY 4.0 |
-| `nnunet-cc-tumor-heterogeneity` | `cc_tumor_heterogeneity` | Pelvic MRI | [CC-Tumor-Heterogeneity](https://huggingface.co/MIC-DKFZ/nnUNet_cc-tumor-heterogeneity) · CC BY 4.0 |
-| `nnunet-adrenal-acc-ki67` | `adrenal_acc_ki67` | Abdominal CT in HU | [Adrenal-ACC-Ki67](https://huggingface.co/MIC-DKFZ/nnUNet_adrenal-acc-ki67) · CC BY 4.0 |
-| `nnunet-brain-mets-lung-mri` | `brain_mets_lung_mri` | `image_paths={"t1ce": ..., "flair": ...}`: co-registered brain MRI | [Brain-Mets-Lung-MRI](https://huggingface.co/MIC-DKFZ/nnUNet_brain-mets-lung-mri) · CC BY 4.0 |
-| `nnunet-brats2024-men-rt` | `brats2024_men_rt` | Contrast-enhanced T1 brain MRI | [BraTS 2024 MEN-RT](https://huggingface.co/MIC-DKFZ/nnUNet_brats2024-men-rt) · CC BY-NC 4.0 |
-| `nnunet-brats2024-gli` | `brats2024_gli` | `image_paths={"t1": ..., "t1ce": ..., "t2": ..., "flair": ...}`: co-registered brain MRI | [BraTS 2024 GLI](https://huggingface.co/MIC-DKFZ/nnUNet_brats2024-gli) · CC BY-NC 4.0 |
-| `nnunet-brats2024-met` | `brats2024_met` | `image_paths={"t1": ..., "t1ce": ..., "t2": ..., "flair": ...}`: co-registered brain MRI | [BraTS 2024 MET](https://huggingface.co/MIC-DKFZ/nnUNet_brats2024-met) · CC BY-NC 4.0 |
-| `nnunet-wmh2017` | `wmh2017` | `image_paths={"t1": ..., "flair": ...}`: co-registered brain MRI | [WMH 2017](https://huggingface.co/MIC-DKFZ/nnUNet_wmh2017) · CC BY-NC 4.0 |
-| `nnunet-crossmoda2022-cet1` | `crossmoda2022_cet1` | Contrast-enhanced T1 MRI | [crossMoDA 2022](https://huggingface.co/MIC-DKFZ/nnUNet_crossmoda2022-cet1) · CC BY-NC-SA 4.0 |
-| `nnunet-tom500` | `tom500` | T2-weighted orbital MRI | [TOM500](https://huggingface.co/MIC-DKFZ/nnUNet_tom500) · CC0 1.0 |
-| `nnunet-toothfairy2` | `toothfairy2` | Dental CBCT in HU | [ToothFairy2](https://huggingface.co/MIC-DKFZ/nnUNet_toothfairy2) · CC BY-SA 4.0 |
-| `nnunet-pddca` | `pddca` | Head and neck CT in HU | [PDDCA](https://huggingface.co/MIC-DKFZ/nnUNet_pddca) · CC BY-NC 4.0 |
-| `nnunet-emidec` | `emidec` | Late gadolinium enhancement cardiac MRI | [EMIDEC](https://huggingface.co/MIC-DKFZ/nnUNet_emidec) · CC BY-NC-SA 4.0 |
-| `nnunet-soft-tissue-sarcoma` | `soft_tissue_sarcoma` | Extremity MRI | [Soft-Tissue-Sarcoma](https://huggingface.co/MIC-DKFZ/nnUNet_soft-tissue-sarcoma) · CC BY 3.0 |
-| `nnunet-msd-hippocampus` | `msd_hippocampus` | Brain MRI | [MSD Hippocampus](https://huggingface.co/MIC-DKFZ/nnUNet_msd-hippocampus) · CC BY-SA 4.0 |
-| `nnunet-acdc` | `acdc` | Short-axis cine cardiac MRI | [ACDC](https://huggingface.co/MIC-DKFZ/nnUNet_acdc) · CC BY-NC-SA 4.0 |
-| `nnunet-aiib2023` | `aiib2023` | Chest CT in HU | [AIIB23](https://huggingface.co/MIC-DKFZ/nnUNet_aiib2023) · CC BY-NC-ND 4.0 |
-| `nnunet-amos2022` | `amos2022` | Abdominal CT in HU or MRI | [AMOS 2022](https://huggingface.co/MIC-DKFZ/nnUNet_amos2022) · CC BY 4.0 |
-| `nnunet-atlas2022-stroke` | `atlas2022_stroke` | T1-weighted brain MRI | [ATLAS 2022](https://huggingface.co/MIC-DKFZ/nnUNet_atlas2022-stroke) · CC BY-NC 4.0 |
-| `nnunet-atriaseg2018` | `atriaseg2018` | Cardiac LGE MRI | [AtriaSeg 2018](https://huggingface.co/MIC-DKFZ/nnUNet_atriaseg2018) · CC BY-NC 4.0 |
-| `nnunet-autopet2023` | `autopet2023` | `image_paths={"ct": ..., "pet": ...}`: co-registered CT and SUV PET | [AutoPET II 2023](https://huggingface.co/MIC-DKFZ/nnUNet_autopet2023) · CC BY-NC 4.0 |
-| `nnunet-brats2024-africa` | `brats2024_africa` | `image_paths={"t1": ..., "t1ce": ..., "t2": ..., "flair": ...}`: co-registered brain MRI | [BraTS 2024 Africa](https://huggingface.co/MIC-DKFZ/nnUNet_brats2024-africa) · CC BY-NC 4.0 |
-| `nnunet-brats2024-goat` | `brats2024_goat` | `image_paths={"t1": ..., "t1ce": ..., "t2": ..., "flair": ...}`: co-registered brain MRI | [BraTS 2024 GoAT](https://huggingface.co/MIC-DKFZ/nnUNet_brats2024-goat) · CC BY-NC 4.0 |
-| `nnunet-brats2024-ped` | `brats2024_ped` | `image_paths={"t1": ..., "t1ce": ..., "t2": ..., "flair": ...}`: co-registered brain MRI | [BraTS 2024 PED](https://huggingface.co/MIC-DKFZ/nnUNet_brats2024-ped) · CC BY-NC 4.0 |
-| `nnunet-btcv` | `btcv` | Abdominal CT in HU | [BTCV](https://huggingface.co/MIC-DKFZ/nnUNet_btcv) · CC BY-NC 4.0 |
-| `nnunet-care2025-whs` | `care2025_whs` | Cardiac CT in HU or MRI | [CARE 2025 WHS](https://huggingface.co/MIC-DKFZ/nnUNet_care2025-whs) · CC BY-NC-ND 4.0 |
-| `nnunet-chaos-mri` | `chaos_mri` | Abdominal MRI | [CHAOS MRI](https://huggingface.co/MIC-DKFZ/nnUNet_chaos-mri) · CC BY-NC-SA 4.0 |
-| `nnunet-covid-19-20` | `covid_19_20` | Chest CT in HU | [COVID-19-20](https://huggingface.co/MIC-DKFZ/nnUNet_covid-19-20) · CC BY 4.0 |
-| `nnunet-ctspine1k` | `ctspine1k` | Spine or trunk CT in HU | [CTSpine1K](https://huggingface.co/MIC-DKFZ/nnUNet_ctspine1k) · CC BY-NC-SA 4.0 |
-| `nnunet-curvas` | `curvas` | Abdominal CT in HU | [CURVAS](https://huggingface.co/MIC-DKFZ/nnUNet_curvas) · CC BY-NC 4.0 |
-| `nnunet-duke-liver` | `duke_liver` | Abdominal MRI | [Duke Liver](https://huggingface.co/MIC-DKFZ/nnUNet_duke-liver) · CC BY-NC 4.0 |
-| `nnunet-enhance-pet-1-6k-ct` | `enhance_pet_1_6k_ct` | Whole-body CT in HU | [Enhance-PET 1.6k CT](https://huggingface.co/MIC-DKFZ/nnUNet_enhance-pet-1-6k-ct) · CC BY 4.0 |
-| `nnunet-flare2022` | `flare2022` | Abdominal CT in HU | [FLARE 2022](https://huggingface.co/MIC-DKFZ/nnUNet_flare2022) · CC BY-NC-SA 4.0 |
-| `nnunet-hanseg-ct` | `hanseg_ct` | Head and neck CT in HU | [HaN-Seg CT](https://huggingface.co/MIC-DKFZ/nnUNet_hanseg-ct) · CC BY-NC 4.0 |
-| `nnunet-kits2019` | `kits2019` | Abdominal CT in HU | [KiTS19](https://huggingface.co/MIC-DKFZ/nnUNet_kits2019) · CC BY-NC-SA 4.0 |
-| `nnunet-kits2021` | `kits2021` | Abdominal CT in HU | [KiTS21](https://huggingface.co/MIC-DKFZ/nnUNet_kits2021) · CC BY-NC-SA 4.0 |
-| `nnunet-mouse-tumor-ct` | `mouse_tumor_ct` | Preclinical mouse micro-CT in HU | [MouseTumorCT](https://huggingface.co/MIC-DKFZ/nnUNet_mouse-tumor-ct) · CC BY 4.0 |
-| `nnunet-mrbrains2018` | `mrbrains2018` | `image_paths={"flair": ..., "ir": ..., "t1": ...}`: co-registered brain MRI | [MRBrainS18](https://huggingface.co/MIC-DKFZ/nnUNet_mrbrains2018) · CC BY-NC 4.0 |
-| `nnunet-msd-braintumour` | `msd_braintumour` | `image_paths={"flair": ..., "t1": ..., "t1ce": ..., "t2": ...}`: co-registered brain MRI | [MSD BrainTumour](https://huggingface.co/MIC-DKFZ/nnUNet_msd-braintumour) · CC BY-SA 4.0 |
-| `nnunet-msd-heart` | `msd_heart` | Cardiac MRI | [MSD Heart](https://huggingface.co/MIC-DKFZ/nnUNet_msd-heart) · CC BY-SA 4.0 |
-| `nnunet-msd-spleen` | `msd_spleen` | Abdominal CT in HU | [MSD Spleen](https://huggingface.co/MIC-DKFZ/nnUNet_msd-spleen) · CC BY-SA 4.0 |
-| `nnunet-nih-pancreas-ct` | `nih_pancreas_ct` | Abdominal CT in HU | [NIH Pancreas-CT](https://huggingface.co/MIC-DKFZ/nnUNet_nih-pancreas-ct) · CC BY 3.0 |
-| `nnunet-nsclc-radiomics` | `nsclc_radiomics` | Chest CT in HU | [NSCLC-Radiomics](https://huggingface.co/MIC-DKFZ/nnUNet_nsclc-radiomics) · CC BY-NC 4.0 |
-| `nnunet-promise12` | `promise12` | T2-weighted prostate MRI | [PROMISE12](https://huggingface.co/MIC-DKFZ/nnUNet_promise12) · CC BY-NC 4.0 |
-| `nnunet-segthor` | `segthor` | Chest CT in HU | [SegTHOR](https://huggingface.co/MIC-DKFZ/nnUNet_segthor) · CC BY-NC 4.0 |
-| `nnunet-toothfairy3` | `toothfairy3` | Dental CBCT in HU | [ToothFairy3](https://huggingface.co/MIC-DKFZ/nnUNet_toothfairy3) · CC BY-NC-SA 4.0 |
-| `nnunet-upenn-gbm` | `upenn_gbm` | `image_paths={"flair": ..., "t1": ..., "t1ce": ..., "t2": ...}`: co-registered brain MRI | [UPENN-GBM](https://huggingface.co/MIC-DKFZ/nnUNet_upenn-gbm) · CC BY 4.0 |
-| `nnunet-verse2019` | `verse2019` | Spine CT in HU | [VerSe 2019](https://huggingface.co/MIC-DKFZ/nnUNet_verse2019) · CC BY-SA 4.0 |
-| `nnunet-verse2020` | `verse2020` | Spine CT in HU | [VerSe 2020](https://huggingface.co/MIC-DKFZ/nnUNet_verse2020) · CC BY-NC-SA 4.0 |
-| `nnunet-word` | `word` | Abdominal CT in HU | [WORD](https://huggingface.co/MIC-DKFZ/nnUNet_word) · CC BY-NC 4.0 |
+| `nnunet-panorama` | `dkfz.panorama` | Contrast-enhanced abdominal CT in HU | [PANORAMA](https://huggingface.co/MIC-DKFZ/nnUNet_panorama) · CC BY-NC-SA 4.0 |
+| `nnunet-kits2023` | `dkfz.kits2023` | Contrast-enhanced abdominal CT in HU | [KiTS23](https://huggingface.co/MIC-DKFZ/nnUNet_kits2023) · CC BY-NC-SA 4.0 |
+| `nnunet-kipa2022` | `dkfz.kipa2022` | Renal CTA in HU | [KiPA22](https://huggingface.co/MIC-DKFZ/nnUNet_kipa2022) · CC BY-NC 4.0 |
+| `nnunet-topcow2024` | `dkfz.topcow2024` | Brain CTA in HU or MRA | [TopCoW24](https://huggingface.co/MIC-DKFZ/nnUNet_topcow2024) · CC BY-NC 4.0 |
+| `nnunet-parse2022` | `dkfz.parse2022` | CT pulmonary angiography in HU | [PARSE22](https://huggingface.co/MIC-DKFZ/nnUNet_parse2022) · CC BY-NC 4.0 |
+| `nnunet-spider` | `dkfz.spider` | Sagittal lumbar spine MRI | [SPIDER](https://huggingface.co/MIC-DKFZ/nnUNet_spider) · CC BY 4.0 |
+| `nnunet-mnms` | `dkfz.mnms` | Short-axis cine cardiac MRI | [M&Ms](https://huggingface.co/MIC-DKFZ/nnUNet_mnms) · CC BY-NC 4.0 |
+| `nnunet-imagecas` | `dkfz.imagecas` | Coronary CTA in HU | [ImageCAS](https://huggingface.co/MIC-DKFZ/nnUNet_imagecas) · CC BY-NC 4.0 |
+| `nnunet-isles2022` | `dkfz.isles2022` | `image_paths={"adc": ..., "dwi": ...}`: co-registered brain MRI | [ISLES 2022](https://huggingface.co/MIC-DKFZ/nnUNet_isles2022) · CC BY 4.0 |
+| `nnunet-mama-mia` | `dkfz.mama_mia` | `image_paths={"baseline": ..., "post1": ..., "post2": ...}`: co-registered breast DCE-MRI | [MAMA-MIA](https://huggingface.co/MIC-DKFZ/nnUNet_mama-mia) · CC BY-NC 4.0 |
+| `nnunet-lidc-idri` | `dkfz.lidc_idri` | Chest CT in HU | [LIDC-IDRI](https://huggingface.co/MIC-DKFZ/nnUNet_lidc-idri) · CC BY 3.0 |
+| `nnunet-msd-lung` | `dkfz.msd_lung` | Chest CT in HU | [MSD Lung](https://huggingface.co/MIC-DKFZ/nnUNet_msd-lung) · CC BY-SA 4.0 |
+| `nnunet-atm2022` | `dkfz.atm2022` | Chest CT in HU | [ATM22](https://huggingface.co/MIC-DKFZ/nnUNet_atm2022) · CC BY-NC 4.0 |
+| `nnunet-aeropath` | `dkfz.aeropath` | Chest CT in HU | [AeroPath](https://huggingface.co/MIC-DKFZ/nnUNet_aeropath) · CC BY 4.0 |
+| `nnunet-ribfrac` | `dkfz.ribfrac` | Chest CT in HU | [RibFrac](https://huggingface.co/MIC-DKFZ/nnUNet_ribfrac) · CC BY-NC 4.0 |
+| `nnunet-cirrmri600` | `dkfz.cirrmri600` | T1 or T2 abdominal MRI | [CirrMRI600+](https://huggingface.co/MIC-DKFZ/nnUNet_cirrmri600) · CC BY 4.0 |
+| `nnunet-lld-mmri` | `dkfz.lld_mmri` | Abdominal MRI | [LLD-MMRI](https://huggingface.co/MIC-DKFZ/nnUNet_lld-mmri) · CC BY-NC 4.0 |
+| `nnunet-trials2025-task3` | `dkfz.trials2025_task3` | Abdominal CT in HU | [TriALS 2025](https://huggingface.co/MIC-DKFZ/nnUNet_trials2025-task3) · CC BY-NC 4.0 |
+| `nnunet-mre-bowel` | `dkfz.mre_bowel` | MR enterography | [MRE-Bowel](https://huggingface.co/MIC-DKFZ/nnUNet_mre-bowel) · CC BY 4.0 |
+| `nnunet-msd-colon` | `dkfz.msd_colon` | Abdominal CT in HU | [MSD Colon](https://huggingface.co/MIC-DKFZ/nnUNet_msd-colon) · CC BY-SA 4.0 |
+| `nnunet-nci-isbi2013` | `dkfz.nci_isbi2013` | T2-weighted prostate MRI | [NCI-ISBI 2013](https://huggingface.co/MIC-DKFZ/nnUNet_nci-isbi2013) · CC BY 3.0 |
+| `nnunet-msd-prostate` | `dkfz.msd_prostate` | `image_paths={"t2": ..., "adc": ...}`: co-registered prostate MRI | [MSD Prostate](https://huggingface.co/MIC-DKFZ/nnUNet_msd-prostate) · CC BY-SA 4.0 |
+| `nnunet-fedbca` | `dkfz.fedbca` | Pelvic MRI | [FedBCa](https://huggingface.co/MIC-DKFZ/nnUNet_fedbca) · CC BY 4.0 |
+| `nnunet-cc-tumor-heterogeneity` | `dkfz.cc_tumor_heterogeneity` | Pelvic MRI | [CC-Tumor-Heterogeneity](https://huggingface.co/MIC-DKFZ/nnUNet_cc-tumor-heterogeneity) · CC BY 4.0 |
+| `nnunet-adrenal-acc-ki67` | `dkfz.adrenal_acc_ki67` | Abdominal CT in HU | [Adrenal-ACC-Ki67](https://huggingface.co/MIC-DKFZ/nnUNet_adrenal-acc-ki67) · CC BY 4.0 |
+| `nnunet-brain-mets-lung-mri` | `dkfz.brain_mets_lung_mri` | `image_paths={"t1ce": ..., "flair": ...}`: co-registered brain MRI | [Brain-Mets-Lung-MRI](https://huggingface.co/MIC-DKFZ/nnUNet_brain-mets-lung-mri) · CC BY 4.0 |
+| `nnunet-brats2024-men-rt` | `dkfz.brats2024_men_rt` | Contrast-enhanced T1 brain MRI | [BraTS 2024 MEN-RT](https://huggingface.co/MIC-DKFZ/nnUNet_brats2024-men-rt) · CC BY-NC 4.0 |
+| `nnunet-brats2024-gli` | `dkfz.brats2024_gli` | `image_paths={"t1": ..., "t1ce": ..., "t2": ..., "flair": ...}`: co-registered brain MRI | [BraTS 2024 GLI](https://huggingface.co/MIC-DKFZ/nnUNet_brats2024-gli) · CC BY-NC 4.0 |
+| `nnunet-brats2024-met` | `dkfz.brats2024_met` | `image_paths={"t1": ..., "t1ce": ..., "t2": ..., "flair": ...}`: co-registered brain MRI | [BraTS 2024 MET](https://huggingface.co/MIC-DKFZ/nnUNet_brats2024-met) · CC BY-NC 4.0 |
+| `nnunet-wmh2017` | `dkfz.wmh2017` | `image_paths={"t1": ..., "flair": ...}`: co-registered brain MRI | [WMH 2017](https://huggingface.co/MIC-DKFZ/nnUNet_wmh2017) · CC BY-NC 4.0 |
+| `nnunet-crossmoda2022-cet1` | `dkfz.crossmoda2022_cet1` | Contrast-enhanced T1 MRI | [crossMoDA 2022](https://huggingface.co/MIC-DKFZ/nnUNet_crossmoda2022-cet1) · CC BY-NC-SA 4.0 |
+| `nnunet-tom500` | `dkfz.tom500` | T2-weighted orbital MRI | [TOM500](https://huggingface.co/MIC-DKFZ/nnUNet_tom500) · CC0 1.0 |
+| `nnunet-toothfairy2` | `dkfz.toothfairy2` | Dental CBCT in HU | [ToothFairy2](https://huggingface.co/MIC-DKFZ/nnUNet_toothfairy2) · CC BY-SA 4.0 |
+| `nnunet-pddca` | `dkfz.pddca` | Head and neck CT in HU | [PDDCA](https://huggingface.co/MIC-DKFZ/nnUNet_pddca) · CC BY-NC 4.0 |
+| `nnunet-emidec` | `dkfz.emidec` | Late gadolinium enhancement cardiac MRI | [EMIDEC](https://huggingface.co/MIC-DKFZ/nnUNet_emidec) · CC BY-NC-SA 4.0 |
+| `nnunet-soft-tissue-sarcoma` | `dkfz.soft_tissue_sarcoma` | Extremity MRI | [Soft-Tissue-Sarcoma](https://huggingface.co/MIC-DKFZ/nnUNet_soft-tissue-sarcoma) · CC BY 3.0 |
+| `nnunet-msd-hippocampus` | `dkfz.msd_hippocampus` | Brain MRI | [MSD Hippocampus](https://huggingface.co/MIC-DKFZ/nnUNet_msd-hippocampus) · CC BY-SA 4.0 |
+| `nnunet-acdc` | `dkfz.acdc` | Short-axis cine cardiac MRI | [ACDC](https://huggingface.co/MIC-DKFZ/nnUNet_acdc) · CC BY-NC-SA 4.0 |
+| `nnunet-aiib2023` | `dkfz.aiib2023` | Chest CT in HU | [AIIB23](https://huggingface.co/MIC-DKFZ/nnUNet_aiib2023) · CC BY-NC-ND 4.0 |
+| `nnunet-amos2022` | `dkfz.amos2022` | Abdominal CT in HU or MRI | [AMOS 2022](https://huggingface.co/MIC-DKFZ/nnUNet_amos2022) · CC BY 4.0 |
+| `nnunet-atlas2022-stroke` | `dkfz.atlas2022_stroke` | T1-weighted brain MRI | [ATLAS 2022](https://huggingface.co/MIC-DKFZ/nnUNet_atlas2022-stroke) · CC BY-NC 4.0 |
+| `nnunet-atriaseg2018` | `dkfz.atriaseg2018` | Cardiac LGE MRI | [AtriaSeg 2018](https://huggingface.co/MIC-DKFZ/nnUNet_atriaseg2018) · CC BY-NC 4.0 |
+| `nnunet-autopet2023` | `dkfz.autopet2023` | `image_paths={"ct": ..., "pet": ...}`: co-registered CT and SUV PET | [AutoPET II 2023](https://huggingface.co/MIC-DKFZ/nnUNet_autopet2023) · CC BY-NC 4.0 |
+| `nnunet-brats2024-africa` | `dkfz.brats2024_africa` | `image_paths={"t1": ..., "t1ce": ..., "t2": ..., "flair": ...}`: co-registered brain MRI | [BraTS 2024 Africa](https://huggingface.co/MIC-DKFZ/nnUNet_brats2024-africa) · CC BY-NC 4.0 |
+| `nnunet-brats2024-goat` | `dkfz.brats2024_goat` | `image_paths={"t1": ..., "t1ce": ..., "t2": ..., "flair": ...}`: co-registered brain MRI | [BraTS 2024 GoAT](https://huggingface.co/MIC-DKFZ/nnUNet_brats2024-goat) · CC BY-NC 4.0 |
+| `nnunet-brats2024-ped` | `dkfz.brats2024_ped` | `image_paths={"t1": ..., "t1ce": ..., "t2": ..., "flair": ...}`: co-registered brain MRI | [BraTS 2024 PED](https://huggingface.co/MIC-DKFZ/nnUNet_brats2024-ped) · CC BY-NC 4.0 |
+| `nnunet-btcv` | `dkfz.btcv` | Abdominal CT in HU | [BTCV](https://huggingface.co/MIC-DKFZ/nnUNet_btcv) · CC BY-NC 4.0 |
+| `nnunet-care2025-whs` | `dkfz.care2025_whs` | Cardiac CT in HU or MRI | [CARE 2025 WHS](https://huggingface.co/MIC-DKFZ/nnUNet_care2025-whs) · CC BY-NC-ND 4.0 |
+| `nnunet-chaos-mri` | `dkfz.chaos_mri` | Abdominal MRI | [CHAOS MRI](https://huggingface.co/MIC-DKFZ/nnUNet_chaos-mri) · CC BY-NC-SA 4.0 |
+| `nnunet-covid-19-20` | `dkfz.covid_19_20` | Chest CT in HU | [COVID-19-20](https://huggingface.co/MIC-DKFZ/nnUNet_covid-19-20) · CC BY 4.0 |
+| `nnunet-ctspine1k` | `dkfz.ctspine1k` | Spine or trunk CT in HU | [CTSpine1K](https://huggingface.co/MIC-DKFZ/nnUNet_ctspine1k) · CC BY-NC-SA 4.0 |
+| `nnunet-curvas` | `dkfz.curvas` | Abdominal CT in HU | [CURVAS](https://huggingface.co/MIC-DKFZ/nnUNet_curvas) · CC BY-NC 4.0 |
+| `nnunet-duke-liver` | `dkfz.duke_liver` | Abdominal MRI | [Duke Liver](https://huggingface.co/MIC-DKFZ/nnUNet_duke-liver) · CC BY-NC 4.0 |
+| `nnunet-enhance-pet-1-6k-ct` | `dkfz.enhance_pet_1_6k_ct` | Whole-body CT in HU | [Enhance-PET 1.6k CT](https://huggingface.co/MIC-DKFZ/nnUNet_enhance-pet-1-6k-ct) · CC BY 4.0 |
+| `nnunet-flare2022` | `dkfz.flare2022` | Abdominal CT in HU | [FLARE 2022](https://huggingface.co/MIC-DKFZ/nnUNet_flare2022) · CC BY-NC-SA 4.0 |
+| `nnunet-hanseg-ct` | `dkfz.hanseg_ct` | Head and neck CT in HU | [HaN-Seg CT](https://huggingface.co/MIC-DKFZ/nnUNet_hanseg-ct) · CC BY-NC 4.0 |
+| `nnunet-kits2019` | `dkfz.kits2019` | Abdominal CT in HU | [KiTS19](https://huggingface.co/MIC-DKFZ/nnUNet_kits2019) · CC BY-NC-SA 4.0 |
+| `nnunet-kits2021` | `dkfz.kits2021` | Abdominal CT in HU | [KiTS21](https://huggingface.co/MIC-DKFZ/nnUNet_kits2021) · CC BY-NC-SA 4.0 |
+| `nnunet-mouse-tumor-ct` | `dkfz.mouse_tumor_ct` | Preclinical mouse micro-CT in HU | [MouseTumorCT](https://huggingface.co/MIC-DKFZ/nnUNet_mouse-tumor-ct) · CC BY 4.0 |
+| `nnunet-mrbrains2018` | `dkfz.mrbrains2018` | `image_paths={"flair": ..., "ir": ..., "t1": ...}`: co-registered brain MRI | [MRBrainS18](https://huggingface.co/MIC-DKFZ/nnUNet_mrbrains2018) · CC BY-NC 4.0 |
+| `nnunet-msd-braintumour` | `dkfz.msd_braintumour` | `image_paths={"flair": ..., "t1": ..., "t1ce": ..., "t2": ...}`: co-registered brain MRI | [MSD BrainTumour](https://huggingface.co/MIC-DKFZ/nnUNet_msd-braintumour) · CC BY-SA 4.0 |
+| `nnunet-msd-heart` | `dkfz.msd_heart` | Cardiac MRI | [MSD Heart](https://huggingface.co/MIC-DKFZ/nnUNet_msd-heart) · CC BY-SA 4.0 |
+| `nnunet-msd-spleen` | `dkfz.msd_spleen` | Abdominal CT in HU | [MSD Spleen](https://huggingface.co/MIC-DKFZ/nnUNet_msd-spleen) · CC BY-SA 4.0 |
+| `nnunet-nih-pancreas-ct` | `dkfz.nih_pancreas_ct` | Abdominal CT in HU | [NIH Pancreas-CT](https://huggingface.co/MIC-DKFZ/nnUNet_nih-pancreas-ct) · CC BY 3.0 |
+| `nnunet-nsclc-radiomics` | `dkfz.nsclc_radiomics` | Chest CT in HU | [NSCLC-Radiomics](https://huggingface.co/MIC-DKFZ/nnUNet_nsclc-radiomics) · CC BY-NC 4.0 |
+| `nnunet-promise12` | `dkfz.promise12` | T2-weighted prostate MRI | [PROMISE12](https://huggingface.co/MIC-DKFZ/nnUNet_promise12) · CC BY-NC 4.0 |
+| `nnunet-segthor` | `dkfz.segthor` | Chest CT in HU | [SegTHOR](https://huggingface.co/MIC-DKFZ/nnUNet_segthor) · CC BY-NC 4.0 |
+| `nnunet-toothfairy3` | `dkfz.toothfairy3` | Dental CBCT in HU | [ToothFairy3](https://huggingface.co/MIC-DKFZ/nnUNet_toothfairy3) · CC BY-NC-SA 4.0 |
+| `nnunet-upenn-gbm` | `dkfz.upenn_gbm` | `image_paths={"flair": ..., "t1": ..., "t1ce": ..., "t2": ...}`: co-registered brain MRI | [UPENN-GBM](https://huggingface.co/MIC-DKFZ/nnUNet_upenn-gbm) · CC BY 4.0 |
+| `nnunet-verse2019` | `dkfz.verse2019` | Spine CT in HU | [VerSe 2019](https://huggingface.co/MIC-DKFZ/nnUNet_verse2019) · CC BY-SA 4.0 |
+| `nnunet-verse2020` | `dkfz.verse2020` | Spine CT in HU | [VerSe 2020](https://huggingface.co/MIC-DKFZ/nnUNet_verse2020) · CC BY-NC-SA 4.0 |
+| `nnunet-word` | `dkfz.word` | Abdominal CT in HU | [WORD](https://huggingface.co/MIC-DKFZ/nnUNet_word) · CC BY-NC 4.0 |
 | `nnunet-autopet` | `autopet` | `image_paths={"ct": ..., "pet": ...}`: co-registered CT and SUV PET | [MedMLX/nnunet-autopet-mlx](https://huggingface.co/MedMLX/nnunet-autopet-mlx) |
 | `nnunet-pancreas` | `pancreas` | `image_path`: CT | [MedMLX/nnunet-pancreas-mlx](https://huggingface.co/MedMLX/nnunet-pancreas-mlx) |
 | `nnunet-brats2021` | `brats` | `image_paths={"t1": ..., "t1ce": ..., "t2": ..., "flair": ...}`: co-registered MRI | [MedMLX/nnunet-brats-mlx](https://huggingface.co/MedMLX/nnunet-brats-mlx) |

@@ -5,23 +5,20 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Mapping
 from importlib import import_module
+from importlib.metadata import distribution
 from pathlib import Path
+from pkgutil import resolve_name
 from typing import cast
 
 import medmlx_core.weights as core_weights
 import pytest
+from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import InvalidInputError
 
 from nnunet_mlx import medmlx
 from nnunet_mlx.errors import ContractError
-from nnunet_mlx.named_models import (
-    autopet,
-    autopet2023,
-    brats,
-    liver,
-    mrsegmentator,
-    pancreas,
-)
+from nnunet_mlx.named_models import autopet, brats, dkfz, liver, mrsegmentator, pancreas
+from nnunet_mlx.named_models._hub import HubModel, MultiChannelHubModel
 
 pytestmark = pytest.mark.host
 
@@ -187,9 +184,31 @@ def test_missing_modality_fails_before_weight_resolution(
 
 
 def test_autopet_models_require_quantitative_fdg_pet() -> None:
-    for declaration in (autopet.MODEL, autopet2023.MODEL):
+    for declaration in (autopet.MODEL, dkfz.autopet2023.declaration):
         inputs = declaration.get("input_requirements")
         assert inputs and inputs[0]["images"] == {
             "image_paths.ct": {"modality": "CT", "units": "HU"},
             "image_paths.pet": {"modality": "PET", "tracer": "FDG", "units": "SUV"},
         }
+
+
+def test_every_entry_point_reaches_its_own_model() -> None:
+    """Table references derive from model IDs, and every table entry is registered."""
+    registered: set[str] = set()
+    for entry in distribution("nnunet-mlx").entry_points.select(group="medmlx.models"):
+        declaration = cast(ModelDeclaration, entry.load())
+        assert declaration["id"] == entry.name
+        run, cohort = declaration.get("run"), declaration.get("cohort")
+        assert run is not None and cohort is not None
+        methods = resolve_name(run), resolve_name(cohort)
+        owner = getattr(methods[0], "__self__", None)
+        if isinstance(owner, (HubModel, MultiChannelHubModel)):
+            assert owner.model_id == entry.name
+            assert methods == (owner.run, owner.load_model)
+        if entry.module == dkfz.__name__:
+            assert owner is getattr(dkfz, entry.attr.split(".")[0])
+            registered.add(entry.name)
+    assert registered == {
+        model.model_id for model in vars(dkfz).values()
+        if isinstance(model, (HubModel, MultiChannelHubModel))
+    }

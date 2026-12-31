@@ -82,9 +82,10 @@ an adapter, both use the standard file predictor.
 
 ### Named models
 
-Each model in `nnunet_mlx.named_models` provides its own `run` function. The
+Each model provides its own `run` function: most are entries in
+`nnunet_mlx.named_models.dkfz`, the rest modules in `nnunet_mlx.named_models`. The
 [model list](https://github.com/MedMLX/nnunet-mlx/blob/main/docs/models.md#named-model-runners)
-gives every module, its inputs and its weights, and
+gives every import name, its inputs and its weights, and
 [model settings](https://github.com/MedMLX/nnunet-mlx/blob/main/docs/models.md#model-settings)
 covers folds, labels and options for liver, pancreas, AutoPET, BraTS, MRSegmentator and SIAM.
 
@@ -110,7 +111,7 @@ Each DKFZ Hub runner downloads only the pinned `fold_all` checkpoint and its met
   folder as `weights_path`.
 
 ```python
-from nnunet_mlx.named_models import hepaticvessel
+from nnunet_mlx.named_models.dkfz import hepaticvessel
 
 result = hepaticvessel.run(image_path="portal_venous.nii.gz", output_dir="vessels")
 print(result["outputs"]["mask"])
@@ -124,7 +125,7 @@ support `medmlx.start_cohort` in Python, `medmlx cohort` on the command line and
 Give each case a unique `case_id`, its own `output_dir` and the input fields
 listed above. For SIAM v0.3, set `voxel_size` per case if needed.
 
-For a Python loop, call the module's `load_model()` once and pass each scan to
+For a Python loop, call the model's `load_model()` once and pass each scan to
 `model.run()`. This example segments two liver CTs.
 
 ```python

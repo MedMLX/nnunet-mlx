@@ -19,8 +19,8 @@ from nnunet_reference.oracle.network import build_torch_plain_conv_unet
 
 from nnunet_mlx.errors import ContractError
 from nnunet_mlx.model.topology import PlainConvUNetSpec
-from nnunet_mlx.named_models import (
-    aortaseg2024,
+from nnunet_mlx.named_models import aortaseg2024
+from nnunet_mlx.named_models.dkfz import (
     atlas2023_liver,
     hepaticvessel,
     isles2022,
@@ -96,7 +96,7 @@ def test_named_hub_model_selects_fold_all_and_preserves_labels(
     pytest.importorskip("torch")
     pytest.importorskip("dynamic_network_architectures")
     nib = import_module("nibabel")
-    runner = {m.MODEL["id"]: m for m in (hepaticvessel, veela, atlas2023_liver)}[model_id]
+    runner = {m.model_id: m for m in (hepaticvessel, veela, atlas2023_liver)}[model_id]
     tiny_model_plans["dataset_name"] = dataset
     description = {
         "name": dataset, "channel_names": {"0": channel}, "file_ending": ".nii.gz",
@@ -125,12 +125,12 @@ def test_named_hub_model_selects_fold_all_and_preserves_labels(
     for result in (single, batch):
         assert result["details"]["folds"] == ["all"]
         assert result["details"]["mirroring_axes"] == [0, 2]
-        assert result["artifacts"]["mask"]["grid_of"] == "image_path"
+        assert result["artifacts"]["mask"].get("grid_of") == "image_path"
         assert result["details"].get("training_labels") == description["labels"]
         assert result["artifacts"]["mask"].get("labels") == result["details"]["labels"]
         names = {str(row["value"]): row["name"] for row in result["details"]["labels"]}
         assert names.pop("0") == "background"
-        assert names == runner.MODEL.get("labels")
+        assert names == runner.declaration.get("labels")
     mask = nib.load(single["outputs"]["mask"])
     np.testing.assert_array_equal(mask.affine, affine)
     np.testing.assert_array_equal(mask.dataobj, nib.load(batch["outputs"]["mask"]).dataobj)

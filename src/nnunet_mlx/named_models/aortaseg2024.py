@@ -11,7 +11,7 @@ from nnunet_mlx.named_models._hub import HubModel
 
 _model = HubModel(
     "nnunet-aortaseg2024", "Dataset021_CTAAorta", "CTA",
-    (
+    foreground=(
         ("Zone_0", "aortic zone 0"),
         ("Innominate", "innominate artery"),
         ("Zone_1", "aortic zone 1"),
@@ -42,13 +42,12 @@ _model = HubModel(
     ),
     checkpoint_label="AortaSeg24 aortic zones and branches",
     channel_label="CT angiography (HU)",
-)
-MODEL: ModelDeclaration = _model.declaration(
-    __name__, label="nnU-Net AortaSeg24",
+    label="nnU-Net AortaSeg24",
     summary="23 SVS/STS aortic zones and arch, visceral and iliac branches on CTA.",
     image={"modality": "CT", "units": "HU", "phase": "arterial", "contrast": "enhanced"},
     example="cta.nii.gz", peak_memory_gb=4.43,
 )
+MODEL: ModelDeclaration = _model.declare(f"{__name__}:")
 
 
 def run(
