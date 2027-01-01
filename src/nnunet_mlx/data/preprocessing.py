@@ -332,21 +332,3 @@ def _binary_fill_holes() -> Callable[..., npt.NDArray[np.generic]]:
     """Resolve the SciPy hole-filling operation for nonzero masks."""
     function = import_module("scipy.ndimage").binary_fill_holes
     return cast(Callable[..., npt.NDArray[np.generic]], function)
-
-
-def labelmap_to_one_hot(segmentation: HostArray, labels: Sequence[int]) -> npt.NDArray[np.float32]:
-    """Convert one integer label map to upstream cascade foreground channels.
-
-    Returns a float32 array (n_foreground, *spatial) with one binary channel per
-    nonzero entry of ``labels``, in the order given.
-    """
-
-    values = np.asarray(segmentation)
-    if values.ndim not in (2, 3) or not np.issubdtype(values.dtype, np.integer):
-        raise ContractError("cascade input must be one integer 2-D/3-D label map")
-    foreground = tuple(label for label in labels if label != 0)
-    if not foreground:
-        raise ContractError("cascade input requires at least one foreground label")
-    return np.ascontiguousarray(
-        np.stack([values == label for label in foreground]), dtype=np.float32
-    )

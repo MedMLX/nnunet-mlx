@@ -38,12 +38,11 @@ def resize_memory_bytes() -> int:
     return physical_memory_bytes() // RESIZE_MEMORY_FRACTION
 
 
-def resize_thread_limit(default_cap: int | None = None) -> int:
-    """CPU count, optionally capped, or ``NNUNET_MLX_RESIZE_THREADS`` when set."""
+def resize_thread_limit() -> int:
+    """CPU count, or ``NNUNET_MLX_RESIZE_THREADS`` when set."""
     raw = os.environ.get(_THREADS_ENV)
     if raw is not None:
         if not (raw.isascii() and raw.isdigit()) or int(raw) < 1:
             raise ContractError(f"{_THREADS_ENV} must be a positive integer; got {raw!r}")
         return int(raw)
-    count = os.cpu_count() or 1
-    return count if default_cap is None else min(default_cap, count)
+    return os.cpu_count() or 1

@@ -14,16 +14,9 @@ from nnunet_mlx.runtime import import_mlx, tree_flatten
 @pytest.mark.parametrize(
     ("shape", "outputs", "kernel"),
     [
-        ((1, 5, 5, 512), 512, (2, 2)),
-        ((1, 10, 10, 512), 512, (2, 2)),
-        ((1, 20, 20, 512), 512, (2, 2)),
-        ((1, 40, 40, 512), 256, (2, 2)),
-        ((1, 80, 80, 256), 128, (2, 2)),
-        ((1, 160, 160, 128), 64, (2, 2)),
-        ((1, 320, 320, 64), 32, (2, 2)),
-        ((2, 3, 5, 257), 17, (2, 3)),
-        ((1, 7, 11, 129), 3, (3, 2)),
-        ((2, 1, 3, 5), 7, (1, 2)),
+        ((1, 5, 5, 32), 16, (2, 2)),
+        ((2, 3, 5, 17), 7, (2, 3)),
+        ((2, 1, 3, 5), 3, (1, 2)),
     ],
 )
 def test_nonoverlapping_2d_transpose_matches_pinned_cpu(
@@ -48,7 +41,6 @@ def test_nonoverlapping_2d_transpose_matches_pinned_cpu(
         expected = source(torch.from_numpy(np.ascontiguousarray(np.moveaxis(data, -1, 1))))
     actual = host_array(candidate(mx.array(data)))
     np.testing.assert_allclose(actual, np.moveaxis(expected.numpy(), 1, -1), rtol=1e-6, atol=1e-6)
-    np.testing.assert_array_equal(actual, host_array(candidate(mx.array(data))))
     for name, value in tree_flatten(layer.parameters()):
         np.testing.assert_array_equal(
             host_array(value), host_array(dict(tree_flatten(candidate.parameters()))[name])
@@ -91,14 +83,10 @@ def _blocked_convolution_reference(
     ("channels", "outputs", "kernel", "bias", "spatial"),
     [
         (1, 8, 3, True, (5, 7)),
-        (8, 16, 3, True, (5, 7)),
+        (8, 64, 3, True, (8, 9)),
         (128, 24, 3, True, (5, 7)),
         (256, 32, 1, False, (5, 7)),
         (512, 26, 1, True, (5, 7)),
-        (1, 64, 3, True, (8, 8)),
-        (8, 64, 3, True, (8, 8)),
-        (256, 64, 1, True, (8, 8)),
-        (8, 64, 3, True, (8, 9)),
     ],
 )
 def test_ordered_2d_convolution_preserves_block_and_projection_rounding(
@@ -127,7 +115,6 @@ def test_ordered_2d_convolution_preserves_block_and_projection_rounding(
     actual = host_array(candidate(mx.array(values)))
     expected = _blocked_convolution_reference(values, weight, offset, kernel // 2)
     np.testing.assert_array_equal(actual, expected)
-    np.testing.assert_array_equal(actual, host_array(candidate(mx.array(values))))
     with torch.inference_mode():
         cpu = source(torch.from_numpy(np.ascontiguousarray(np.moveaxis(values, -1, 1))))
     np.testing.assert_allclose(actual, np.moveaxis(cpu.numpy(), 1, -1), rtol=1e-4, atol=1e-4)

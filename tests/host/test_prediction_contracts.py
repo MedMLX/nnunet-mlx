@@ -325,19 +325,16 @@ def test_unknown_spline_option_is_rejected() -> None:
 
 
 @pytest.mark.parametrize("axis", (0, 1, 2))
-def test_ensemble_rejects_different_probability_orientations(axis: int) -> None:
+def test_ensemble_rejects_different_probability_orientations(
+    tmp_path: Path, axis: int,
+) -> None:
     """Reject different reader grids even when the contributing images have one affine."""
-    with TemporaryDirectory() as directory:
-        _check_ensemble_reader_geometry(Path(directory), axis, 2.0)
-
-
-def _check_ensemble_reader_geometry(tmp_path: Path, axis: int, spacing: float) -> None:
     from nnunet_mlx.data.labels import parse_dataset_label_semantics
     from nnunet_mlx.storage.imageio import read_images
 
     nib = import_module("nibabel")
     original = np.eye(4)
-    original[axis, axis] = -spacing
+    original[axis, axis] = -2.0
     image = np.zeros((4, 2, 2), dtype=np.float32)
     image[0] = 1
     source = tmp_path / "input.nii.gz"
@@ -365,13 +362,31 @@ def _check_ensemble_reader_geometry(tmp_path: Path, axis: int, spacing: float) -
 
 @pytest.mark.parametrize("suffix", (".nii.gz", ".npz", ".pkl", ".complete.json"))
 def test_publication_race_preserves_competitor_and_rolls_back_owned_files(
-    suffix: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str,
 ) -> None:
     """A no-clobber failure partway through a generation removes only our own links."""
-    with TemporaryDirectory() as directory, pytest.MonkeyPatch.context() as monkeypatch:
-        _check_competing_publication(
-            Path(directory), monkeypatch, suffix, b"competing probabilities",
+    import os
+
+    contents = b"competing probabilities"
+    target = tmp_path / f"case{suffix}"
+    link = os.link
+
+    def competing_link(source: Path, destination: Path, *, follow_symlinks: bool = True) -> None:
+        if destination == target:
+            target.write_bytes(contents)
+        link(source, destination, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(os, "link", competing_link)
+    with pytest.raises(ContractError):
+        export_prediction(
+            RestoredPrediction(np.zeros((2, 3, 4), dtype=np.uint16),
+                               np.ones((1, 2, 3, 4), dtype=np.float32)),
+            {"spacing": (1, 1, 1), "nibabel_stuff": {"original_affine": np.eye(4)}},
+            tmp_path / "case", file_ending=".nii.gz", image_reader_writer="NibabelIO",
+            overwrite=False,
         )
+    assert target.read_bytes() == contents
+    assert list(tmp_path.iterdir()) == [target]
 
 
 def test_export_without_hard_links_keeps_outputs_and_receipts(exfat_volume: Path) -> None:
@@ -405,32 +420,6 @@ def test_export_without_hard_links_keeps_outputs_and_receipts(exfat_volume: Path
         publish_files(pairs, overwrite=False, name="output")
     assert not pairs[0][1].exists()
     assert pairs[1][1].read_bytes() == b"competitor"
-
-
-def _check_competing_publication(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str, contents: bytes,
-) -> None:
-    import os
-
-    target = tmp_path / f"case{suffix}"
-    link = os.link
-
-    def competing_link(source: Path, destination: Path, *, follow_symlinks: bool = True) -> None:
-        if destination == target:
-            target.write_bytes(contents)
-        link(source, destination, follow_symlinks=follow_symlinks)
-
-    monkeypatch.setattr(os, "link", competing_link)
-    with pytest.raises(ContractError):
-        export_prediction(
-            RestoredPrediction(np.zeros((2, 3, 4), dtype=np.uint16),
-                               np.ones((1, 2, 3, 4), dtype=np.float32)),
-            {"spacing": (1, 1, 1), "nibabel_stuff": {"original_affine": np.eye(4)}},
-            tmp_path / "case", file_ending=".nii.gz", image_reader_writer="NibabelIO",
-            overwrite=False,
-        )
-    assert target.read_bytes() == contents
-    assert list(tmp_path.iterdir()) == [target]
 
 
 def test_label_only_export_preserves_existing_sidecars_without_overwrite(tmp_path: Path) -> None:

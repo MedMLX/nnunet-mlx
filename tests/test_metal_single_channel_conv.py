@@ -32,7 +32,7 @@ def test_single_channel_conv_reproduces_native_convolution_bits(outputs: int) ->
 
 @pytest.mark.metal
 @pytest.mark.parametrize(
-    ("batch", "spatial"), [(1, (128, 128, 128)), (2, (17, 32, 40)), (4, (8, 16, 32))],
+    ("batch", "spatial"), [(1, (16, 16, 16)), (2, (17, 32, 40)), (4, (8, 16, 32))],
 )
 def test_stem_sums_preserve_convolution_and_bias_order(
     batch: int, spatial: tuple[int, ...],

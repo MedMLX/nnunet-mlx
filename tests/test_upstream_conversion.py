@@ -146,59 +146,6 @@ def test_legacy_plans_match_upstream_reconstruction(
 
 
 @pytest.mark.metal
-@pytest.mark.parametrize(
-    ("missing", "fold", "spacing", "label"),
-    [
-        ("weights.safetensors", 0, (2, 2, 2), "updated"),
-        ("state.json", 1, (3, 4, 5), "changed"),
-        ("plans.json", 0, (2, 4, 6), "liver"),
-        ("dataset.json", 1, (2, 5, 4), "tumor"),
-    ],
-)
-def test_cache_tracks_metadata_and_repairs_missing_payloads(
-    tmp_path: Path,
-    missing: str,
-    fold: int,
-    spacing: tuple[int, int, int],
-    label: str,
-) -> None:
-    """Admit a cache generation only while its metadata and every fold payload agree."""
-    from nnunet_mlx.plans import read_json_object
-    from nnunet_mlx.storage.upstream import cached_conversion
-
-    source = tmp_path / "Dataset999" / "trained"
-    source.parent.mkdir()
-    plans, dataset = copy.deepcopy(raw_inference_fixture())
-    _write_trained_folder(
-        source, _tiny_plans(plans), dataset, trainer="nnUNetTrainer", mirroring_axes=None,
-    )
-    cache = tmp_path / "cache"
-    converted = cached_conversion(source, folds=None, cache=cache)
-    sentinel = converted / "reuse"
-    sentinel.touch()
-    assert cached_conversion(source, folds=None, cache=cache) == converted
-    assert sentinel.exists()
-    for name in ("plans.json", "dataset.json"):
-        payload = read_json_object(source / name)
-        if name == "plans.json":
-            configurations = cast(dict[str, dict[str, object]], payload["configurations"])
-            configurations["base"]["spacing"] = list(spacing)
-        else:
-            payload["labels"] = {"background": 0, f"updated_{label}": 1}
-        (source / name).write_text(json.dumps(payload))
-        cached_conversion(source, folds=None, cache=cache)
-        assert read_json_object(converted / name) == payload
-        assert not sentinel.exists()
-    relative = Path(f"fold_{fold}", "checkpoint_final", missing) if missing in (
-        "weights.safetensors", "state.json",
-    ) else Path(missing)
-    payload_file = converted / relative
-    payload_file.unlink()
-    cached_conversion(source, folds=None, cache=cache)
-    assert payload_file.is_file()
-
-
-@pytest.mark.metal
 def test_cache_survives_upgrade_and_remount(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

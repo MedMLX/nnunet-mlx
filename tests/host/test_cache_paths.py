@@ -196,27 +196,8 @@ def test_conversion_refresh_retains_only_unrecognized_files_or_failed_rollbacks(
         assert folder == source and folds == (0,) and checkpoint_name == checkpoint.name
         model_version = checkpoint.read_bytes()
         epochs.append(model_version)
-        native = destination / "fold_0" / "checkpoint_final"
-        native.mkdir(parents=True)
-        (native / "weights.safetensors").write_bytes(model_version)
-        (native / "state.json").write_text("{}", encoding="utf-8")
-        (destination / "plans.json").write_text(json.dumps(tiny_model_plans), encoding="utf-8")
-        (destination / "dataset.json").write_text(json.dumps(tiny_model_dataset), encoding="utf-8")
-        st = checkpoint.stat()
-        (destination / "conversion.json").write_text(json.dumps({
-            "conversion_contract_version": upstream.CONVERSION_CONTRACT_VERSION,
-            "source_plans": tiny_model_plans, "source_dataset": tiny_model_dataset,
-            "engine_version": "0.10.1", "configuration": "3d_fullres",
-            "source_profile": "nnunet-v2.8.1-default", "spatial_dims": 3,
-            "architecture": "dynamic_network_architectures.architectures.unet.PlainConvUNet",
-            "folds": [{
-                "fold": 0, "checkpoint": "checkpoint_final",
-                "source_checkpoint": checkpoint_name,
-                "source_size_bytes": st.st_size, "source_mtime_ns": st.st_mtime_ns,
-                "source_device": st.st_dev, "source_inode": st.st_ino,
-                "source_ctime_ns": st.st_ctime_ns,
-            }],
-        }), encoding="utf-8")
+        _write_fake_conversion(destination, checkpoint, tiny_model_plans, tiny_model_dataset,
+                               checkpoint_name)
         if refresh == "converter_error" and len(epochs) > 1:
             raise ContractError("synthetic converter failed after staging")
 
@@ -276,12 +257,8 @@ def test_conversion_refresh_retains_only_unrecognized_files_or_failed_rollbacks(
     assert checkpoint.read_bytes() == next_weights
 
 
-@pytest.mark.parametrize("bad_component", ["", ".", "..", "a/b", "a\\b"])
-@pytest.mark.parametrize("field", ["dataset", "trainer", "plans", "configuration"])
-def test_resolve_results_folder_rejects_traversal_and_resolves_id(
-    tmp_path: Path, field: str, bad_component: str,
-) -> None:
-    """Reject path traversal in results components while admitting valid IDs."""
+def test_resolve_results_folder_rejects_traversal_and_resolves_id(tmp_path: Path) -> None:
+    """Reject traversal and non-ASCII digits in results components while admitting valid IDs."""
     results = tmp_path / "results"
     model = results / "Dataset003_Liver" / "nnUNetTrainer__nnUNetPlans__3d_fullres"
     model.mkdir(parents=True)
@@ -289,24 +266,88 @@ def test_resolve_results_folder_rejects_traversal_and_resolves_id(
         upstream.resolve_results_folder("3", configuration="3d_fullres", results=results) == model
     )
 
-    kwargs = {
-        "dataset": "3",
-        "configuration": "3d_fullres",
-        "trainer": "nnUNetTrainer",
-        "plans": "nnUNetPlans",
-        "results": results,
-    }
-    kwargs[field] = bad_component
-    with pytest.raises(ContractError, match="path component"):
-        upstream.resolve_results_folder(
-            cast(str, kwargs["dataset"]),
-            configuration=cast(str, kwargs["configuration"]),
-            trainer=cast(str, kwargs["trainer"]),
-            plans=cast(str, kwargs["plans"]),
-            results=results,
-        )
+    for field in ("dataset", "trainer", "plans", "configuration"):
+        for bad_component in ("", ".", "..", "a/b", "a\\b"):
+            kwargs = {
+                "dataset": "3",
+                "configuration": "3d_fullres",
+                "trainer": "nnUNetTrainer",
+                "plans": "nnUNetPlans",
+            }
+            kwargs[field] = bad_component
+            with pytest.raises(ContractError, match="path component"):
+                upstream.resolve_results_folder(
+                    kwargs["dataset"],
+                    configuration=kwargs["configuration"],
+                    trainer=kwargs["trainer"],
+                    plans=kwargs["plans"],
+                    results=results,
+                )
     with pytest.raises(ContractError):
-        upstream.resolve_results_folder("²", configuration="3d_fullres", results=results)
+        upstream.resolve_results_folder("\u0663", configuration="3d_fullres", results=results)
+
+
+def test_cached_conversion_tracks_metadata_edits_and_repairs_missing_payloads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tiny_model_plans: dict[str, object],
+    tiny_model_dataset: dict[str, object],
+) -> None:
+    """Invalidate the cache when source plans/dataset change or any required payload is missing."""
+    source = tmp_path / "Dataset999" / "trained"
+    checkpoint = source / "fold_0" / "checkpoint_final.pth"
+    checkpoint.parent.mkdir(parents=True)
+    checkpoint.write_bytes(b"weights")
+    (source / "plans.json").write_text(json.dumps(tiny_model_plans), encoding="utf-8")
+    (source / "dataset.json").write_text(json.dumps(tiny_model_dataset), encoding="utf-8")
+    cache = tmp_path / "cache"
+    conversions = 0
+
+    def convert(
+        folder: Path, destination: Path, *, folds: tuple[int | str, ...] | None = None,
+        checkpoint_name: str = "checkpoint_final.pth", **_options: object,
+    ) -> None:
+        nonlocal conversions
+        conversions += 1
+        _write_fake_conversion(
+            destination, folder / "fold_0" / checkpoint_name,
+            json.loads((folder / "plans.json").read_text(encoding="utf-8")),
+            json.loads((folder / "dataset.json").read_text(encoding="utf-8")),
+            checkpoint_name,
+        )
+
+    monkeypatch.setattr(upstream, "convert_trained_model", convert)
+    target = upstream.cached_conversion(source, folds=None, cache=cache)
+    assert conversions == 1
+    assert upstream.cached_conversion(source, folds=None, cache=cache) == target
+    assert conversions == 1
+
+    # Editing source plans.json or dataset.json forces reconversion.
+    updated_plans = json.loads(json.dumps(tiny_model_plans))
+    updated_plans["configurations"]["3d_fullres"]["spacing"] = [2.0, 2.0, 2.0]
+    (source / "plans.json").write_text(json.dumps(updated_plans), encoding="utf-8")
+    upstream.cached_conversion(source, folds=None, cache=cache)
+    assert conversions == 2
+    assert json.loads((target / "plans.json").read_text(encoding="utf-8")) == updated_plans
+
+    updated_dataset = {**tiny_model_dataset, "labels": {"background": 0, "updated": 1}}
+    (source / "dataset.json").write_text(json.dumps(updated_dataset), encoding="utf-8")
+    upstream.cached_conversion(source, folds=None, cache=cache)
+    assert conversions == 3
+    assert json.loads((target / "dataset.json").read_text(encoding="utf-8")) == updated_dataset
+
+    # Deleting any required payload forces cache repair.
+    for relative in (
+        Path("fold_0/checkpoint_final/weights.safetensors"),
+        Path("fold_0/checkpoint_final/state.json"),
+        Path("plans.json"),
+        Path("dataset.json"),
+    ):
+        (target / relative).unlink()
+        before = conversions
+        upstream.cached_conversion(source, folds=None, cache=cache)
+        assert conversions == before + 1
+        assert (target / relative).is_file()
 
 
 def _write_fake_conversion(
@@ -499,10 +540,10 @@ def test_storage_filesystem_cases_and_labels_contracts(
     (cases_dir / "scan_0000.NII.GZ").write_bytes(b"img")
     (cases_dir / "._scan_0000.NII.GZ").write_bytes(b"metadata")
     assert [c.identifier for c in discover_input_cases(cases_dir, ".nii.gz")] == ["scan"]
-    (cases_dir / "bad_000².nii.gz").write_bytes(b"img")
+    (cases_dir / "bad_000\u0660.nii.gz").write_bytes(b"img")
     with pytest.raises(ContractError, match="four-digit channel suffix"):
         discover_input_cases(cases_dir, ".nii.gz")
-    (cases_dir / "bad_000².nii.gz").unlink()
+    (cases_dir / "bad_000\u0660.nii.gz").unlink()
     (cases_dir / "mixed_0000.Nii.Gz").write_bytes(b"img")
     with pytest.raises(ContractError, match=r"rename 'mixed_0000\.Nii\.Gz'"):
         discover_input_cases(cases_dir, ".nii.gz")

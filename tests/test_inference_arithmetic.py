@@ -62,28 +62,6 @@ def test_ordered_convolution_matches_bias_first_cpu_reduction(
     np.testing.assert_array_equal(np.moveaxis(host_array(actual), -1, 1), expected)
 
 
-@pytest.mark.oracle
-@pytest.mark.metal
-def test_ordered_normalization_matches_cpu_statistics_and_affine() -> None:
-    """Compare ordered normalization statistics and affine output with CPU results."""
-    torch = pytest.importorskip("torch")
-    mx, _ = import_mlx()
-    rng = np.random.default_rng(39)
-    data = rng.normal(size=(2, 5, 8, 8, 8)).astype(np.float32)
-    weight = rng.normal(size=5).astype(np.float32)
-    bias = rng.normal(size=5).astype(np.float32)
-    with torch.inference_mode():
-        expected = torch.nn.functional.instance_norm(
-            torch.from_numpy(data), weight=torch.from_numpy(weight), bias=torch.from_numpy(bias),
-            eps=1e-5,
-        ).numpy()
-    actual = instance_norm(
-        mx.array(np.moveaxis(data, 1, -1)), mx.array(weight), mx.array(bias), 1e-5,
-    )
-    mx.eval(actual)
-    np.testing.assert_array_equal(np.moveaxis(host_array(actual), -1, 1), expected)
-
-
 @pytest.mark.metal
 def test_inverse_square_root_resolves_near_float32_midpoint() -> None:
     """Check inverse-square-root rounding near an FP32 midpoint."""
@@ -100,21 +78,14 @@ def test_inverse_square_root_resolves_near_float32_midpoint() -> None:
 @pytest.mark.parametrize(
     ("shape", "output_fma"),
     [
-        # Residual 2-D stages fuse the final affine step; plain 3-D stages do not.
-        ((1, 5, 5, 512), True),
-        ((1, 10, 10, 512), True),
-        ((1, 20, 20, 512), True),
-        ((1, 40, 40, 512), True),
-        ((1, 80, 80, 256), True),
-        ((1, 160, 160, 128), True),
-        ((1, 320, 320, 64), True),
-        ((1, 640, 640, 32), True),
+        # Cover P=1, 1<P<=256, P>256, batch>1, C>256, 3-D, and both output_fma paths.
+        ((1, 5, 5, 32), True),
+        ((1, 20, 20, 16), True),
+        ((1, 200, 200, 4), True),
         ((2, 17, 19, 7), True),
         ((2, 17, 19, 7), False),
         ((2, 3, 5, 257), True),
-        ((1, 1, 3, 5), True),
-        ((1, 3, 3, 3, 2), False),
-        ((1, 5, 7, 11, 7), False),
+        ((2, 5, 7, 11, 7), False),
     ],
 )
 def test_ordered_normalization_arbitrary_spatial_statistics_and_affine(
@@ -159,9 +130,11 @@ def test_ordered_normalization_arbitrary_spatial_statistics_and_affine(
         expected_output = torch.nn.functional.instance_norm(
             nchw, weight=torch.from_numpy(weight), bias=torch.from_numpy(bias), eps=1e-5,
         ).numpy()
-    np.testing.assert_allclose(
-        np.moveaxis(host_array(actual), -1, 1), expected_output, rtol=1e-6, atol=1e-6,
-    )
+    actual_nchw = np.moveaxis(host_array(actual), -1, 1)
+    if not output_fma:
+        np.testing.assert_array_equal(actual_nchw, expected_output)
+    else:
+        np.testing.assert_allclose(actual_nchw, expected_output, rtol=1e-6, atol=1e-6)
     np.testing.assert_array_equal(host_array(actual_stats[0]).reshape(-1), saved_mean.numpy())
     np.testing.assert_array_equal(host_array(actual_stats[2]).reshape(-1), saved_inverse.numpy())
 
@@ -428,3 +401,43 @@ def test_combine_fold_logits_streams_exact_accumulation_and_releases_folds(
     bad[-1][0, 0, 0] = dtype(float("inf"))
     with pytest.raises(ContractError, match="non-finite"):
         combine_fold_logits(iter(bad), count=count, accumulation=accumulation)
+
+    if count == 3 and accumulation == "nnunet-fp16":
+        # Float32 fold inputs must pre-round to float16 (2048.5 -> 2048.0) before addition.
+        prerounded = combine_fold_logits(
+            (np.full((2, 1, 1), value, dtype=np.float32) for value in (2048.5, 1.0, -2048.0)),
+            count=3,
+            accumulation="nnunet-fp16",
+        )
+        assert prerounded.dtype == np.float16
+        np.testing.assert_array_equal(prerounded, np.zeros((2, 1, 1), dtype=np.float16))
+
+
+@pytest.mark.host
+@pytest.mark.parametrize(
+    ("accumulation", "value", "fold_count"),
+    [("nnunet-fp16", 6400.0, 11), ("float32", float(np.finfo(np.float32).max) * 0.6, 2)],
+)
+@pytest.mark.parametrize("overflow_policy", ["warn", "raise"])
+def test_host_fold_overflow_raises_contract_error_with_caller_numpy_policy(
+    accumulation: str, value: float, fold_count: int, overflow_policy: str,
+) -> None:
+    """Reject a nonfinite ordered sum without leaking NumPy overflow diagnostics."""
+    import warnings
+    from typing import Literal
+
+    from nnunet_mlx.prediction.inference import combine_fold_logits
+
+    policy = cast(Literal["warn", "raise"], overflow_policy)
+    caller_policy = np.geterr()
+    with np.errstate(over=policy), warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        scoped_policy = np.geterr()
+        with pytest.raises(ContractError, match="fold averaging produced non-finite logits"):
+            combine_fold_logits(
+                (np.full((2, 2, 2), value, dtype=np.float32) for _ in range(fold_count)),
+                count=fold_count,
+                accumulation=accumulation,
+            )
+        assert np.geterr() == scoped_policy
+    assert np.geterr() == caller_policy

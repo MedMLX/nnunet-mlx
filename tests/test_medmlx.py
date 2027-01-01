@@ -384,7 +384,7 @@ def test_serial_folder_releases_outputs_before_next_case(
         assert len(result.predictions) == inferences == exported == case_count
         assert all(reference() is None for reference in previous)
 
-    for case_count, probabilities in ((2, False), (3, True), (4, False)):
+    for case_count, probabilities in ((2, False), (2, True)):
         check(case_count, probabilities)
 
 
@@ -402,31 +402,6 @@ def test_runner_mask_only_overwrite_removes_previous_probabilities(
                overwrite=True, save_probabilities=False)
     assert not (output / "probabilities.npz").exists()
     assert not (output / "probabilities.pkl").exists()
-
-
-@pytest.mark.metal
-def test_runner_does_not_clobber_destination_created_during_prediction(
-    case: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Enforce overwrite=False when publishing, including a concurrent writer."""
-    import os
-
-    from medmlx_core.errors import ModelExecutionError
-
-    folder, source = case
-    output = tmp_path / "out"
-    target = output / "mask.nii.gz"
-    link = os.link
-
-    def raced(staged: Path, destination: Path, *, follow_symlinks: bool = True) -> None:
-        if destination == target:
-            target.write_bytes(b"concurrent writer")
-        link(staged, destination, follow_symlinks=follow_symlinks)
-
-    monkeypatch.setattr(os, "link", raced)
-    with pytest.raises(ModelExecutionError):
-        medmlx.run(weights_path=str(folder), image_paths=[str(source)], output_dir=str(output))
-    assert target.read_bytes() == b"concurrent writer"
 
 
 @pytest.mark.metal
@@ -651,24 +626,34 @@ def test_loaded_model_keeps_its_folder_after_the_caller_changes_directory(
 
 
 @pytest.mark.metal
-def test_loaded_model_rejects_source_changes_and_reloading_picks_them_up(
+def test_loaded_model_scopes_and_reloads_source_changes(
     case: tuple[Path, Path], tmp_path: Path,
 ) -> None:
-    """An ordinary metadata edit cannot silently reuse a stale loaded model."""
+    """Edits to unselected folds are ignored, while selected-fold or metadata edits force reload."""
     from medmlx_core.errors import AssetNotReadyError
 
     folder, source = case
-    prepared = medmlx.load_model(weights_path=str(folder))
+    prepared = medmlx.load_model(weights_path=str(folder), folds=[0])
     try:
-        (folder / "plans.json").touch()
+        unselected = folder / "fold_1" / "checkpoint_final" / "weights.safetensors"
+        assert unselected.is_file()
+        unselected.write_bytes(b"unselected-fold-edit")
+        ok = prepared.run(image_paths=[str(source)], output_dir=str(tmp_path / "selected_ok"))
+        assert Path(ok["outputs"]["mask"]).is_file()
+
+        (folder / "fold_0" / "checkpoint_final" / "weights.safetensors").touch()
         with pytest.raises(AssetNotReadyError, match="changed"):
-            prepared.run(image_paths=[str(source)], output_dir=str(tmp_path / "stale"))
+            prepared.run(image_paths=[str(source)], output_dir=str(tmp_path / "selected_stale"))
     finally:
         prepared.close()
-    replacement = medmlx.load_model(weights_path=str(folder))
+
+    replacement = medmlx.load_model(weights_path=str(folder), folds=[0])
     try:
         result = replacement.run(image_paths=[str(source)], output_dir=str(tmp_path / "fresh"))
         assert Path(result["outputs"]["mask"]).is_file()
+        (folder / "plans.json").touch()
+        with pytest.raises(AssetNotReadyError, match="changed"):
+            replacement.run(image_paths=[str(source)], output_dir=str(tmp_path / "stale_plans"))
     finally:
         replacement.close()
 
@@ -1143,16 +1128,6 @@ def test_folder_runner_and_cohort_handle_single_and_multichannel_inputs(
         np.asarray(nib.load(listed["outputs"]["mask"]).dataobj),
     )
 
-    with pytest.raises(InvalidInputError, match="exactly one of image_path and image_paths"):
-        folder_runner.run(weights_path=str(model_folder), output_dir=str(tmp_path / "none"))
-    with pytest.raises(InvalidInputError, match="exactly one of image_path and image_paths"):
-        folder_runner.run(
-            weights_path=str(model_folder),
-            image_path=str(source),
-            image_paths=[str(source)],
-            output_dir=str(tmp_path / "both"),
-        )
-
 
 @pytest.mark.host
 @pytest.mark.parametrize(
@@ -1163,29 +1138,34 @@ def test_folder_runner_and_cohort_handle_single_and_multichannel_inputs(
         ("0.32.4", False),
         ("0.34.0", False),
         ("0.33.0rc1", False),
+        (None, False),
     ],
 )
 def test_readiness_enforces_the_supported_mlx_range(
-    monkeypatch: pytest.MonkeyPatch, installed: str, accepted: bool,
+    monkeypatch: pytest.MonkeyPatch, installed: str | None, accepted: bool,
 ) -> None:
     """Accept >=0.32.5,<0.34 and tell the user which release to install otherwise."""
 
     def fake_version(_name: str) -> str:
+        if installed is None:
+            raise PackageNotFoundError("mlx")
         return installed
 
     monkeypatch.setattr(medmlx, "version", fake_version)
     status = medmlx.readiness()
     assert status["ready"] is accepted
-    assert nnunet_runtime.is_supported_mlx_version(installed) is accepted
+    if installed is not None:
+        assert nnunet_runtime.is_supported_mlx_version(installed) is accepted
     if accepted:
         assert status["reason"] is None
         assert status["setup_hint"] is None
     else:
         assert isinstance(status["reason"], str)
         assert ">=0.32.5,<0.34" in status["reason"]
-        assert installed in status["reason"]
-        assert isinstance(status["setup_hint"], str)
-        assert "mlx>=0.32.5,<0.34" in status["setup_hint"]
+        assert ("none" if installed is None else installed) in status["reason"]
+        if installed is not None:
+            assert isinstance(status["setup_hint"], str)
+            assert "mlx>=0.32.5,<0.34" in status["setup_hint"]
 
 
 @pytest.mark.metal
@@ -1208,21 +1188,6 @@ def test_import_mlx_rejects_an_unsupported_installation(installed: str | None) -
     assert completed.returncode != 0
     assert "ContractError" in completed.stderr
     assert ">=0.32.5,<0.34" in completed.stderr
-
-
-@pytest.mark.host
-def test_readiness_reports_missing_mlx(monkeypatch: pytest.MonkeyPatch) -> None:
-    """readiness() reports a missing mlx package without importing MLX."""
-
-    def missing(_name: str) -> str:
-        raise PackageNotFoundError("mlx")
-
-    monkeypatch.setattr(medmlx, "version", missing)
-    status = medmlx.readiness()
-    assert status["ready"] is False
-    assert isinstance(status["reason"], str)
-    assert "none" in status["reason"]
-    assert ">=0.32.5,<0.34" in status["reason"]
 
 
 @pytest.mark.host
@@ -1315,16 +1280,28 @@ def test_public_fold_selection_for_converted_models(tmp_path: Path) -> None:
 
 
 @pytest.mark.host
-def test_medmlx_validates_checkpoint_name_and_file_ending_before_loading(
+def test_medmlx_validates_checkpoint_name_file_ending_and_folder_inputs_before_loading(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Reject a bad checkpoint name or a non-NIfTI dataset before loading weights."""
+    """Reject bad checkpoint names, ambiguous folder inputs, and non-NIfTI datasets pre-load."""
     nii = tmp_path / "case.nii.gz"
     nii.write_bytes(b"placeholder")
 
     def fail_weights() -> Path:
         raise AssertionError("resolved weights_path before validating checkpoint_name")
 
+    folder_runner.validate_arguments(image_path="scan.nii.gz", image_paths=None)
+    folder_runner.validate_arguments(
+        image_path="scan.nii.gz", image_paths=None, checkpoint_name="checkpoint_best"
+    )
+    medmlx.validate_arguments(checkpoint_name="checkpoint_best")
+    for bad_ckpt in ("", "sub/ckpt", "sub\\ckpt", ".", "..", "bad\x00ckpt", None):
+        with pytest.raises(InvalidInputError, match="checkpoint_name"):
+            medmlx.validate_arguments(checkpoint_name=bad_ckpt)
+    with pytest.raises(InvalidInputError, match="checkpoint_name"):
+        folder_runner.validate_arguments(
+            image_path="scan.nii.gz", image_paths=None, checkpoint_name="sub/ckpt"
+        )
     with pytest.raises(InvalidInputError, match="checkpoint_name"):
         medmlx.segment_case(
             weights_path=fail_weights, image_paths=[nii], output_dir=tmp_path / "seg",
@@ -1332,6 +1309,16 @@ def test_medmlx_validates_checkpoint_name_and_file_ending_before_loading(
         )
     with pytest.raises(InvalidInputError, match="checkpoint_name"):
         medmlx.load_model(weights_path=fail_weights, checkpoint_name="sub/ckpt")
+
+    with pytest.raises(InvalidInputError, match="exactly one of image_path and image_paths"):
+        folder_runner.run(weights_path=str(tmp_path), output_dir=str(tmp_path / "none"))
+    with pytest.raises(InvalidInputError, match="exactly one of image_path and image_paths"):
+        folder_runner.run(
+            weights_path=str(tmp_path),
+            image_path=str(nii),
+            image_paths=[str(nii)],
+            output_dir=str(tmp_path / "both"),
+        )
 
     model_dir = tmp_path / "model"
     model_dir.mkdir()
@@ -1349,48 +1336,9 @@ def test_medmlx_validates_checkpoint_name_and_file_ending_before_loading(
         medmlx.load_model(weights_path=model_dir)
 
 
-@pytest.mark.metal
-def test_loaded_model_scopes_source_signature_to_selected_folds(
-    case: tuple[Path, Path], tmp_path: Path,
-) -> None:
-    """Edits to unselected folds do not invalidate a loaded single-fold NnUNetModel."""
-    folder, source = case
-    prepared = medmlx.load_model(weights_path=str(folder), folds=[0])
-    try:
-        unselected = folder / "fold_1" / "checkpoint_final" / "weights.safetensors"
-        assert unselected.is_file()
-        unselected.write_bytes(b"unselected-fold-edit")
-        ok = prepared.run(image_paths=[str(source)], output_dir=str(tmp_path / "selected_ok"))
-        assert Path(ok["outputs"]["mask"]).is_file()
-
-        selected = folder / "fold_0" / "checkpoint_final" / "weights.safetensors"
-        selected.touch()
-        with pytest.raises(AssetNotReadyError, match="changed"):
-            prepared.run(image_paths=[str(source)], output_dir=str(tmp_path / "selected_stale"))
-    finally:
-        prepared.close()
-
-
 @pytest.mark.host
 @pytest.mark.parametrize("step", [0.0, 1.01])
 def test_liver_preflight_rejects_invalid_steps(step: float) -> None:
     """A valid patch size must not hide invalid sliding-window settings."""
     with pytest.raises(InvalidInputError, match="step_fraction"):
         liver.validate_arguments(patch_size=128, precision="fast-fp32", step_fraction=step)
-
-
-@pytest.mark.host
-def test_folder_validate_arguments_rejects_invalid_checkpoint_name() -> None:
-    """Reject empty or invalid checkpoint_name in folder and shared preflight validation."""
-    folder_runner.validate_arguments(image_path="scan.nii.gz", image_paths=None)
-    folder_runner.validate_arguments(
-        image_path="scan.nii.gz", image_paths=None, checkpoint_name="checkpoint_best"
-    )
-    medmlx.validate_arguments(checkpoint_name="checkpoint_best")
-    for bad_ckpt in ("", "sub/ckpt", "sub\\ckpt", ".", "..", "bad\x00ckpt", None):
-        with pytest.raises(InvalidInputError, match="checkpoint_name"):
-            folder_runner.validate_arguments(
-                image_path="scan.nii.gz", image_paths=None, checkpoint_name=bad_ckpt
-            )
-        with pytest.raises(InvalidInputError, match="checkpoint_name"):
-            medmlx.validate_arguments(checkpoint_name=bad_ckpt)

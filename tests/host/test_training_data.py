@@ -121,19 +121,18 @@ def test_ct_fit_preserves_ordered_foreground_draws(ignored: bool) -> None:
 
 
 @pytest.mark.parametrize(
-    ("high", "uncropped"),
-    [(False, False), (True, False), (False, True), (True, True)],
+    ("axis", "high", "label", "uncropped", "order"),
+    [
+        (0, False, 1, False, [2, 0, 1]),
+        (2, True, 1, False, [1, 2, 0]),
+        (1, False, 2, False, [2, 1, 0]),
+        (2, True, 2, False, [1, 2, 0]),
+        (0, True, 0, False, [0, 2, 1]),
+        (1, True, 1, True, [2, 0, 1]),
+    ],
 )
-@settings(max_examples=8, deadline=None, derandomize=True)
-@given(
-    axis=st.integers(0, 2),
-    label=st.integers(0, 2),
-    order=st.permutations((0, 1, 2)),
-)
-@example(axis=2, label=1, order=[2, 0, 1])
-@example(axis=2, label=2, order=[1, 2, 0])
 def test_training_crop_preserves_foreground_on_permuted_grids(
-    axis: int, high: bool, label: int, uncropped: bool, order: list[int],
+    tmp_path: Path, axis: int, high: bool, label: int, uncropped: bool, order: list[int],
 ) -> None:
     """Reject a crop dropping foreground while allowing its exterior ignore voxels."""
     shape = (5, 6, 7)
@@ -150,25 +149,23 @@ def test_training_crop_preserves_foreground_on_permuted_grids(
     plans["image_reader_writer"] = "NibabelIO"
     plans["transpose_forward"] = order
     plans["transpose_backward"] = [order.index(index) for index in range(3)]
-    with TemporaryDirectory() as directory:
-        root = Path(directory)
-        images, targets = _write_dataset_layout(root, {"0": "MRI"})
-        nibabel = import_module("nibabel")
-        nibabel.save(Nifti1Image(image, np.eye(4)), images / "case_0000.nii")
-        nibabel.save(Nifti1Image(target, np.eye(4)), targets / "case.nii")
-        plan_file = root / "plans.json"
-        plan_file.write_text(json.dumps(plans), encoding="utf-8")
-        destination = root / "prepared"
-        if not uncropped and label == 1:
-            with pytest.raises(ContractError, match="the image crop excludes a foreground label"):
-                prepare_training_data(root, destination, plans_file=plan_file, fold="all")
-            assert not destination.exists()
-        else:
-            prepared = prepare_training_data(root, destination, plans_file=plan_file, fold="all")
-            actual_image, actual_target = prepared.arrays("case")
-            wanted = target[inner].T.transpose(order)
-            np.testing.assert_array_equal(actual_target, wanted, strict=True)
-            np.testing.assert_array_equal(actual_image[..., 0], np.ones(wanted.shape, np.float32))
+    images, targets = _write_dataset_layout(tmp_path, {"0": "MRI"})
+    nibabel = import_module("nibabel")
+    nibabel.save(Nifti1Image(image, np.eye(4)), images / "case_0000.nii")
+    nibabel.save(Nifti1Image(target, np.eye(4)), targets / "case.nii")
+    plan_file = tmp_path / "plans.json"
+    plan_file.write_text(json.dumps(plans), encoding="utf-8")
+    destination = tmp_path / "prepared"
+    if not uncropped and label == 1:
+        with pytest.raises(ContractError, match="the image crop excludes a foreground label"):
+            prepare_training_data(tmp_path, destination, plans_file=plan_file, fold="all")
+        assert not destination.exists()
+    else:
+        prepared = prepare_training_data(tmp_path, destination, plans_file=plan_file, fold="all")
+        actual_image, actual_target = prepared.arrays("case")
+        wanted = target[inner].T.transpose(order)
+        np.testing.assert_array_equal(actual_target, wanted, strict=True)
+        np.testing.assert_array_equal(actual_image[..., 0], np.ones(wanted.shape, np.float32))
 
 
 @pytest.mark.parametrize("spatial_augment", (False, True))
@@ -378,3 +375,40 @@ def test_prepare_training_data_resolves_label_suffix_case_and_rejects_collisions
     else:
         with pytest.raises(ContractError, match="missing training label"):
             prepare_training_data(plain, tmp_path / "recased", fold="all")
+
+
+def test_prepared_arrays_reject_malformed_numpy_cache(tmp_path: Path) -> None:
+    """Reject corrupt, archive-shaped, truncated, or empty prepared NumPy caches."""
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    images, labels = _write_dataset_layout(raw, {"0": "MRI"}, ignore=False)
+    nibabel = import_module("nibabel")
+    shape = (16, 16, 16)
+    signal = np.random.default_rng(0).normal(1.0, 0.2, shape).astype(np.float32)
+    mask = np.zeros(shape, dtype=np.uint8)
+    mask[4:10, 4:10, 4:10] = 1
+    nibabel.save(Nifti1Image(signal, np.eye(4)), images / "case0_0000.nii")
+    nibabel.save(Nifti1Image(mask, np.eye(4)), labels / "case0.nii")
+    data = prepare_training_data(raw, tmp_path / "prepared", fold="all")
+    case = data.split.train[0]
+    folder = data.folder / "cases" / case
+    image, target = data.arrays(case)
+    image_path = folder / "image.npy"
+    saved_image = image_path.read_bytes()
+    saved_labels = (folder / "labels.npy").read_bytes()
+
+    for malformed in ("text", "archive", "truncated_archive", "empty_spatial"):
+        image_path.write_bytes(saved_image)
+        (folder / "labels.npy").write_bytes(saved_labels)
+        if malformed == "text":
+            image_path.write_bytes(b"not a NumPy file")
+        elif malformed == "archive":
+            with image_path.open("wb") as output:
+                np.savez(output, arrays=np.zeros(1, dtype=np.float32), allow_pickle=False)
+        elif malformed == "truncated_archive":
+            image_path.write_bytes(b"PK\x03\x04truncated zip")
+        else:
+            np.save(image_path, np.empty((0, *image.shape[1:]), dtype=np.float32))
+            np.save(folder / "labels.npy", np.empty((0, *target.shape[1:]), dtype=np.uint8))
+        with pytest.raises(ContractError, match=f"prepared .*{case}"):
+            data.arrays(case)

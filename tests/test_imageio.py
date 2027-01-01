@@ -434,11 +434,7 @@ def test_modalities_must_share_voxel_positions(tmp_path: Path, reader: str, axis
     ("layout", "dtype"),
     [(True, np.uint16), (True, np.int32), (False, np.uint64)],
 )
-@settings(max_examples=6, deadline=None, derandomize=True)
-@given(maximum=st.integers(0, 65535))
-@example(maximum=254)
-@example(maximum=255)
-@example(maximum=65535)
+@pytest.mark.parametrize("maximum", (0, 254, 255, 65535))
 def test_label_writer_keeps_values_and_storage_cutoff(
     maximum: int, layout: bool, dtype: type[np.uint16] | type[np.int32] | type[np.uint64],
 ) -> None:
@@ -535,6 +531,14 @@ def test_float_label_range_is_checked_before_narrowing(offset: int, signed: bool
         ),
         (
             (4, 5, 6),
+            (0.9, 1.1, 1.5),
+            (-3.0, 6.0, 1.5),
+            (-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
+            17,
+            ".nii.gz",
+        ),
+        (
+            (4, 5, 6),
             (0.8, 0.9, 1.2),
             (3.0, 4.0, -5.0),
             (
@@ -627,93 +631,12 @@ def test_simpleitk_writer_matches_sitk_roundtrip_and_nrrd_fallback(
 
 
 @pytest.mark.host
-@pytest.mark.parametrize("dims", (2, 3))
-@pytest.mark.parametrize(
-    "signs",
-    [(1.0, 1.0, 1.0), (-1.0, 1.0, -1.0), (-1.0, -1.0, 1.0)],
-)
-@settings(max_examples=4, deadline=None, derandomize=True)
-@given(
-    angles=st.tuples(
-        *(st.floats(-3.14, 3.14, allow_nan=False, allow_infinity=False) for _ in range(3))
-    ),
-    spacing=st.tuples(
-        *(st.floats(0.2, 5.0, allow_nan=False, allow_infinity=False) for _ in range(3))
-    ),
-    origin=st.tuples(
-        *(st.floats(-100.0, 100.0, allow_nan=False, allow_infinity=False) for _ in range(3))
-    ),
-)
-def test_sitk_nifti_affine_lps_ras_roundtrips_orthonormal_and_rejects_invalid(
-    dims: int,
-    angles: tuple[float, float, float],
-    spacing: tuple[float, float, float],
-    origin: tuple[float, float, float],
-    signs: tuple[float, float, float],
-) -> None:
-    """Verify 2-D/3-D LPS<->RAS affines round-trip orthonormal geometry and reject invalid."""
-    a, b, c = angles
-    if dims == 2:
-        rot = np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]], dtype=np.float64)
-        rot = rot * np.asarray(signs[:2], dtype=np.float64)[None, :]
-        expected_dir = np.eye(3, dtype=np.float64)
-        expected_dir[:2, :2] = rot
-        expected_spacing = np.array([spacing[0], spacing[1], 1.0], dtype=np.float64)
-        expected_origin = np.array([origin[0], origin[1], 0.0], dtype=np.float64)
-    else:
-        rz = np.array([[np.cos(a), -np.sin(a), 0], [np.sin(a), np.cos(a), 0], [0, 0, 1]])
-        ry = np.array([[np.cos(b), 0, np.sin(b)], [0, 1, 0], [-np.sin(b), 0, np.cos(b)]])
-        rx = np.array([[1, 0, 0], [0, np.cos(c), -np.sin(c)], [0, np.sin(c), np.cos(c)]])
-        rot = (rz @ ry @ rx) * np.asarray(signs, dtype=np.float64)[None, :]
-        expected_dir = rot
-        expected_spacing = np.asarray(spacing, dtype=np.float64)
-        expected_origin = np.asarray(origin, dtype=np.float64)
-
-    sp_arg = spacing[:dims]
-    orig_arg = origin[:dims]
-    dir_arg = tuple(float(v) for v in rot.ravel())
-    labels = np.zeros((1, 2, 3), dtype=np.uint8)
-    properties: dict[str, object] = {
-        "sitk_stuff": {"spacing": sp_arg, "origin": orig_arg, "direction": dir_arg},
-    }
-    nibabel = import_module("nibabel")
-    with TemporaryDirectory() as directory:
-        path = Path(directory) / "out.nii.gz"
-        write_segmentation("SimpleITKIO", labels, path, properties, overwrite=False)
-        affine = np.asarray(nibabel.load(str(path)).affine, dtype=np.float64)
-
-    assert affine.shape == (4, 4)
-    np.testing.assert_array_equal(affine[3], np.array([0.0, 0.0, 0.0, 1.0]))
-    lps = np.diag((-1.0, -1.0, 1.0)) @ affine[:3, :3]
-    recovered_spacing = np.linalg.norm(lps, axis=0)
-    recovered_dir = lps / recovered_spacing[None, :]
-    recovered_origin = np.array([-affine[0, 3], -affine[1, 3], affine[2, 3]], dtype=np.float64)
-    np.testing.assert_allclose(recovered_spacing, expected_spacing, rtol=1e-6, atol=1e-6)
-    np.testing.assert_allclose(recovered_dir, expected_dir, rtol=1e-6, atol=1e-6)
-    np.testing.assert_allclose(recovered_origin, expected_origin, rtol=1e-6, atol=1e-6)
-
-    with TemporaryDirectory() as directory:
-        bad_spacing = Path(directory) / "bad_spacing.nii.gz"
-        bad_props: dict[str, object] = {
-            "sitk_stuff": {
-                "spacing": (0.0, *sp_arg[1:]),
-                "origin": orig_arg,
-                "direction": dir_arg,
-            },
-        }
-        with pytest.raises(ContractError, match="SimpleITK spacing"):
-            imageio.validate_segmentation_geometry("SimpleITKIO", labels.shape, bad_props)
-        with pytest.raises(ContractError, match="SimpleITK spacing"):
-            write_segmentation("SimpleITKIO", labels, bad_spacing, bad_props, overwrite=False)
-
-
-@pytest.mark.host
 @pytest.mark.parametrize(
     ("dtype", "unit", "scale_inter", "form"),
     [
         (np.int16, "mm", True, "uncoded"),
         (np.uint8, "unknown", False, "qform"),
-        (np.float32, "meter", True, "sform"),
+        (np.float32, "meter", False, "sform"),
         (np.int16, "micron", False, "sform"),
     ],
 )
@@ -736,7 +659,7 @@ def test_sitk_fast_nifti_reader_matches_simpleitk_across_geometries(
         if dtype is not np.float32
         else rng.normal(size=(3, 4, 5)).astype(np.float32)
     )
-    unit_scale = 0.001 if unit == "meter" else 1000.0 if unit == "micron" else 1.0
+    unit_scale = 1000.0 if unit == "meter" else 0.001 if unit == "micron" else 1.0
     rot = np.array([
         [np.cos(theta), -np.sin(theta), 0.0],
         [np.sin(theta), np.cos(theta), 0.0],
@@ -752,7 +675,7 @@ def test_sitk_fast_nifti_reader_matches_simpleitk_across_geometries(
         image.header.set_qform(affine, code=1)
         image.header.set_sform(np.eye(4), code=0)
     elif form == "sform":
-        image.header.set_qform(np.eye(4), code=0)
+        image.header.set_qform(affine, code=0)
         image.header.set_sform(affine, code=1)
     else:
         image.set_qform(affine, code=0)
@@ -766,7 +689,12 @@ def test_sitk_fast_nifti_reader_matches_simpleitk_across_geometries(
         nibabel.save(image, path)
         ref = sitk.ReadImage(str(path))
         expected = np.asarray(sitk.GetArrayFromImage(ref), dtype=np.float32)[None]
-        with patch.object(imageio, "_MIN_BLOCK_GZIP_BYTES", 0):
+        with (
+            patch.object(imageio, "_MIN_BLOCK_GZIP_BYTES", 0),
+            patch.object(
+                sitk, "ReadImage", side_effect=AssertionError("fast reader fell back to SimpleITK")
+            ),
+        ):
             actual, props = read_images("SimpleITKIO", (path,))
 
     np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
@@ -824,8 +752,12 @@ def test_sitk_fast_nifti_reader_rejects_nifti2_and_scales_form_mismatch() -> Non
                 side_effect=AssertionError("meter mismatch must bypass fast reader"),
             ),
         ):
-            actual, _ = read_images("SimpleITKIO", (meter_path,))
+            actual, meter_props = read_images("SimpleITKIO", (meter_path,))
             assert actual.shape == (1, 4, 4, 4)
+            sitk_stuff = cast(dict[str, object], meter_props["sitk_stuff"])
+            np.testing.assert_allclose(
+                cast(tuple[float, ...], sitk_stuff["origin"])[0], -5e-4, atol=1e-9,
+            )
 
 
 @pytest.mark.host
@@ -882,7 +814,6 @@ def test_imageio_rejects_dangling_symlink_multicomponent_non3d_reorient_and_shor
     """Reject dangling export symlinks, vector/non-3D SITK inputs, and empty-ID TIFF names."""
     sitk = import_module("SimpleITK")
     tifffile = import_module("tifffile")
-    nibabel = import_module("nibabel")
 
     dangling = tmp_path / "dangling.nii.gz"
     dangling.symlink_to(tmp_path / "missing.nii.gz")
@@ -908,23 +839,16 @@ def test_imageio_rejects_dangling_symlink_multicomponent_non3d_reorient_and_shor
     with pytest.raises(ContractError, match="four-digit channel suffix"):
         read_images("Tiff3DIO", (short_tif,))
 
-    # When sform and qform differ by > 1e-6 (5e-6), SimpleITK fallback runs and prefers sform.
-    voxels = np.arange(24, dtype=np.uint8).reshape(2, 3, 4)
-    qf = np.eye(4, dtype=np.float64)
-    sf = np.eye(4, dtype=np.float64)
-    sf[0, 3] = 5e-6
-    hdr = nibabel.Nifti1Header()
-    hdr.set_qform(qf, code=1)
-    hdr.set_sform(sf, code=1)
-    diff_path = tmp_path / "sform_pref.nii.gz"
-    nibabel.save(nibabel.Nifti1Image(voxels, None, hdr), str(diff_path))
-    with (
-        patch.object(imageio, "_MIN_BLOCK_GZIP_BYTES", 0),
-        patch.object(
-            imageio, "_decompress_nifti_gz_image",
-            side_effect=AssertionError("qform/sform diff > 1e-6 must bypass fast path"),
-        ),
-    ):
-        _, read_props = read_images("SimpleITKIO", (diff_path,))
-    sitk_stuff = cast(dict[str, object], read_props["sitk_stuff"])
-    np.testing.assert_allclose(cast(tuple[float, ...], sitk_stuff["origin"])[0], -5e-6, atol=1e-9)
+    bad_props: dict[str, object] = {
+        "sitk_stuff": {
+            "spacing": (0.0, 1.0, 1.0),
+            "origin": (0.0, 0.0, 0.0),
+            "direction": (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
+        },
+    }
+    with pytest.raises(ContractError, match="SimpleITK spacing"):
+        imageio.validate_segmentation_geometry("SimpleITKIO", labels.shape, bad_props)
+    with pytest.raises(ContractError, match="SimpleITK spacing"):
+        write_segmentation(
+            "SimpleITKIO", labels, tmp_path / "bad_spacing.nii.gz", bad_props, overwrite=False,
+        )

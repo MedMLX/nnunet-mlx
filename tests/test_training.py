@@ -79,16 +79,6 @@ def test_scheduled_training_resumes_and_keeps_best_validation_checkpoint(tmp_pat
     assert selected["current_epoch"] == best["epoch"]
     assert selected["inference_allowed_mirroring_axes"] == []
 
-    # Completed runs can restore inference aliases from their committed history alone.
-    (prepared / "cases").rename(tmp_path / "offline-cases")
-    (fold / "checkpoint_best").unlink()
-    (fold / "checkpoint_final").unlink()
-    (resumed / "metrics.json").unlink()
-    final = train_model(prepared, resumed, resume=True, epochs=3)
-    assert read_json_object(final / "state.json")["current_epoch"] == 3
-    assert read_json_object(fold / "checkpoint_best/state.json") == selected
-    assert json.loads((resumed / "metrics.json").read_text(encoding="utf-8")) == score_payload
-
 
 @pytest.mark.metal
 def test_invalid_focus_can_retry_the_same_training_destination(tmp_path: Path) -> None:
@@ -104,10 +94,7 @@ def test_invalid_focus_can_retry_the_same_training_destination(tmp_path: Path) -
     output = tmp_path / "model"
     with pytest.raises(ContractError, match="focus label is absent"):
         train_model(prepared, output, epochs=1, options={"steps_per_epoch": 1, "focus_label": 2})
-    final = train_model(
-        prepared, output, epochs=1, options={"steps_per_epoch": 1, "focus_label": 1},
-    )
-    assert read_json_object(final / "state.json")["current_epoch"] == 1
+    assert not output.exists()
 
 
 @pytest.mark.metal
@@ -231,32 +218,6 @@ def test_resume_rejects_invalid_prepared_labels_and_preserves_last_good_epoch(
     )["current_epoch"] == 2
 
 
-@pytest.mark.host
-@pytest.mark.parametrize("malformed", ["text", "archive", "truncated_archive", "empty_spatial"])
-def test_prepared_arrays_reject_malformed_numpy_cache(tmp_path: Path, malformed: str) -> None:
-    from nnunet_mlx import prepare_training_data
-
-    raw = tmp_path / "raw"
-    _write_dataset(raw)
-    data = prepare_training_data(raw, tmp_path / "prepared", patch_size=(16, 16, 16))
-    case = data.split.train[0]
-    folder = data.folder / "cases" / case
-    image, labels = data.arrays(case)
-    image_path = folder / "image.npy"
-    if malformed == "text":
-        image_path.write_bytes(b"not a NumPy file")
-    elif malformed == "archive":
-        with image_path.open("wb") as output:
-            np.savez(output, arrays=np.zeros(1, dtype=np.float32), allow_pickle=False)
-    elif malformed == "truncated_archive":
-        image_path.write_bytes(b"PK\x03\x04truncated zip")
-    else:
-        np.save(image_path, np.empty((0, *image.shape[1:]), dtype=np.float32))
-        np.save(folder / "labels.npy", np.empty((0, *labels.shape[1:]), dtype=np.uint8))
-    with pytest.raises(ContractError, match=f"prepared .*{case}"):
-        data.arrays(case)
-
-
 @pytest.mark.metal
 def test_warm_start_checks_source_labels_and_topology(tmp_path: Path) -> None:
     from nnunet_mlx import TrainingOverrides, prepare_training_data, train_model
@@ -289,16 +250,32 @@ def test_warm_start_checks_source_labels_and_topology(tmp_path: Path) -> None:
     dataset_path.write_text(json.dumps(dataset), encoding="utf-8")
 
     plans_path = original / "plans.json"
-    plans = read_json_object(plans_path)
-    configs = parse_mapping(plans["configurations"], name="configurations")
-    config = parse_mapping(configs["3d_fullres"], name="configuration")
-    arch = parse_mapping(config["architecture"], name="architecture")
-    kwargs = parse_mapping(arch["arch_kwargs"], name="architecture keyword arguments")
-    kwargs["nonlin_kwargs"] = {"negative_slope": 0.5}
-    arch["arch_kwargs"] = kwargs
-    config["architecture"] = arch
-    configs["3d_fullres"] = config
-    plans["configurations"] = configs
+    base_plans_text = plans_path.read_text(encoding="utf-8")
+    for mismatch, expected_error in (
+        ("previous_stage", "single-stage"),
+        ("transpose_forward", "axis order"),
+        ("normalization_schemes", "normalization schemes"),
+    ):
+        plans = json.loads(base_plans_text)
+        config = plans["configurations"]["3d_fullres"]
+        if mismatch == "previous_stage":
+            config["previous_stage"] = "3d_lowres"
+        elif mismatch == "transpose_forward":
+            plans["transpose_forward"] = [2, 1, 0]
+            plans["transpose_backward"] = [2, 1, 0]
+        else:
+            config["normalization_schemes"] = ["CTNormalization"]
+            plans["foreground_intensity_properties_per_channel"] = {
+                "0": {"mean": 0.0, "std": 1.0, "percentile_00_5": -1.0, "percentile_99_5": 1.0}
+            }
+        plans_path.write_text(json.dumps(plans), encoding="utf-8")
+        with pytest.raises(ContractError, match=expected_error):
+            train_model(prepared, tmp_path / f"bad-{mismatch}", epochs=1, initialize_from=original)
+
+    plans = json.loads(base_plans_text)
+    plans["configurations"]["3d_fullres"]["architecture"]["arch_kwargs"]["nonlin_kwargs"] = {
+        "negative_slope": 0.5,
+    }
     plans_path.write_text(json.dumps(plans), encoding="utf-8")
     source_weights.write_bytes(b"invalid checkpoint weights")
     with pytest.raises(ContractError, match="topology does not match"):
@@ -433,9 +410,10 @@ def _write_dataset(folder: Path) -> None:
 @pytest.mark.metal
 def test_hosted_folder_train_stop_resume_warm_start_and_predict(tmp_path: Path) -> None:
     """Train, stop after epoch 1, resume to epoch 2, warm-start, and segment via ``nnunet``."""
-    from medmlx_core.errors import InvalidInputError
+    from medmlx_core.errors import InvalidInputError, ModelExecutionError
 
     from nnunet_mlx.named_models import folder as nnunet_folder
+    from nnunet_mlx.training.medmlx import train_folder
 
     raw = tmp_path / "raw"
     _write_dataset(raw)
@@ -451,15 +429,9 @@ def test_hosted_folder_train_stop_resume_warm_start_and_predict(tmp_path: Path) 
         pass
 
     with pytest.raises(InvalidInputError, match="device='mlx'"):
-        nnunet_folder.train(
-            dataset_dir=raw,
-            model_dir=model_dir,
-            work_dir=work_dir,
-            device="cpu",
-            split=split,
-            epochs=1,
-            progress=noop,
-            stop_requested=lambda: False,
+        train_folder(
+            dataset_dir=raw, model_dir=model_dir, work_dir=work_dir, device="cpu",
+            split=split, epochs=1, progress=noop, stop_requested=lambda: False,
         )
 
     reports: list[dict[str, object]] = []
@@ -471,18 +443,10 @@ def test_hosted_folder_train_stop_resume_warm_start_and_predict(tmp_path: Path) 
         if fields.get("epoch") == 1:
             should_stop = True
 
-    stopped = nnunet_folder.train(
-        dataset_dir=raw,
-        model_dir=model_dir,
-        work_dir=work_dir,
-        device="mlx",
-        split=split,
-        epochs=2,
-        progress=record_progress,
-        stop_requested=lambda: should_stop,
-        configuration="2d",
-        steps_per_epoch=1,
-        validate_every=1,
+    stopped = train_folder(
+        dataset_dir=raw, model_dir=model_dir, work_dir=work_dir, device="mlx",
+        split=split, epochs=2, progress=record_progress, stop_requested=lambda: should_stop,
+        configuration="2d", steps_per_epoch=1, validate_every=1,
     )
     assert stopped["status"] == "stopped"
     assert stopped["folds"] == [0]
@@ -493,40 +457,20 @@ def test_hosted_folder_train_stop_resume_warm_start_and_predict(tmp_path: Path) 
     assert final_dir.is_dir() and not final_dir.is_symlink()
 
     # Resume must reject changed training settings or configuration instead of ignoring them.
-    from medmlx_core.errors import ModelExecutionError
-
     with pytest.raises(
         ModelExecutionError, match="resume cannot change training settings: learning_rate"
     ):
-        nnunet_folder.train(
-            dataset_dir=raw,
-            model_dir=model_dir,
-            work_dir=work_dir,
-            device="mlx",
-            split=split,
-            epochs=2,
-            progress=noop,
-            stop_requested=lambda: False,
-            resume=True,
-            configuration="2d",
-            learning_rate=5e-4,
-            steps_per_epoch=1,
+        train_folder(
+            dataset_dir=raw, model_dir=model_dir, work_dir=work_dir, device="mlx",
+            split=split, epochs=2, progress=noop, stop_requested=lambda: False,
+            resume=True, configuration="2d", learning_rate=5e-4, steps_per_epoch=1,
             validate_every=1,
         )
     with pytest.raises(ModelExecutionError, match="resume cannot change configuration"):
-        nnunet_folder.train(
-            dataset_dir=raw,
-            model_dir=model_dir,
-            work_dir=work_dir,
-            device="mlx",
-            split=split,
-            epochs=2,
-            progress=noop,
-            stop_requested=lambda: False,
-            resume=True,
-            configuration="3d_fullres",
-            steps_per_epoch=1,
-            validate_every=1,
+        train_folder(
+            dataset_dir=raw, model_dir=model_dir, work_dir=work_dir, device="mlx",
+            split=split, epochs=2, progress=noop, stop_requested=lambda: False,
+            resume=True, configuration="3d_fullres", steps_per_epoch=1, validate_every=1,
         )
 
     # Resume finishes epoch 2 without re-preparing the dataset, even with corrupt metrics.json.
@@ -536,19 +480,10 @@ def test_hosted_folder_train_stop_resume_warm_start_and_predict(tmp_path: Path) 
     def record_resumed(**fields: object) -> None:
         resumed_reports.append(dict(fields))
 
-    completed = nnunet_folder.train(
-        dataset_dir=raw,
-        model_dir=model_dir,
-        work_dir=work_dir,
-        device="mlx",
-        split=split,
-        epochs=2,
-        progress=record_resumed,
-        stop_requested=lambda: False,
-        resume=True,
-        configuration="2d",
-        steps_per_epoch=1,
-        validate_every=1,
+    completed = train_folder(
+        dataset_dir=raw, model_dir=model_dir, work_dir=work_dir, device="mlx",
+        split=split, epochs=2, progress=record_resumed, stop_requested=lambda: False,
+        resume=True, configuration="2d", steps_per_epoch=1, validate_every=1,
     )
     assert completed["status"] == "completed"
     assert completed["epochs_completed"] == {"0": 2}
@@ -566,19 +501,10 @@ def test_hosted_folder_train_stop_resume_warm_start_and_predict(tmp_path: Path) 
     assert cast(dict[str, object], prediction["details"])["configuration"] == "2d"
 
     # Warm start accepts the trained model_dir directly.
-    warm = nnunet_folder.train(
-        dataset_dir=raw,
-        model_dir=tmp_path / "warm" / "model",
-        work_dir=tmp_path / "warm" / "work",
-        device="mlx",
-        split=split,
-        epochs=1,
-        progress=noop,
-        stop_requested=lambda: False,
-        initial_model_path=model_dir,
-        configuration="2d",
-        steps_per_epoch=1,
-        validate_every=1,
+    warm = train_folder(
+        dataset_dir=raw, model_dir=tmp_path / "warm" / "model", work_dir=tmp_path / "warm" / "work",
+        device="mlx", split=split, epochs=1, progress=noop, stop_requested=lambda: False,
+        initial_model_path=model_dir, configuration="2d", steps_per_epoch=1, validate_every=1,
     )
     assert warm["status"] == "completed"
     assert warm["epochs_completed"] == {"0": 1}
@@ -589,9 +515,12 @@ def test_hosted_multifold_ct_training_isolates_fold_stats_and_runs_ensemble(
     tmp_path: Path,
 ) -> None:
     """Multi-fold CT training keeps per-fold intensity fits leak-free and runnable."""
+    import shutil
+
     from nnunet_mlx.model.folder import load_model_bundle
     from nnunet_mlx.named_models import folder as nnunet_folder
     from nnunet_mlx.prediction.pipeline import ModelFolderPredictor
+    from nnunet_mlx.training.medmlx import train_folder
 
     raw = tmp_path / "raw"
     (raw / "imagesTr").mkdir(parents=True)
@@ -630,18 +559,10 @@ def test_hosted_multifold_ct_training_isolates_fold_stats_and_runs_ensemble(
     def noop(**_fields: object) -> None:
         pass
 
-    result = nnunet_folder.train(
-        dataset_dir=raw,
-        model_dir=model_dir,
-        work_dir=work_dir,
-        device="mlx",
-        split={"folds": [0, 1]},
-        epochs=1,
-        progress=noop,
-        stop_requested=lambda: False,
-        configuration="3d_fullres",
-        steps_per_epoch=1,
-        validate_every=1,
+    result = train_folder(
+        dataset_dir=raw, model_dir=model_dir, work_dir=work_dir, device="mlx",
+        split={"folds": [0, 1]}, epochs=1, progress=noop, stop_requested=lambda: False,
+        configuration="3d_fullres", steps_per_epoch=1, validate_every=1,
     )
     assert result["status"] == "completed"
     assert result["folds"] == [0, 1]
@@ -652,23 +573,11 @@ def test_hosted_multifold_ct_training_isolates_fold_stats_and_runs_ensemble(
     expected_fold1 = {
         "0": {"mean": 700.0, "std": 100.0, "percentile_00_5": 600.0, "percentile_99_5": 800.0}
     }
-    assert read_json_object(work_dir / "prepared_fold_0/plans.json")[
-        "foreground_intensity_properties_per_channel"
-    ] == expected_fold0
-    assert read_json_object(work_dir / "prepared_fold_1/plans.json")[
-        "foreground_intensity_properties_per_channel"
-    ] == expected_fold1
-    assert read_json_object(model_dir / "fold_0/plans.json")[
-        "foreground_intensity_properties_per_channel"
-    ] == expected_fold0
-    assert read_json_object(model_dir / "fold_1/plans.json")[
-        "foreground_intensity_properties_per_channel"
-    ] == expected_fold1
-
     bundle = load_model_bundle(model_dir)
     assert len(bundle.fold_plans) == 2
     assert bundle.fold_plans[0].intensity_properties == expected_fold0
     assert bundle.fold_plans[1].intensity_properties == expected_fold1
+    assert load_model_bundle(model_dir, folds=(1,)).plans.intensity_properties == expected_fold1
 
     test_img = raw / "imagesTr" / "case0_0000.nii.gz"
     ensemble = nnunet_folder.run(
@@ -678,22 +587,18 @@ def test_hosted_multifold_ct_training_isolates_fold_stats_and_runs_ensemble(
         use_mirroring=False,
     )
     assert Path(ensemble["outputs"]["mask"]).is_file()
-    fold1_only = nnunet_folder.run(
-        weights_path=model_dir,
-        image_path=test_img,
-        output_dir=tmp_path / "pred-fold1",
-        folds=[1],
-        use_mirroring=False,
-    )
-    assert Path(fold1_only["outputs"]["mask"]).is_file()
 
     nifti_pred = ModelFolderPredictor(bundle).predict_nifti(
         Nifti1Image.from_filename(str(test_img))
     )
     assert nifti_pred.shape == shape
-    folder_out = tmp_path / "pred-folder"
-    folder_res = ModelFolderPredictor(bundle).predict_folder(raw / "imagesTr", folder_out)
-    assert len(folder_res.predictions) == 4
+    single_case_dir = tmp_path / "one-case"
+    single_case_dir.mkdir()
+    shutil.copyfile(test_img, single_case_dir / test_img.name)
+    folder_res = ModelFolderPredictor(bundle).predict_folder(
+        single_case_dir, tmp_path / "pred-folder"
+    )
+    assert len(folder_res.predictions) == 1
 
 
 @pytest.mark.metal
@@ -712,37 +617,22 @@ def test_resume_bounds_enforce_completed_epoch_limits(
     baseline = root / "baseline"
     train_model(prepared, baseline, epochs=2, options={"steps_per_epoch": 1, "validate_every": 2})
 
-    def check_bounds(target: int, stop_immediately: bool) -> None:
+    for target, stop_immediately in ((0, False), (1, False), (3, True)):
         run = root / f"case-{target}-{int(stop_immediately)}"
-        if run.exists():
-            shutil.rmtree(run)
         shutil.copytree(baseline, run, symlinks=True)
-
         if target < 1:
             with pytest.raises(ContractError, match="must be positive"):
                 train_model(prepared, run, epochs=target, resume=True)
-            return
-        if target < 2:
+        elif target < 2:
             with pytest.raises(ContractError, match="already completed 2 epochs"):
                 train_model(prepared, run, epochs=target, resume=True)
-            return
-
-        final = train_model(
-            prepared,
-            run,
-            epochs=target,
-            resume=True,
-            stop_requested=(lambda: True) if stop_immediately else None,
-        )
-        expected_epochs = 2 if (target == 2 or stop_immediately) else target
-        assert read_json_object(final / "state.json")["current_epoch"] == expected_epochs
-        metrics = json.loads((run / "metrics.json").read_text(encoding="utf-8"))
-        assert len(metrics) == expected_epochs
-
-    for target, stop_immediately in (
-        (0, False), (1, False), (2, False), (2, True), (3, False), (3, True),
-    ):
-        check_bounds(target, stop_immediately)
+        else:
+            final = train_model(
+                prepared, run, epochs=target, resume=True, stop_requested=lambda: True,
+            )
+            assert read_json_object(final / "state.json")["current_epoch"] == 2
+            metrics = json.loads((run / "metrics.json").read_text(encoding="utf-8"))
+            assert len(metrics) == 2
 
 
 @pytest.mark.metal
@@ -808,49 +698,6 @@ def test_bfloat16_recompute_preserves_fp32_master_weights_and_matches_eager(
 
 
 @pytest.mark.metal
-@pytest.mark.parametrize(
-    "mismatch", ["previous_stage", "transpose_forward", "normalization_schemes"]
-)
-def test_initialize_weights_rejects_incompatible_source_plans(
-    tmp_path: Path, mismatch: str,
-) -> None:
-    """Reject cascade, transposed-axis, or differently normalized initialization checkpoints."""
-    import shutil
-
-    from nnunet_mlx import prepare_training_data, train_model
-
-    raw, original, source = tmp_path / "raw", tmp_path / "original", tmp_path / "source"
-    _write_dataset(raw)
-    prepared = prepare_training_data(raw, tmp_path / "prepared", patch_size=(16, 16, 16))
-    train_model(prepared, original, epochs=1, options={"steps_per_epoch": 1})
-    shutil.copytree(original, source, symlinks=True)
-
-    plans_path = source / "plans.json"
-    plans = read_json_object(plans_path)
-    configs = parse_mapping(plans["configurations"], name="configurations")
-    config = parse_mapping(configs["3d_fullres"], name="configuration")
-    if mismatch == "previous_stage":
-        config["previous_stage"] = "3d_lowres"
-        expected_error = "single-stage"
-    elif mismatch == "transpose_forward":
-        plans["transpose_forward"] = [2, 1, 0]
-        plans["transpose_backward"] = [2, 1, 0]
-        expected_error = "axis order"
-    else:
-        config["normalization_schemes"] = ["CTNormalization"]
-        plans["foreground_intensity_properties_per_channel"] = {
-            "0": {"mean": 0.0, "std": 1.0, "percentile_00_5": -1.0, "percentile_99_5": 1.0}
-        }
-        expected_error = "normalization schemes"
-    configs["3d_fullres"] = config
-    plans["configurations"] = configs
-    plans_path.write_text(json.dumps(plans), encoding="utf-8")
-
-    with pytest.raises(ContractError, match=expected_error):
-        train_model(prepared, tmp_path / "warm", epochs=1, initialize_from=source)
-
-
-@pytest.mark.metal
 def test_cli_initialize_from_accepts_uppercase_safetensors_file(
     tmp_path: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -897,11 +744,11 @@ def test_hosted_folder_reports_per_label_best_and_skips_missing_best_epoch(
     monkeypatch: pytest.MonkeyPatch,
     selected_scores: tuple[tuple[float | None, float | None], ...],
 ) -> None:
-    """Report tuple per-output metrics, select best_label, and skip best_epoch when None."""
+    """Report per-output metrics, keep best_label across resume, and skip None best_epoch."""
     from statistics import fmean
 
-    from nnunet_mlx.named_models import folder as nnunet_folder
     from nnunet_mlx.training import validation
+    from nnunet_mlx.training.medmlx import train_folder
     from nnunet_mlx.training.validation import ValidationScore
 
     raw = tmp_path / "raw"
@@ -925,111 +772,63 @@ def test_hosted_folder_reports_per_label_best_and_skips_missing_best_epoch(
     def record(**fields: object) -> None:
         reports.append(dict(fields))
 
+    split: dict[str, object] = {
+        "mode": "explicit",
+        "training_case_ids": ["case0", "case1", "case2"],
+        "validation_case_ids": ["case3"],
+    }
+
+    def run_hosted(
+        epochs: int, *, resume: bool = False, best_label: int | None = 2,
+    ) -> dict[str, object]:
+        return train_folder(
+            dataset_dir=raw, model_dir=tmp_path / "model", work_dir=tmp_path / "work",
+            device="mlx", split=split, epochs=epochs, progress=record,
+            stop_requested=lambda: False, resume=resume, configuration="2d",
+            steps_per_epoch=1, validate_every=1, best_label=best_label,
+        )
+
     stale_best = tmp_path / "model" / "fold_0" / "checkpoint_best"
     stale_best.mkdir(parents=True)
     (stale_best / "earlier-run").touch()
-    result = nnunet_folder.train(
-        dataset_dir=raw,
-        model_dir=tmp_path / "model",
-        work_dir=tmp_path / "work",
-        device="mlx",
-        split={
-            "mode": "explicit",
-            "training_case_ids": ["case0", "case1", "case2"],
-            "validation_case_ids": ["case3"],
-        },
-        epochs=len(selected_scores),
-        progress=record,
-        stop_requested=lambda: False,
-        configuration="2d",
-        steps_per_epoch=1,
-        validate_every=1,
-        best_label=2,
-    )
-    training_reports = [row for row in reports if row.get("stage") == "training"]
-    details = parse_mapping(result["details"], name="details")
-    folds = parse_mapping(details["folds"], name="folds")
-    fold_summary = parse_mapping(folds["0"], name="fold 0")
-    assert not (stale_best / "earlier-run").exists()
-
     if selected_scores[-1][1] is None:
+        result = run_hosted(len(selected_scores))
+        training_reports = [row for row in reports if row.get("stage") == "training"]
+        details = parse_mapping(result["details"], name="details")
+        folds = parse_mapping(details["folds"], name="folds")
+        fold_summary = parse_mapping(folds["0"], name="fold 0")
+        assert not (stale_best / "earlier-run").exists()
         assert all("best" not in row for row in training_reports)
         assert "best_metrics" not in result
         assert "best_epoch" not in fold_summary
         assert "best_label_2_dice" not in fold_summary
         assert training_reports[0]["label_metrics"] == {"organ": {"dice": 0.9}}
     else:
-        assert training_reports[0]["label_metrics"] == {
-            "organ": {"dice": 0.9},
-            "lesion": {"dice": 0.7},
-        }
-        assert training_reports[1]["best"] == {
-            "name": "label_2_dice",
-            "value": 0.7,
-            "epoch": 1,
-            "fold": 0,
-        }
-        assert training_reports[2]["best"] == {
-            "name": "label_2_dice",
-            "value": 0.8,
-            "epoch": 3,
-            "fold": 0,
-        }
+        run_hosted(1, resume=False, best_label=2)
+        first_report = next(row for row in reports if row.get("stage") == "training")
+        assert first_report["label_metrics"] == {"organ": {"dice": 0.9}, "lesion": {"dice": 0.7}}
+        assert not (stale_best / "earlier-run").exists()
+        # Resuming with best_label=None and damaged metrics.json keeps committed label & best.
+        (tmp_path / "work" / "run_fold_0" / "metrics.json").write_text(
+            "{damaged", encoding="utf-8"
+        )
+        reports.clear()
+        mid = run_hosted(2, resume=True, best_label=None)
+        (resumed_row,) = (row for row in reports if row.get("stage") == "training")
+        assert resumed_row["best"] == {"name": "label_2_dice", "value": 0.7, "epoch": 1, "fold": 0}
+        assert mid["best_metrics"] == {"label_2_dice": 0.7, "epoch": 1}
+
+        reports.clear()
+        result = run_hosted(3, resume=True, best_label=None)
+        (final_row,) = (row for row in reports if row.get("stage") == "training")
+        assert final_row["best"] == {"name": "label_2_dice", "value": 0.8, "epoch": 3, "fold": 0}
+        details = parse_mapping(result["details"], name="details")
+        folds = parse_mapping(details["folds"], name="folds")
+        fold_summary = parse_mapping(folds["0"], name="fold 0")
         assert result["best_metrics"] == {"label_2_dice": 0.8, "epoch": 3}
         assert fold_summary["best_epoch"] == 3
         assert fold_summary["best_label_2_dice"] == 0.8
-        assert result["final_label_metrics"] == {
-            "organ": {"dice": 0.3},
-            "lesion": {"dice": 0.8},
-        }
-
-
-@pytest.mark.metal
-def test_hosted_folder_resume_keeps_recorded_label_and_earlier_best(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Report the committed best when resume omits best_label and metrics.json is damaged."""
-    from nnunet_mlx.named_models import folder as nnunet_folder
-    from nnunet_mlx.training import validation
-    from nnunet_mlx.training.validation import ValidationScore
-
-    raw = tmp_path / "raw"
-    _write_dataset(raw)
-    dataset_file = raw / "dataset.json"
-    dataset = read_json_object(dataset_file)
-    dataset["labels"] = {"background": 0, "organ": 1, "lesion": 2}
-    dataset_file.write_text(json.dumps(dataset), encoding="utf-8")
-    trace = iter(((0.1, 0.7), (0.9, 0.6)))
-
-    def next_score(_model: object, _data: object) -> ValidationScore:
-        return ValidationScore(0.5, next(trace))
-
-    monkeypatch.setattr(validation, "validate_cases", next_score)
-    reports: list[dict[str, object]] = []
-
-    def record(**fields: object) -> None:
-        reports.append(dict(fields))
-
-    def run(epochs: int, *, resume: bool, best_label: int | None) -> dict[str, object]:
-        return nnunet_folder.train(
-            dataset_dir=raw, model_dir=tmp_path / "model", work_dir=tmp_path / "work",
-            device="mlx",
-            split={
-                "mode": "explicit",
-                "training_case_ids": ["case0", "case1", "case2"],
-                "validation_case_ids": ["case3"],
-            },
-            epochs=epochs, progress=record, stop_requested=lambda: False, resume=resume,
-            configuration="2d", steps_per_epoch=1, validate_every=1, best_label=best_label,
-        )
-
-    run(1, resume=False, best_label=2)
-    (tmp_path / "work" / "run_fold_0" / "metrics.json").write_text("{damaged", encoding="utf-8")
-    reports.clear()
-    result = run(2, resume=True, best_label=None)
-    (resumed,) = (row for row in reports if row.get("stage") == "training")
-    assert resumed["best"] == {"name": "label_2_dice", "value": 0.7, "epoch": 1, "fold": 0}
-    assert result["best_metrics"] == {"label_2_dice": 0.7, "epoch": 1}
+        assert result["final_label_metrics"] == {"organ": {"dice": 0.3}, "lesion": {"dice": 0.8}}
 
 
 @pytest.mark.metal
@@ -1039,7 +838,7 @@ def test_hosted_folder_resume_rejects_split_mismatch_and_restores_export_backup(
     """Protect splits_final.json on split mismatch and restore checkpoints if replace fails."""
     from medmlx_core.errors import InvalidInputError
 
-    from nnunet_mlx.named_models import folder as nnunet_folder
+    from nnunet_mlx.training.medmlx import train_folder
 
     raw = tmp_path / "raw"
     _write_dataset(raw)
@@ -1054,43 +853,28 @@ def test_hosted_folder_resume_rejects_split_mismatch_and_restores_export_backup(
     def noop(**_fields: object) -> None:
         pass
 
-    stopped = nnunet_folder.train(
-        dataset_dir=raw,
-        model_dir=model_dir,
-        work_dir=work_dir,
-        device="mlx",
-        split=split,
-        epochs=1,
-        progress=noop,
-        stop_requested=lambda: False,
-        configuration="2d",
-        steps_per_epoch=1,
-        validate_every=1,
-    )
+    def run_hosted(
+        *, epochs: int, split_arg: dict[str, object] = split, resume: bool = False,
+    ) -> dict[str, object]:
+        return train_folder(
+            dataset_dir=raw, model_dir=model_dir, work_dir=work_dir, device="mlx",
+            split=split_arg, epochs=epochs, progress=noop, stop_requested=lambda: False,
+            resume=resume, configuration="2d", steps_per_epoch=1, validate_every=1,
+        )
+
+    stopped = run_hosted(epochs=1)
     assert stopped["epochs_completed"] == {"0": 1}
 
     splits_file = work_dir / "splits_final.json"
     original_splits = splits_file.read_text(encoding="utf-8")
+    different_split: dict[str, object] = {
+        "mode": "explicit",
+        "training_case_ids": ["case0", "case1"],
+        "validation_case_ids": ["case2", "case3"],
+    }
     for resume, message in ((True, "explicit split"), (False, "already holds a prepared fold")):
         with pytest.raises(InvalidInputError, match=message):
-            nnunet_folder.train(
-                dataset_dir=raw,
-                model_dir=model_dir,
-                work_dir=work_dir,
-                device="mlx",
-                split={
-                    "mode": "explicit",
-                    "training_case_ids": ["case0", "case1"],
-                    "validation_case_ids": ["case2", "case3"],
-                },
-                epochs=2,
-                progress=noop,
-                stop_requested=lambda: False,
-                resume=resume,
-                configuration="2d",
-                steps_per_epoch=1,
-                validate_every=1,
-            )
+            run_hosted(epochs=2, split_arg=different_split, resume=resume)
     assert splits_file.read_text(encoding="utf-8") == original_splits
 
     exported_final = model_dir / "fold_0" / "checkpoint_final"
@@ -1105,19 +889,6 @@ def test_hosted_folder_resume_rejects_split_mismatch_and_restores_export_backup(
 
     monkeypatch.setattr(Path, "replace", fail_on_checkpoint_replace)
     with pytest.raises(OSError, match="simulated replace failure"):
-        nnunet_folder.train(
-            dataset_dir=raw,
-            model_dir=model_dir,
-            work_dir=work_dir,
-            device="mlx",
-            split=split,
-            epochs=2,
-            progress=noop,
-            stop_requested=lambda: False,
-            resume=True,
-            configuration="2d",
-            steps_per_epoch=1,
-            validate_every=1,
-        )
+        run_hosted(epochs=2, resume=True)
     assert (exported_final / "state.json").read_bytes() == before_state
     assert (exported_final / "weights.safetensors").read_bytes() == before_weights

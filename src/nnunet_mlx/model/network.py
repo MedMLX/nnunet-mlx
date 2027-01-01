@@ -11,9 +11,6 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from nnunet_mlx.model._network_impl import (
-        ArrayTransform as ArrayTransform,
-    )
-    from nnunet_mlx.model._network_impl import (
         ConvNorm as ConvNorm,
     )
     from nnunet_mlx.model._network_impl import (
@@ -26,9 +23,6 @@ if TYPE_CHECKING:
         Network as Network,
     )
     from nnunet_mlx.model._network_impl import (
-        NetworkSpec as NetworkSpec,
-    )
-    from nnunet_mlx.model._network_impl import (
         NonOverlappingConvTranspose3d as NonOverlappingConvTranspose3d,
     )
     from nnunet_mlx.model._network_impl import (
@@ -39,9 +33,6 @@ if TYPE_CHECKING:
     )
     from nnunet_mlx.model._network_impl import (
         ResidualEncoderUNet as ResidualEncoderUNet,
-    )
-    from nnunet_mlx.model._network_impl import (
-        ResidualStack as ResidualStack,
     )
     from nnunet_mlx.model._network_impl import (
         SpatialInstanceNorm as SpatialInstanceNorm,

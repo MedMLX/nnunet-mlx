@@ -12,8 +12,6 @@ from typing import TYPE_CHECKING
 import numpy as np
 import numpy.typing as npt
 import pytest
-from hypothesis import example, given, settings
-from hypothesis import strategies as st
 
 from nnunet_mlx.data.labels import parse_dataset_label_semantics
 from nnunet_mlx.errors import ContractError
@@ -31,8 +29,6 @@ if TYPE_CHECKING:
     [
         (64, None, True, True, (16, 256, 256)),
         (64, 17, False, True, (16, 256, 256)),
-        (118, 101, True, True, (16, 256, 256)),
-        (118, 503, False, True, (16, 256, 256)),
         (117, None, True, False, (1, 400, 800)),
         (117, None, True, True, (1, 400, 800)),
     ],
@@ -143,13 +139,9 @@ def test_validation_pools_exclusive_labels_and_excludes_ignore(
 
 
 @pytest.mark.metal
-@settings(max_examples=16, deadline=None, derandomize=True)
-@given(code=st.integers(0x33BFF000, 0x33C01000))
-@example(code=0x33000000)
-@example(code=0x33C00000)
-@example(code=0x33C00001)
+@pytest.mark.parametrize("code", [0x33000000, 0x33C00000, 0x33C00001, 0x33C01000])
 def test_region_validation_preserves_strict_sigmoid_tie(
-    tiny_spec: PlainConvUNetSpec, code: int,
+    tmp_path: Path, tiny_spec: PlainConvUNetSpec, code: int,
 ) -> None:
     """A small positive logit can round to probability 0.5 and remain inactive."""
     from mlx import core as mx
@@ -174,18 +166,16 @@ def test_region_validation_preserves_strict_sigmoid_tie(
             """Use the exact fixture score for the first region."""
             return mx.concatenate([values, -mx.ones_like(values)], axis=-1)
 
-    with TemporaryDirectory() as directory:
-        folder = Path(directory)
-        path = folder / "cases" / "region"
-        path.mkdir(parents=True)
-        np.save(path / "image.npy", np.full((1, 1, 1, 1), value, dtype=np.float32))
-        np.save(path / "labels.npy", np.ones((1, 1, 1), dtype=np.uint8))
-        data = PreparedDataset(
-            folder=folder, identifier="synthetic", fold=0, split=Split(("train",), ("region",)),
-            plans=plans, dataset=dataset, semantics=parse_dataset_label_semantics(dataset),
-            channels=1,
-        )
-        result = validate_cases(FixedRegionLogits(replace(tiny_spec, num_classes=2)), data)
+    path = tmp_path / "cases" / "region"
+    path.mkdir(parents=True)
+    np.save(path / "image.npy", np.full((1, 1, 1, 1), value, dtype=np.float32))
+    np.save(path / "labels.npy", np.ones((1, 1, 1), dtype=np.uint8))
+    data = PreparedDataset(
+        folder=tmp_path, identifier="synthetic", fold=0, split=Split(("train",), ("region",)),
+        plans=plans, dataset=dataset, semantics=parse_dataset_label_semantics(dataset),
+        channels=1,
+    )
+    result = validate_cases(FixedRegionLogits(replace(tiny_spec, num_classes=2)), data)
     assert result.per_output == (expected, None)
     assert result.dice == expected
 

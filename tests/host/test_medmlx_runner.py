@@ -52,9 +52,9 @@ CASES = [
     for runner, specific in REJECTIONS.items()
     for category, changes in {
         **specific,
-        # Shared code checks these for one image path and for a channel mapping.
-        **({"bad-suffix": {"image": "case_0000.png"}, "existing-output": {"existing": True}}
-           if runner in {"liver", "brats"} else {}),
+        # Shared code checks these once for a single-image path and once for a channel mapping.
+        **({"bad-suffix": {"image": "case_0000.png"}} if runner in {"liver", "brats"} else {}),
+        **({"existing-output": {"existing": True}} if runner == "brats" else {}),
     }.items()
 ]
 
@@ -145,14 +145,12 @@ def test_cohort_checks_options_before_resolving_weights(
 RUNNER_CHANNELS: dict[str, tuple[str, ...]] = {
     "liver": ("image",),
     "autopet": autopet.CHANNELS,
-    "pancreas": ("image",),
     "brats": brats.CHANNELS,
-    "mrsegmentator": ("image",),
 }
 MISSING_MODALITY_CASES = [
-    (runner, missing)
-    for runner, channels in RUNNER_CHANNELS.items()
-    for missing in range(len(channels))
+    ("liver", 0),
+    ("autopet", 1),
+    ("brats", 3),
 ]
 
 

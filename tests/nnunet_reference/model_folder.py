@@ -15,8 +15,6 @@ from nnunet_reference.arrays import NumericArray
 
 type FloatArray = npt.NDArray[np.float32]
 type Properties = dict[str, object]
-type Slicer = tuple[slice, ...]
-
 
 
 class Architecture(TypedDict):

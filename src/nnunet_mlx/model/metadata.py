@@ -68,8 +68,8 @@ def model_input_channel_count(
     """Return the network's input channel count.
 
     For a cascade model (the plans name a previous stage) this is the image
-    modalities plus one one-hot channel per foreground label, matching
-    ``labelmap_to_one_hot``; otherwise it equals ``input_channel_count``.
+    modalities plus one one-hot channel per foreground label; otherwise it
+    equals ``input_channel_count``.
     """
     image_channels = input_channel_count(dataset_json)
     if plans.configuration.previous_stage_name is None:
