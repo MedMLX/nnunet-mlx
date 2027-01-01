@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 import sys
+import threading
+import time
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import cast
@@ -249,6 +253,18 @@ def test_non_ras_anisotropic_geometry_crop_and_zoom_contracts() -> None:
 
 
 @pytest.mark.host
+def test_saved_volumes_use_the_same_file_mode_as_other_outputs(tmp_path: Path) -> None:
+    saved, ordinary = tmp_path / "labels.nii.gz", tmp_path / "receipt.json"
+    previous = os.umask(0o027)
+    try:
+        ordinary.touch()
+        save_nifti_array(np.ones((3, 4, 5), dtype=np.uint8), np.eye(4), saved)
+    finally:
+        os.umask(previous)
+    assert saved.stat().st_mode == ordinary.stat().st_mode
+
+
+@pytest.mark.host
 def test_regroup_tables_fallback_ids_and_requested_only_merging(tmp_path: Path) -> None:
     """Verify Allen (+6 shift) vs AssN tables, skipped-region fallback, and requested-only merge."""
     assn = load_label_table(ALL_LAB_TABLE_ASSN)
@@ -484,6 +500,96 @@ def test_stale_checkpoint_returned_by_hub_is_not_a_successful_download(
     (root / ".medmlx-revision").write_text(HF_REVISION)
     with pytest.raises(AssetNotReadyError, match=r"checkpoint_final\.safetensors"):
         ensure_plan_weights(plan)
+
+
+@pytest.mark.host
+def test_retry_replaces_a_checkpoint_that_a_crash_emptied(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The Hub client keeps any file recorded at the requested commit, even an empty one."""
+
+    class _Hub(ModuleType):
+        def hf_hub_download(
+            self, repo_id: str, filename: str, *, revision: str, local_dir: str | Path
+        ) -> str:
+            del repo_id
+            path = Path(local_dir) / filename
+            if path.is_file():
+                return str(path)
+            return _stub_download(filename, revision=revision, local_dir=local_dir)
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", _Hub("huggingface_hub"))
+    monkeypatch.setenv("MEDMLX_ASSET_CACHE", str(tmp_path))
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    plan = resolve_model_plan(lowres=True, regions="none", nb_fold=1)
+    root, _ = ensure_plan_weights(plan)
+    checkpoint = root / TISSUE_LOWRES.rel_dir / "fold_0/checkpoint_final.safetensors"
+    checkpoint.write_bytes(b"")
+    ensure_plan_weights(plan)
+    assert checkpoint.stat().st_size
+
+
+@pytest.mark.host
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_download_under_a_group_writable_umask_stays_usable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupted: bool,
+) -> None:
+    failures = ["connection lost"] if interrupted else []
+
+    class _Hub(ModuleType):
+        def hf_hub_download(
+            self, repo_id: str, filename: str, *, revision: str, local_dir: str | Path
+        ) -> str:
+            del repo_id
+            if failures and filename.endswith(".safetensors"):
+                raise OSError(failures.pop())
+            return _stub_download(filename, revision=revision, local_dir=local_dir)
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", _Hub("huggingface_hub"))
+    monkeypatch.setenv("MEDMLX_ASSET_CACHE", str(tmp_path))
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    plan = resolve_model_plan(lowres=True, regions="none", nb_fold=1)
+    previous = os.umask(0o002)
+    try:
+        if interrupted:
+            with pytest.raises(AssetNotReadyError, match="connection lost"):
+                ensure_plan_weights(plan)
+        root, _ = ensure_plan_weights(plan)
+    finally:
+        os.umask(previous)
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    assert ensure_plan_weights(plan) == (root, HF_REVISION)
+
+
+@pytest.mark.host
+def test_concurrent_first_runs_download_each_file_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    downloaded: list[str] = []
+    both_started = threading.Barrier(2, timeout=10)
+
+    class _Hub(ModuleType):
+        def hf_hub_download(
+            self, repo_id: str, filename: str, *, revision: str, local_dir: str | Path
+        ) -> str:
+            del repo_id
+            downloaded.append(filename)
+            time.sleep(0.1)  # Let the other run find the same files missing.
+            return _stub_download(filename, revision=revision, local_dir=local_dir)
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", _Hub("huggingface_hub"))
+    monkeypatch.setenv("MEDMLX_ASSET_CACHE", str(tmp_path))
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    plan = resolve_model_plan(lowres=True, regions="none", nb_fold=1)
+
+    def first_run(_index: int) -> tuple[Path, str | None]:
+        both_started.wait()
+        return ensure_plan_weights(plan)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(first_run, range(2)))
+    assert results == [(default_cache_root(), HF_REVISION)] * 2
+    assert sorted(downloaded) == sorted(plan.required_repo_files())
 
 
 @pytest.mark.host

@@ -166,7 +166,8 @@ Each model provides its own `run` and `load_model` functions. The import column 
 relative to `nnunet_mlx.named_models`. For example, `liver` is a module and
 `dkfz.hepaticvessel` is an entry in the `dkfz` table.
 
-For DKFZ models, replace imports such as `from nnunet_mlx.named_models.kits2023 import run`
+The `dkfz` imports need nnunet-mlx 0.14, which is not released yet; 0.13.1 imports
+each model from `nnunet_mlx.named_models`. To move to 0.14, replace imports such as `from nnunet_mlx.named_models.kits2023 import run`
 with `from nnunet_mlx.named_models.dkfz import kits2023`. Call `kits2023.run(...)`
 or `kits2023.load_model(...)`. MedMLX model IDs are unchanged.
 

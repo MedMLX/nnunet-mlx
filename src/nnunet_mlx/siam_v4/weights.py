@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import fcntl
 import os
 import stat
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from importlib import import_module
 from pathlib import Path
 from typing import Protocol, cast
@@ -104,6 +106,52 @@ def _recorded_commit(root: Path, rel_path: str, marker: str | None = None) -> st
         return marker
     except (OSError, UnicodeError):
         return None
+
+
+@contextmanager
+def _download_lock(root: Path) -> Generator[None]:
+    """Let one process at a time change the folder; ``medmlx setup`` takes the same lock."""
+    descriptor = os.open(root, os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def _drop_shared_writes(root: Path) -> None:
+    """Clear group and other write access that the process umask gave to downloaded files."""
+    for path in (root, *root.rglob("*")):
+        mode = path.lstat().st_mode
+        if not stat.S_ISLNK(mode) and mode & (stat.S_IWGRP | stat.S_IWOTH):
+            path.chmod(stat.S_IMODE(mode) & ~(stat.S_IWGRP | stat.S_IWOTH))
+
+
+def _download_file(
+    hub: _HubModule, repo: str, rel_path: str, revision: str, root: Path,
+    download_errors: tuple[type[BaseException], ...],
+) -> None:
+    """Download one file and confirm that the Hub client recorded it at ``revision``."""
+    path = root / rel_path
+    # The client keeps any file it recorded at this commit, even one that a crash emptied.
+    if path.is_file() and not path.stat().st_size:
+        path.unlink()
+    try:
+        hub.hf_hub_download(repo, rel_path, revision=revision, local_dir=root)
+    except download_errors as error:
+        raise AssetNotReadyError(
+            f"Failed to download {rel_path} from {repo}@{revision}: {error}",
+            reason="download failed",
+            hint="Check network access and retry to resume, or pass local weights_path.",
+        ) from error
+    # On a failed metadata request the Hub can return an older local file.
+    # A pre-existing folder marker cannot confirm a new transfer.
+    if rel_path != HF_CONFIG_FILE and _recorded_commit(root, rel_path) != revision:
+        raise AssetNotReadyError(
+            f"SIAM v4 did not receive {rel_path} at revision {revision}.",
+            reason="unverified download",
+            hint="Check network access and retry, or pass a local weights_path.",
+        )
 
 
 def _outdated_plan_files(root: Path, plan: ModelPlan, revision: str) -> list[str]:
@@ -228,38 +276,26 @@ def ensure_plan_weights(
     cache_root.mkdir(parents=True, exist_ok=True, mode=0o700)
     root.parent.mkdir(exist_ok=True, mode=0o700)
     root.mkdir(exist_ok=True, mode=0o700)
-    _require_private_managed_tree(cache_root, root)
-
-    if weights_revision(root) != revision:
-        # Files left from the older revision must not borrow a newer marker.
-        (root / ".medmlx-revision").unlink(missing_ok=True)
-    notify(
-        f"Downloading {len(outdated)} SIAM v4 file(s) from {repo}@{revision[:12]}..."
-    )
     download_errors = _download_error_types()
-    for rel_path in outdated:
+    with _download_lock(root):
+        _require_private_managed_tree(cache_root, root)
+        # Another process may have downloaded some of these files while this one waited.
+        outdated = _outdated_plan_files(root, plan, revision)
+        if weights_revision(root) != revision:
+            # Files left from the older revision must not borrow a newer marker.
+            (root / ".medmlx-revision").unlink(missing_ok=True)
+        if outdated:
+            notify(f"Downloading {len(outdated)} SIAM v4 file(s) from {repo}@{revision[:12]}...")
         try:
-            hub.hf_hub_download(repo, rel_path, revision=revision, local_dir=root)
-        except download_errors as error:
+            for rel_path in outdated:
+                _download_file(hub, repo, rel_path, revision, root, download_errors)
+        finally:
+            _drop_shared_writes(root)
+        still_missing = missing_plan_files(root, plan)
+        if still_missing:
             raise AssetNotReadyError(
-                f"Failed to download {rel_path} from {repo}@{revision}: {error}",
-                reason="download failed",
-                hint="Check network access and retry to resume, or pass local weights_path.",
-            ) from error
-        # On a failed metadata request the Hub can return an older local file.
-        # A pre-existing folder marker cannot confirm a new transfer.
-        if rel_path != HF_CONFIG_FILE and _recorded_commit(root, rel_path) != revision:
-            raise AssetNotReadyError(
-                f"SIAM v4 did not receive {rel_path} at revision {revision}.",
-                reason="unverified download",
-                hint="Check network access and retry, or pass a local weights_path.",
+                f"SIAM v4 download incomplete; missing {still_missing[0]}",
+                reason="incomplete download",
             )
-
-    still_missing = missing_plan_files(root, plan)
-    if still_missing:
-        raise AssetNotReadyError(
-            f"SIAM v4 download incomplete; missing {still_missing[0]}",
-            reason="incomplete download",
-        )
-    _require_private_managed_tree(cache_root, root)
+        _require_private_managed_tree(cache_root, root)
     return root, revision

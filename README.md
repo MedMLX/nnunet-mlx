@@ -55,8 +55,13 @@ source .venv/bin/activate
 uv pip install "nnunet-mlx>=0.13.1"
 ```
 
-The package includes the DKFZ Hub models and SIAM v4. To use the 0.14 code
-from this checkout, run `uv pip install -e .` in the active environment.
+The package includes the DKFZ Hub models and SIAM v4.
+
+Version 0.14 is not released yet. It moves the DKFZ Hub runners to
+`nnunet_mlx.named_models.dkfz`, as the examples below show. In the published 0.13.1,
+import each from `nnunet_mlx.named_models`, as in
+`from nnunet_mlx.named_models import hepaticvessel`. To use 0.14 from a checkout of the
+`dev` branch, run `uv pip install -e .` in the active environment.
 
 ## Run
 
@@ -192,9 +197,9 @@ nnunet-mlx predict -i imagesTs -o predictions -d 3 -c 3d_fullres
 
 - **Caching:** the first run converts the PyTorch checkpoints to MLX and caches the
   result in `~/.cache/nnunet-mlx` (`NNUNET_MLX_CACHE`); later runs reuse it until a
-  checkpoint changes. A successful refresh removes the old conversion unless it
-  contains extra files or symbolic links. In that case the old folder stays beside
-  its replacement under a hidden `.previous-` name.
+  checkpoint changes. In 0.13.1, a refresh keeps the old folder beside its
+  replacement under a hidden `.previous-` name. From 0.14, a successful refresh
+  removes it unless it contains extra files or symbolic links.
 - **Model selection:** `-m` takes a trained model folder instead of `-d`/`-c`/`-tr`/`-p`.
 - **Other options:** `-f`, `-chk`, `-step_size`, `--disable_tta`, `--save_probabilities`,
   `--continue_prediction`, `-npp`, `-nps`, `-prev_stage_predictions`, `-num_parts`,

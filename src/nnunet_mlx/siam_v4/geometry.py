@@ -9,8 +9,6 @@ Torch or TorchIO.
 from __future__ import annotations
 
 import io
-import os
-import tempfile
 import zlib
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -21,6 +19,7 @@ from typing import Protocol, cast
 import numpy as np
 import numpy.typing as npt
 from medmlx_core.errors import InvalidInputError
+from medmlx_core.files import publish
 from medmlx_core.postprocess import binary_mask_slices
 from medmlx_core.volumes import save_nifti
 
@@ -113,20 +112,9 @@ def save_nifti_array(
     path: Path,
 ) -> None:
     """Write ``(data, affine)`` in mm atomically through ``medmlx_core.volumes.save_nifti``."""
-    nib = _nib()
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    suffix = ".nii.gz" if target.name.lower().endswith(".nii.gz") else target.suffix
-    fd, staged_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=suffix, dir=target.parent)
-    os.close(fd)
-    staged = Path(staged_name)
-    try:
-        img = nib.Nifti1Image(data, affine)
-        img.header.set_xyzt_units(xyz="mm")
-        save_nifti(img, staged)
-        os.replace(staged, target)
-    finally:
-        staged.unlink(missing_ok=True)
+    img = _nib().Nifti1Image(data, affine)
+    img.header.set_xyzt_units(xyz="mm")
+    publish({Path(path): lambda staged: save_nifti(img, staged)})
 
 
 def _validated_affine_4x4(
