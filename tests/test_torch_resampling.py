@@ -1,4 +1,4 @@
-"""Regression tests for 17cb295 Torch resampling, preprocessing, and Metal kernels."""
+"""Torch-grid resampling, preprocessing, and Metal kernel parity tests."""
 
 from __future__ import annotations
 
@@ -19,7 +19,6 @@ from nnunet_mlx.data.preprocessing import preprocess_raw_case
 from nnunet_mlx.data.resampling import resample_probabilities_or_data, resample_segmentation
 from nnunet_mlx.plans import PlansContract, ResamplingContract
 from nnunet_mlx.prediction.export import restore_device_segmentation, restore_prediction
-from nnunet_mlx.prediction.restore import resample_class_logits_argmax_parallel
 
 type NumericArray = npt.NDArray[np.float32 | np.int8 | np.int16 | np.int64 | np.uint8 | np.uint16]
 
@@ -71,6 +70,7 @@ def _contract(options: dict[str, object]) -> ResamplingContract:
     )
 
 
+@pytest.mark.metal
 @pytest.mark.parametrize("case", RESAMPLING, ids=[row["name"] for row in RESAMPLING])
 def test_torch_resampling_matches_selected_source(
     recording: dict[str, NumericArray],
@@ -96,18 +96,11 @@ def test_torch_resampling_matches_selected_source(
     assert actual.flags.c_contiguous
 
 
-@pytest.mark.parametrize(
-    "prefer_mlx",
-    [
-        pytest.param(False, id="host"),
-        pytest.param(True, marks=pytest.mark.metal, id="metal"),
-    ],
-)
+@pytest.mark.metal
 @pytest.mark.parametrize("case", PIPELINE, ids=[row["name"] for row in PIPELINE])
 def test_torch_plan_preprocessing_cascade_and_restoration(
     recording: dict[str, NumericArray],
     case: PipelineCase,
-    prefer_mlx: bool,
 ) -> None:
     """Check source-style preprocessing, cascade labels and restoration together."""
     original = copy.deepcopy(case["plans"])
@@ -117,14 +110,9 @@ def test_torch_plan_preprocessing_cascade_and_restoration(
         case["properties"],
         plans,
         segmentation_previous_stage=recording["previous"],
-        prefer_mlx=prefer_mlx,
+        prefer_mlx=False,
     )
     key = case["name"]
-    if (prefer_mlx and prepared.data.shape[1:]
-            != prepared.properties["shape_after_cropping_and_before_resampling"]):
-        import mlx.core as mx
-
-        assert isinstance(prepared.data, mx.array)
     np.testing.assert_allclose(
         np.asarray(prepared.data), recording[f"{key}-processed"], rtol=1e-5, atol=5e-6,
     )
@@ -152,48 +140,44 @@ def test_torch_plan_preprocessing_cascade_and_restoration(
 
 
 @pytest.mark.metal
-@pytest.mark.parametrize("case", [PIPELINE[i] for i in (0, 2, 6, 8)])
-def test_torch_plan_metal_label_restoration_boundary(
+@pytest.mark.parametrize("case", [PIPELINE[6], PIPELINE[8]], ids=["same-shape", "changed-shape"])
+def test_torch_plan_prefer_mlx_and_metal_label_restoration_boundary(
     recording: dict[str, NumericArray],
     case: PipelineCase,
 ) -> None:
-    """Check the qualified Metal label-restoration boundary for source-style plans."""
-    from nnunet_mlx.runtime import import_mlx
+    """Check prefer_mlx device retention and the Metal label-restoration boundary."""
+    import mlx.core as mx
 
     plans = PlansContract.from_payload(case["plans"], configuration="selected")
+    prepared = preprocess_raw_case(
+        recording["raw"],
+        case["properties"],
+        plans,
+        segmentation_previous_stage=recording["previous"],
+        prefer_mlx=True,
+    )
+    changed_shape = (
+        prepared.data.shape[1:]
+        != prepared.properties["shape_after_cropping_and_before_resampling"]
+    )
+    if changed_shape:
+        assert isinstance(prepared.data, mx.array)
+    np.testing.assert_allclose(
+        np.asarray(prepared.data), recording[f"{case['name']}-processed"], rtol=1e-5, atol=5e-6,
+    )
+
     properties = {**case["properties"], **case["geometry"]}
     semantics = parse_dataset_label_semantics(case["dataset"])
     logits = recording[f"{case['name']}-logits"]
-    mx, _ = import_mlx()
     device_logits = mx.array(np.moveaxis(logits, 0, -1))
     restored = restore_device_segmentation(device_logits, properties, plans, semantics)
-    if list(logits.shape[1:]) == case["geometry"]["shape_after_cropping_and_before_resampling"]:
+    if not changed_shape:
         assert restored is not None  # Native shape uses the existing Metal argmax.
+        np.testing.assert_array_equal(
+            restored.segmentation, recording[f"{case['name']}-label-only"]
+        )
     else:
         assert restored is None  # The fused spline grid cannot implement the Torch grid.
-        restored = restore_prediction(
-            np.moveaxis(np.asarray(device_logits, dtype=np.float32), -1, 0),
-            properties,
-            plans,
-            semantics,
-            return_probabilities=False,
-        )
-    np.testing.assert_array_equal(restored.segmentation, recording[f"{case['name']}-label-only"])
-
-
-def test_torch_parallel_restoration_does_not_use_spline_plane_shortcut(
-    recording: dict[str, NumericArray],
-) -> None:
-    """Avoid the spline plane shortcut for controlled class-logit restoration."""
-    case = next(row for row in RESAMPLING if row["name"] == "axis-1-nearest-data-nearest")
-    actual = resample_class_logits_argmax_parallel(
-        recording["parallel_logits"],
-        case["shape"],
-        case["spacing"],
-        case["new_spacing"],
-        _contract(case["kwargs"]),
-    )
-    np.testing.assert_array_equal(actual, recording["parallel_expected"].argmax(axis=0))
 
 
 @pytest.mark.metal

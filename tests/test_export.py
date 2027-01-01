@@ -9,7 +9,7 @@ from zipfile import ZipFile
 
 import numpy as np
 import pytest
-from hypothesis import given
+from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from nnunet_mlx.data.labels import parse_dataset_label_semantics
@@ -254,61 +254,6 @@ def test_mapped_ensemble_falls_back_to_host_restoration_for_separate_z(
     np.testing.assert_array_equal(actual.segmentation, expected.segmentation, strict=True)
 
 
-@pytest.mark.host
-def test_mapped_ensemble_rejects_regions_and_non_3d_inputs(
-    tiny_model_plans: dict[str, object],
-) -> None:
-    """Reject region models, 2-D patches, and non-4-D inputs before mapping storage."""
-    from nnunet_mlx.errors import ContractError
-    from nnunet_mlx.prediction.export import predict_mapped_ensemble
-    from nnunet_mlx.prediction.inference import ArrayPredictor
-
-    plans = PlansContract.from_payload(tiny_model_plans, configuration="3d_fullres")
-    class_semantics = parse_dataset_label_semantics({"labels": {"background": 0, "a": 1}})
-    region_semantics = parse_dataset_label_semantics({
-        "labels": {"background": 0, "whole": [1, 2], "core": 2},
-        "regions_class_order": [1, 2],
-    })
-    properties: dict[str, object] = {
-        "spacing": [1.0, 1.0, 1.0],
-        "shape_before_cropping": [4, 4, 4],
-        "shape_after_cropping_and_before_resampling": [4, 4, 4],
-        "bbox_used_for_cropping": [[0, 4], [0, 4], [0, 4]],
-    }
-    region_runner = ArrayPredictor(
-        (_ScaledModel(1.0),),
-        patch_size=(4, 4, 4),
-        num_outputs=2,
-        regions_class_order=region_semantics.regions_class_order,
-    )
-    with pytest.raises(ContractError, match="class model"):
-        predict_mapped_ensemble(
-            region_runner,
-            np.ones((2, 4, 4, 4), dtype=np.float32),
-            properties,
-            plans,
-            region_semantics,
-        )
-    runner_2d = ArrayPredictor((_ScaledModel(1.0),), patch_size=(4, 4), num_outputs=2)
-    with pytest.raises(ContractError, match="3-D volume data"):
-        predict_mapped_ensemble(
-            runner_2d,
-            np.ones((2, 4, 4, 4), dtype=np.float32),
-            properties,
-            plans,
-            class_semantics,
-        )
-    runner_3d = ArrayPredictor((_ScaledModel(1.0),), patch_size=(4, 4, 4), num_outputs=2)
-    with pytest.raises(ContractError, match="3-D volume data"):
-        predict_mapped_ensemble(
-            runner_3d,
-            np.ones((2, 4, 4), dtype=np.float32),
-            properties,
-            plans,
-            class_semantics,
-        )
-
-
 @pytest.mark.metal
 def test_streaming_restoration_falls_back_to_host_when_fused_range_exceeded(
     tiny_model_plans: dict[str, object],
@@ -432,6 +377,7 @@ def test_export_rejects_directory_at_output_even_with_overwrite(
 
 @pytest.mark.host
 @pytest.mark.parametrize("fortran", (False, True))
+@settings(max_examples=12, deadline=None, derandomize=True)
 @given(
     values=st.lists(
         st.floats(width=32, allow_nan=False, allow_infinity=False),

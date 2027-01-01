@@ -272,42 +272,6 @@ def _restore_probability_chunks(
     return segmentation, probabilities
 
 
-def predict_same_grid_segmentation(
-    predictor: ArrayPredictor,
-    data: InputArray,
-    properties: Mapping[str, object],
-    plans: PlansContract,
-    semantics: LabelSemantics,
-) -> RestoredPrediction | None:
-    """Stream labels for one 3-D class fold with no logit-grid resampling.
-
-    Return ``None`` for ensembles, regions, 2-D models or changed spatial grids;
-    those cases must restore or average scores before choosing labels. Call only
-    when neither probabilities nor host logits were requested. Tile arithmetic,
-    crop restoration and inverse transposition match the existing logit path.
-    """
-    if (
-        len(predictor.models) != 1
-        or len(predictor.patch_size) != 3
-        or semantics.has_regions
-        or semantics.output_channels > np.iinfo(np.uint16).max
-    ):
-        return None
-    if data.shape[1:] != _crop_shape(properties):
-        return None
-    shape_before = _shape(properties.get("shape_before_cropping"), name="shape_before_cropping")
-    bounding_box = _bounding_box(properties.get("bbox_used_for_cropping"), shape_before)
-    cropped = predict_labels(
-        predictor.models[0], data, patch_size=predictor.patch_size,
-        num_classes=predictor.num_outputs, mirroring_axes=predictor.mirroring_axes,
-        step_fraction=predictor.step_fraction, accumulation=predictor.accumulation,
-    )
-    return RestoredPrediction(
-        segmentation=_uncrop_segmentation(cropped, shape_before, bounding_box, plans),
-        probabilities=None,
-    )
-
-
 def predict_streaming_restored_segmentation(
     predictor: ArrayPredictor,
     data: InputArray,
@@ -331,7 +295,15 @@ def predict_streaming_restored_segmentation(
     if data.shape[1:] == crop_shape:
         if background_override is not None:
             return None
-        return predict_same_grid_segmentation(predictor, data, properties, plans, semantics)
+        cropped = predict_labels(
+            predictor.models[0], data, patch_size=predictor.patch_size,
+            num_classes=predictor.num_outputs, mirroring_axes=predictor.mirroring_axes,
+            step_fraction=predictor.step_fraction, accumulation=predictor.accumulation,
+        )
+        return RestoredPrediction(
+            segmentation=_uncrop_segmentation(cropped, shape_before, bounding_box, plans),
+            probabilities=None,
+        )
     current, original = _prediction_resampling_spacings(properties, plans)
     if not device_class_restore_supported(
         data.shape[1:], crop_shape, current, original,

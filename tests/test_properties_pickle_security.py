@@ -6,12 +6,9 @@ import copyreg
 import pickle
 import pickletools
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import numpy as np
 import pytest
-from hypothesis import given, settings
-from hypothesis import strategies as st
 
 from nnunet_mlx.data.labels import parse_dataset_label_semantics
 from nnunet_mlx.errors import ContractError
@@ -113,26 +110,20 @@ def test_probability_merge_rejects_executable_pickle_without_running_it(
 @pytest.mark.host
 @pytest.mark.parametrize("protocol", (4, pickle.HIGHEST_PROTOCOL))
 @pytest.mark.parametrize("fortran", (False, True))
-@settings(max_examples=12, derandomize=True)
-@given(
-    scale=st.integers(1, 256),
-    offset=st.integers(-1000, 1000),
-)
 def test_case_properties_accept_plain_numpy_metadata(
-    protocol: int, scale: int, offset: int, fortran: bool,
+    tmp_path: Path, protocol: int, fortran: bool,
 ) -> None:
     """Accept supported plain NumPy values in properties metadata."""
     affine = np.eye(4, dtype=np.float64, order="F" if fortran else "C")
-    affine[0, 0], affine[0, 3] = scale / 16, offset
-    spacing = (np.float32(scale / 16), 2.0, 3.0)
+    affine[0, 0], affine[0, 3] = 1.75, -125.0
+    spacing = (np.float32(1.75), 2.0, 3.0)
     expected: dict[str, object] = {
         "spacing": spacing,
         "affine": affine,
     }
-    with TemporaryDirectory() as directory:
-        properties = Path(directory) / "case.pkl"
-        properties.write_bytes(pickle.dumps(expected, protocol=protocol))
-        loaded = load_properties_pickle(properties)
+    properties = tmp_path / "case.pkl"
+    properties.write_bytes(pickle.dumps(expected, protocol=protocol))
+    loaded = load_properties_pickle(properties)
     assert loaded["spacing"] == spacing
     np.testing.assert_array_equal(np.asarray(loaded["affine"]), affine, strict=True)
 

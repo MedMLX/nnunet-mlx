@@ -1239,8 +1239,6 @@ def compile_plain_inference_model(model: PlainConvUNet) -> _CompiledPlainInferen
 class _CompiledResidualInference:
     """Callable wrapper that runs a residual model with a compiled final upsample."""
 
-    compilation_scope = "final_upsample"
-
     def __init__(self, model: ResidualEncoderUNet) -> None:
         """Compile the model's final upsample; every other layer runs as uncompiled."""
         self.model = model

@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING, cast
 from medmlx_core.typing import MetalKernel
 
 from nnunet_mlx.errors import ContractError
-from nnunet_mlx.kernels.types import ShapedArray
 from nnunet_mlx.runtime import import_mlx
 
 CHUNK = 256  # oneMKL kc for the qualified small-spatial convolution
@@ -74,14 +73,10 @@ def _pair(value: object, name: str, *, minimum: int) -> tuple[int, int]:
     return int(cast(Integral, items[0])), int(cast(Integral, items[1]))
 
 
-def validated_geometry(
-    values: ShapedArray, weight: ShapedArray, bias: ShapedArray, stride: object, padding: object
+def _validated_geometry(
+    values: array, weight: array, bias: array, stride: object, padding: object
 ) -> dict[str, int]:
-    """Validate shapes, stride and padding before importing MLX.
-
-    Dtype is checked separately by ``chunked_conv2d``. The returned dimensions
-    describe an NHWC output and the Metal template constants.
-    """
+    """Validate shapes, stride and padding for NHWC output and Metal template constants."""
     if values.ndim != 4 or weight.ndim != 4 or bias.ndim != 1:
         raise ContractError("chunked convolution requires NHWC values, OHWI weight, 1-D bias")
     batch, height, width, channels = (int(size) for size in values.shape)
@@ -125,7 +120,7 @@ def chunked_conv2d(
     ``stride`` and symmetric ``padding`` each contain two integers. The lazy
     output is NHWC float32; this path has no dilation or grouped convolution.
     """
-    template = validated_geometry(values, weight, bias, stride, padding)
+    template = _validated_geometry(values, weight, bias, stride, padding)
     mx, _ = import_mlx()
     if values.dtype != mx.float32 or weight.dtype != mx.float32 or bias.dtype != mx.float32:
         raise ContractError("chunked convolution requires float32 values, weight and bias")

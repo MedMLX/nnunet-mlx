@@ -12,9 +12,6 @@ from medmlx_core.files import PathLike
 from nnunet_mlx import medmlx
 from nnunet_mlx.medmlx_types import RunResult
 from nnunet_mlx.named_models import READINESS
-from nnunet_mlx.training.medmlx import train_folder
-
-train = train_folder
 
 MODEL: ModelDeclaration = {
     "id": "nnunet",

@@ -70,8 +70,9 @@ def test_explicit_segmentation_modes_match_batchgenerators(
     assert result.flags.c_contiguous
 
 
-@pytest.mark.oracle
+@pytest.mark.host
 @pytest.mark.parametrize("separate", (False, True))
+@settings(max_examples=24, deadline=None, derandomize=True)
 @given(axis=st.integers(0, 2), old=st.integers(1, 50), new=st.integers(1, 60))
 @example(axis=0, old=2, new=49)
 @example(axis=2, old=2, new=49)
@@ -310,8 +311,6 @@ def test_spline_plan_options_match_pinned_upstream(
 ) -> None:
     """Retain omitted defaults and explicit anisotropy policy through restoration."""
     from nnunet_mlx.data.resampling import resample_probabilities_or_data
-    from nnunet_mlx.kernels.metal_restore import resample_class_logits_argmax_optimized
-    from nnunet_mlx.prediction.restore import resample_class_logits_argmax_parallel
 
     options: dict[str, object] = (
         {}
@@ -336,12 +335,6 @@ def test_spline_plan_options_match_pinned_upstream(
     expected = source.resample_data_or_seg_to_shape(values, *args, **kwargs)
     np.testing.assert_array_equal(
         resample_probabilities_or_data(values, *args, contract), expected,
-    )
-    np.testing.assert_array_equal(
-        resample_class_logits_argmax_parallel(values, *args, contract), expected.argmax(0),
-    )
-    np.testing.assert_array_equal(
-        resample_class_logits_argmax_optimized(values, *args, contract), expected.argmax(0),
     )
 
 

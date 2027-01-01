@@ -105,6 +105,3 @@ def run_postprocessing_pkl_parity(*, work_dir: Path, seed: int) -> ContractParit
             ),
         ),
     )
-
-
-__all__ = ["run_postprocessing_pkl_parity", "run_remove_largest_component_parity"]

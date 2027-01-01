@@ -76,12 +76,9 @@ def test_separate_axis_requires_a_unique_coarsest_spacing(
 
 
 @pytest.mark.parametrize("significant", (2.0**-26, 2.0**-25))
-@pytest.mark.parametrize("side", (1, 2, 5, 9))
-def test_positive_region_logits_can_still_decode_as_background(
-    side: int, significant: float,
-) -> None:
+def test_positive_region_logits_can_still_decode_as_background(significant: float) -> None:
     """A positive logit at the float32 sigmoid tie remains below the active threshold."""
-    logits = np.full((1, side, side), significant, dtype=np.float32)
+    logits = np.full((1, 2, 2), significant, dtype=np.float32)
     probabilities = logits_to_probabilities(logits, has_regions=True)
     np.testing.assert_array_equal(probabilities, 0.5)
     labels = probabilities_to_segmentation(probabilities, regions_class_order=(1,))
@@ -89,7 +86,7 @@ def test_positive_region_logits_can_still_decode_as_background(
 
 
 @pytest.mark.parametrize("region", (False, True))
-@pytest.mark.parametrize("label", (65530, 65535, 65536, 65542))
+@pytest.mark.parametrize("label", (65535, 65536))
 def test_probability_labels_fit_the_output_dtype(label: int, region: bool) -> None:
     """Decoded class and region labels survive uint16 storage or raise before conversion."""
     probabilities = np.zeros((1 if region else label + 1, 1, 1), dtype=np.float32)

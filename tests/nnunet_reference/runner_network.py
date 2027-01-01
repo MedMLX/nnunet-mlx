@@ -6,7 +6,6 @@ plans and seeds. Only the pinned upstream packages run here, never nnunet_mlx.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from contextlib import AbstractContextManager
 from importlib import import_module
 from typing import TYPE_CHECKING, Protocol, Self, TypedDict, cast
@@ -66,9 +65,6 @@ class ReferenceNetwork(Protocol):
     def state_dict(self) -> dict[str, Tensor]:
         """Return the upstream network parameter mapping."""
         ...
-    def load_state_dict(self, state: Mapping[str, Tensor]) -> object:
-        """Load the supplied parameter mapping into the upstream network."""
-        ...
 
 
 class TorchNeuralApi(Protocol):
@@ -97,9 +93,6 @@ class TorchApi(Protocol):
         ...
     def device(self, device: str) -> torch.device:
         """Construct a Torch device descriptor."""
-        ...
-    def zeros(self, size: tuple[int, ...]) -> Tensor:
-        """Create a zero-filled Torch tensor."""
         ...
 
 

@@ -11,11 +11,9 @@ from typing import TYPE_CHECKING
 from nnunet_reference.arrays import host_array
 
 if TYPE_CHECKING:
-    from nnunet_mlx.model.network import PlainConvUNet, ResidualEncoderUNet
-
-
-if TYPE_CHECKING:
     from torch.nn import Module as TorchModule
+
+    from nnunet_mlx.model.network import PlainConvUNet, ResidualEncoderUNet
 
 from functools import cache
 from importlib import import_module

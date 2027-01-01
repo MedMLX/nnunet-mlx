@@ -206,40 +206,16 @@ def instance_norm(
     output_fma: bool = False,
 ) -> array:
     """Compute ordered statistics on Metal and apply the qualified oracle's output contraction."""
-    average, _, inverse = spatial_statistics(values, eps)
-    return affine_from_statistics(
-        values,
-        average,
-        inverse,
-        weight,
-        bias,
-        output_fma=output_fma,
-    )
-
-
-def affine_from_statistics(
-    values: array,
-    average: array,
-    inverse: array,
-    weight: array,
-    bias: array,
-    *,
-    output_fma: bool = False,
-) -> array:
-    """Keep affine arithmetic independently testable with oracle-supplied statistics."""
     mx, _ = import_mlx()
-    _validate_values(values)
+    average, _, inverse = spatial_statistics(values, eps)
     batch, channels = values.shape[0], values.shape[-1]
     if (
-        any(v.dtype != mx.float32 for v in (average, inverse, weight, bias))
-        or average.size != batch * channels
-        or inverse.size != batch * channels
+        weight.dtype != mx.float32
+        or bias.dtype != mx.float32
         or weight.shape != (channels,)
         or bias.shape != (channels,)
     ):
-        raise ContractError(
-            "ordered affine requires matching float32 statistics and channel vectors"
-        )
+        raise ContractError("ordered affine requires matching float32 channel vectors")
     _, _, _, affine_kernel = statistics_kernels()
     return affine_kernel(
         inputs=[values, average, inverse, weight, bias],

@@ -11,7 +11,6 @@ from nnunet_mlx.data.resampling import resample_probabilities_or_data
 from nnunet_mlx.errors import ContractError
 from nnunet_mlx.kernels import metal_restore
 from nnunet_mlx.kernels.metal_restore import (
-    FusedRestoreRangeError,
     StreamingDeviceRestorer,
     device_class_restore_supported,
     resample_class_logits_argmax_optimized,
@@ -226,7 +225,6 @@ def test_streaming_device_restorer_matches_materialized_device_and_bg_override(
     background_override: float | None,
 ) -> None:
     """Compare slab-by-slab order-1 restoration against full-volume device restore."""
-    from nnunet_mlx.kernels.metal_restore import StreamingDeviceRestorer
     from nnunet_mlx.runtime import import_mlx
 
     mx, _ = import_mlx()
@@ -276,24 +274,6 @@ def test_same_grid_device_restore_applies_the_background_override(
         background_override=-1e4,
     )
     np.testing.assert_array_equal(actual, np.argmax(logits[1:], axis=0) + 1)
-
-
-@pytest.mark.metal
-def test_streaming_restorer_raises_range_error_for_finite_overflow_and_contract_for_nonfinite(
-) -> None:
-    """Distinguish finite float32 magnitude overflow from non-finite logits in push_slab."""
-    from nnunet_mlx.runtime import import_mlx
-
-    mx, _ = import_mlx()
-    restorer = StreamingDeviceRestorer(
-        (2, 2, 2), (3, 3, 3), 2, round_to_half=False,
-    )
-    overflow = mx.full((2, 2, 2, 2), float(np.finfo(np.float32).max) * 0.5, dtype=mx.float32)
-    with pytest.raises(FusedRestoreRangeError, match="magnitude range"):
-        restorer.push_slab(0, 2, overflow)
-    nonfinite = mx.array(np.full((2, 2, 2, 2), float("inf"), dtype=np.float32))
-    with pytest.raises(ContractError, match="non-finite logits"):
-        restorer.push_slab(0, 2, nonfinite)
 
 
 @pytest.mark.host

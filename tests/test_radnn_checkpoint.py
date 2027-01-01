@@ -21,12 +21,10 @@ from nnunet_mlx.errors import ContractError
 from nnunet_mlx.model.topology import PlainConvUNetSpec
 from nnunet_mlx.named_models import aortaseg2024
 from nnunet_mlx.named_models.dkfz import (
-    atlas2023_liver,
     hepaticvessel,
     isles2022,
     kits2023,
-    topcow2024,
-    veela,
+    lidc_idri,
 )
 from nnunet_mlx.storage import upstream
 
@@ -82,24 +80,19 @@ def _write_checkpoint(
 
 @pytest.mark.metal
 @pytest.mark.oracle
-@pytest.mark.parametrize(("model_id", "dataset", "channel", "labels"), [
-    ("nnunet-hepaticvessel", "Dataset008_HepaticVessel", "CT", {"Tumour": 2, "Vessel": 1}),
-    ("nnunet-veela", "Dataset164_VEELA2025", "CT",
-     {"liver": 1, "hepatic vessels": 2, "portal vessels": 3}),
-    ("nnunet-atlas2023-liver", "Dataset097_atlas_bourgogne", "T1w", {"liver": 1, "tumour": 2}),
-])
 def test_named_hub_model_selects_fold_all_and_preserves_labels(
     tmp_path: Path, tiny_spec: PlainConvUNetSpec, tiny_model_plans: dict[str, object],
-    model_id: str, dataset: str, channel: str, labels: dict[str, int],
 ) -> None:
     """Exercise local and cohort inference with a competing numbered fold present."""
     pytest.importorskip("torch")
     pytest.importorskip("dynamic_network_architectures")
     nib = import_module("nibabel")
-    runner = {m.model_id: m for m in (hepaticvessel, veela, atlas2023_liver)}[model_id]
+    runner = hepaticvessel
+    dataset = "Dataset008_HepaticVessel"
+    labels = {"Tumour": 2, "Vessel": 1}
     tiny_model_plans["dataset_name"] = dataset
     description = {
-        "name": dataset, "channel_names": {"0": channel}, "file_ending": ".nii.gz",
+        "name": dataset, "channel_names": {"0": "CT"}, "file_ending": ".nii.gz",
         "labels": {"background": 0, **labels},
     }
     (tmp_path / "plans.json").write_text(json.dumps(tiny_model_plans))
@@ -236,20 +229,16 @@ def test_hub_special_contracts_unmirrored_region_ignore_and_multichannel(
         nib.load(kits_res["outputs"]["mask"]).dataobj, nib.load(warm["outputs"]["mask"]).dataobj,
     )
 
-    # Ignore-label model (TopCoW24): 14 outputs (background + 13 vessels; ignore=14 excluded).
-    topcow_dir = tmp_path / "topcow"
-    topcow_labels: dict[str, int | list[int]] = {
-        "background": 0, "BA": 1, "R-PCA": 2, "L-PCA": 3, "R-ICA": 4, "R-MCA": 5, "L-ICA": 6,
-        "L-MCA": 7, "R-Pcom": 8, "L-Pcom": 9, "Acom": 10, "R-ACA": 11, "L-ACA": 12, "3rd-A2": 13,
-        "ignore": 14,
-    }
-    make_folder(topcow_dir, "Dataset244_TopCoW24", {"0": "MRA/CTA"}, topcow_labels, 14)
-    topcow_res = topcow2024.run(
-        image_path=vol_a, weights_path=topcow_dir, output_dir=tmp_path / "topcow_out",
+    # Ignore-label model (LIDC-IDRI): 2 outputs (background + nodule; ignore=2 excluded).
+    lidc_dir = tmp_path / "lidc"
+    lidc_labels: dict[str, int | list[int]] = {"background": 0, "nodule": 1, "ignore": 2}
+    make_folder(lidc_dir, "Dataset237_LIDC", {"0": "CT"}, lidc_labels, 2)
+    lidc_res = lidc_idri.run(
+        image_path=vol_a, weights_path=lidc_dir, output_dir=tmp_path / "lidc_out",
         use_mirroring=False,
     )
-    assert [row["value"] for row in topcow_res["details"]["labels"]] == list(range(14))
-    assert topcow_res["details"].get("training_labels", {}).get("ignore") == 14
+    assert [row["value"] for row in lidc_res["details"]["labels"]] == [0, 1]
+    assert lidc_res["details"].get("training_labels", {}).get("ignore") == 2
 
     # Multi-channel model (ISLES 2022) single + cohort parity.
     isles_dir = tmp_path / "isles"
@@ -457,7 +446,7 @@ def test_load_model_bundle_reads_radnn_safetensors_in_place(
 ) -> None:
     torch = pytest.importorskip("torch")
     pytest.importorskip("dynamic_network_architectures")
-    from nnunet_mlx.model.folder import auto_detect_folds, load_model_bundle
+    from nnunet_mlx.model.folder import load_model_bundle
     from nnunet_mlx.runtime import import_mlx
 
     monkeypatch.setattr(upstream, "_read_legacy_checkpoint", _no_legacy_reader)
@@ -536,20 +525,6 @@ def test_load_model_bundle_reads_radnn_safetensors_in_place(
     with pytest.raises(ContractError, match="changed after bundle validation"):
         bundle.models[1](mlx_input)
 
-    # fold_all fallback when no numeric fold exists.
-    all_only = tmp_path / "all_only"
-    _write_checkpoint(
-        all_only / "fold_all" / _CHECKPOINT,
-        {"w": np.ones((1,), dtype=np.float32)},
-    )
-    assert auto_detect_folds(all_only, checkpoint_name="checkpoint_final") == ("all",)
-
-    # Reject ambiguous fold containing both MLX directory and SafeTensors file.
-    (source / "fold_0" / "checkpoint_final").mkdir()
-    with pytest.raises(ContractError, match="keep only one"):
-        load_model_bundle(source)
-    (source / "fold_0" / "checkpoint_final").rmdir()
-
     # Reject mixed formats across folds.
     converted = tmp_path / "converted"
     upstream.convert_trained_model(source, converted, folds=(0,), checkpoint_name=_CHECKPOINT)
@@ -570,11 +545,9 @@ def test_load_model_bundle_reads_radnn_safetensors_in_place(
     ],
 )
 def test_radnn_checkpoint_resolves_aliases_and_rejects_conflicts(
-    half: bool, alias_kind: str, conflict: bool,
+    tmp_path: Path, half: bool, alias_kind: str, conflict: bool,
 ) -> None:
     """Resolve RadNN v1 aliases by identity and reject conflicting targets."""
-    from tempfile import TemporaryDirectory
-
     from nnunet_mlx.storage.radnn_checkpoint import (
         read_radnn_checkpoint,
         read_radnn_checkpoint_metadata,
@@ -593,42 +566,41 @@ def test_radnn_checkpoint_resolves_aliases_and_rejects_conflicts(
     )
     target = "other" if conflict else key
 
-    with TemporaryDirectory() as directory:
-        path = Path(directory) / _CHECKPOINT
-        state = {
-            "network_weights": {
-                "$type": "OrderedDict",
-                "items": [
-                    [key, {"$type": "tensor", "name": key}],
-                    ["other", {"$type": "tensor", "name": "other"}],
-                    [alias, {"$type": "tensor", "name": target}],
-                ],
-            },
-            "trainer_name": "nnUNetTrainer",
-            "init_args": {"configuration": "3d_fullres", "fold": 0},
-            "current_epoch": 5,
-            "inference_allowed_mirroring_axes": {"$type": "tuple", "items": axes},
-        }
-        save_file = cast(_SaveSafeFile, import_module("safetensors.numpy").save_file)
-        save_file(
-            {
-                key: main_w,
-                "other": other_w,
-                _STATE: np.frombuffer(json.dumps(state).encode("utf-8"), dtype=np.uint8),
-            },
-            path,
-            metadata={"format": json.dumps("nnunetv2-checkpoint"), "format_version": "1"},
-        )
-        meta = read_radnn_checkpoint_metadata(path)
-        assert meta["inference_allowed_mirroring_axes"] == tuple(axes)
-        if conflict:
-            with pytest.raises(ContractError, match="conflicting RadNN"):
-                read_radnn_checkpoint(path)
-        else:
-            loaded = read_radnn_checkpoint(path)
-            weights = cast(dict[str, Weight], loaded["network_weights"])
-            assert weights[alias] is weights[key]
-            np.testing.assert_array_equal(weights[key], main_w)
+    path = tmp_path / _CHECKPOINT
+    state = {
+        "network_weights": {
+            "$type": "OrderedDict",
+            "items": [
+                [key, {"$type": "tensor", "name": key}],
+                ["other", {"$type": "tensor", "name": "other"}],
+                [alias, {"$type": "tensor", "name": target}],
+            ],
+        },
+        "trainer_name": "nnUNetTrainer",
+        "init_args": {"configuration": "3d_fullres", "fold": 0},
+        "current_epoch": 5,
+        "inference_allowed_mirroring_axes": {"$type": "tuple", "items": axes},
+    }
+    save_file = cast(_SaveSafeFile, import_module("safetensors.numpy").save_file)
+    save_file(
+        {
+            key: main_w,
+            "other": other_w,
+            _STATE: np.frombuffer(json.dumps(state).encode("utf-8"), dtype=np.uint8),
+        },
+        path,
+        metadata={"format": json.dumps("nnunetv2-checkpoint"), "format_version": "1"},
+    )
+    meta = read_radnn_checkpoint_metadata(path)
+    assert meta["inference_allowed_mirroring_axes"] == tuple(axes)
+    if conflict:
+        with pytest.raises(ContractError, match="conflicting RadNN"):
+            read_radnn_checkpoint(path)
+    else:
+        loaded = read_radnn_checkpoint(path)
+        weights = cast(dict[str, Weight], loaded["network_weights"])
+        assert weights[alias] is weights[key]
+        np.testing.assert_array_equal(weights[key], main_w)
 
 
 @pytest.mark.host

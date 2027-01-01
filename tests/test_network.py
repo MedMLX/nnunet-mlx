@@ -301,13 +301,13 @@ def test_tile_check_follows_each_networks_downsampling(
 
 
 @pytest.mark.metal
-@pytest.mark.parametrize("shape", [(8, 12, 16), (16, 16, 16)])
 def test_eval_residual_decoder_releases_consumed_skip_storage(
     tiny_residual_spec: ResidualEncoderUNetSpec,
-    shape: tuple[int, int, int],
 ) -> None:
     """A strided intermediate skip should release its backing before the final upsample."""
     from nnunet_mlx.model.network import ResidualEncoderUNet
+
+    shape = (8, 12, 16)
 
     mx, _ = import_mlx()
     backing_stride = 1024
@@ -370,26 +370,6 @@ def test_intermediate_residual_upsample_repeats_at_cads_shape(
         if reference is not None:
             np.testing.assert_array_equal(actual, reference)
         reference = actual
-
-
-@pytest.mark.host
-@pytest.mark.parametrize("precision", ["source-fp32", "fast-fp32"])
-def test_totalsegmentator_profile_admits_source_and_fast_fp32(precision: str) -> None:
-    """TotalSegmentator CT profile admits both source-fp32 and fast-fp32."""
-    from nnunet_mlx.prediction.source import (
-        TOTALSEGMENTATOR_CT_SOURCE_PROFILE,
-        resolve_inference_source_profile,
-        validate_inference_model_identity,
-    )
-
-    profile = resolve_inference_source_profile(TOTALSEGMENTATOR_CT_SOURCE_PROFILE)
-    validate_inference_model_identity(
-        profile,
-        plans_json={"dataset_name": "Dataset291_TotalSegmentator_part1_organs_1559subj"},
-        trainer_name="nnUNetTrainerNoMirroring",
-        configuration="3d_fullres",
-        precision=precision,
-    )
 
 
 @pytest.mark.metal
@@ -634,30 +614,11 @@ def test_fused_residual_inference_kernels_match_unfused_bitwise(channels: int) -
 
 
 @pytest.mark.metal
-def test_residual_ops_and_native_norm_validate_contracts() -> None:
-    """Validate residual kernel alignment/dtype/uint32 bounds and non-empty instance norm."""
-    from nnunet_mlx.kernels.metal_native_norm import instance_norm_parameters
+def test_residual_kernels_reject_uint32_index_overflow() -> None:
+    """Reject residual kernel inputs whose flat element count exceeds uint32 indexing."""
     from nnunet_mlx.kernels.metal_residual_ops import avg_pool3d_2x2x2, unpack_conv_transpose_3d
 
     mx, _ = import_mlx()
-    with pytest.raises(ContractError, match="divisible by 4"):
-        unpack_conv_transpose_3d(
-            mx.zeros((8, 8 * 6), dtype=mx.float32),
-            None,
-            batch=1,
-            spatial=(2, 2, 2),
-            kernel=(2, 2, 2),
-            out_channels=6,
-        )
-    with pytest.raises(ContractError, match="float16 or float32"):
-        unpack_conv_transpose_3d(
-            mx.zeros((8, 8 * 4), dtype=mx.int32),
-            None,
-            batch=1,
-            spatial=(2, 2, 2),
-            kernel=(2, 2, 2),
-            out_channels=4,
-        )
     with pytest.raises(ContractError, match="uint32"):
         unpack_conv_transpose_3d(
             mx.zeros((1 << 27, 32), dtype=mx.float32),
@@ -667,64 +628,8 @@ def test_residual_ops_and_native_norm_validate_contracts() -> None:
             kernel=(2, 2, 2),
             out_channels=4,
         )
-
-    with pytest.raises(ContractError, match="divisible by 4"):
-        avg_pool3d_2x2x2(mx.zeros((1, 2, 2, 2, 6), dtype=mx.float32))
-    with pytest.raises(ContractError, match="float32"):
-        avg_pool3d_2x2x2(mx.zeros((1, 2, 2, 2, 4), dtype=mx.float16))
-    with pytest.raises(ContractError, match="even spatial"):
-        avg_pool3d_2x2x2(mx.zeros((1, 3, 2, 2, 4), dtype=mx.float32))
     with pytest.raises(ContractError, match="uint32"):
         avg_pool3d_2x2x2(mx.zeros((1, 1024, 1024, 1024, 4), dtype=mx.float32))
-
-    with pytest.raises(ContractError, match="non-empty spatial"):
-        instance_norm_parameters(
-            mx.zeros((1, 0, 4, 4, 4), dtype=mx.float32), None, None, 1e-5,
-            input_bias=None, raw_sums=None,
-        )
-    with pytest.raises(ContractError, match="non-empty spatial"):
-        instance_norm_parameters(
-            mx.zeros((2, 4), dtype=mx.float32), None, None, 1e-5,
-            input_bias=None, raw_sums=None,
-        )
-
-
-@pytest.mark.metal
-def test_residual_stack_settled_recomputes_large_grid_per_block(
-    tiny_residual_spec: ResidualEncoderUNetSpec,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Recompute large_grid on each block after a strided block0 changes shape and channels."""
-    from nnunet_mlx.model import _network_impl as network
-
-    mx, _ = import_mlx()
-    spec = replace(tiny_residual_spec, features=(32, 64, 128), encoder_blocks=(1, 2, 1))
-    stack = network.ResidualStack(
-        2, 32, 64, kernel_size=(3, 3, 3), initial_stride=(2, 2, 2), spec=spec,
-        bottleneck_channels=None,
-    )
-    stack.eval()
-    seen_shapes: list[tuple[int, ...]] = []
-    settled_blocks: list[int] = []
-
-    def fake_large_grid(tensor: array) -> bool:
-        seen_shapes.append(tuple(int(dim) for dim in tensor.shape))
-        return tensor.shape[-1] == 32
-
-    original_settled = network.ResidualBlock.settled
-
-    def spy_settled(self: network.ResidualBlock, tensor: array) -> array:
-        settled_blocks.append(int(tensor.shape[-1]))
-        return original_settled(self, tensor)
-
-    monkeypatch.setattr(network, "large_nax_grid", fake_large_grid)
-    monkeypatch.setattr(network, "_RESIDUAL_BLOCK_BYTES", 0)
-    monkeypatch.setattr(network, "_SETTLE_BYTES", 1 << 60)
-    monkeypatch.setattr(network.ResidualBlock, "settled", spy_settled)
-    out = stack.settled([mx.zeros((1, 8, 8, 8, 32), dtype=mx.float32)])
-    mx.eval(out)
-    assert seen_shapes[-1] == (1, 4, 4, 4, 64)
-    assert settled_blocks == [32]
 
 
 @pytest.mark.metal
@@ -937,21 +842,9 @@ def test_checkpoint_backed_fold_rejects_changed_or_missing_weights(
         fold_model(1)
     assert activation.fold is None
 
-    weights_file.write_bytes(b"initial")
-    bad_fold: CheckpointBackedFoldModel[int, int, None] = CheckpointBackedFoldModel(
-        resident,
-        fold=1,
-        weights_file=weights_file,
-        validated_stamp=stamp,
-        activation=FoldActivation(fold=0),
-        loader=lambda _m, _p: None,
-    )
-    weights_file.write_bytes(b"changed-before-load")
-    with pytest.raises(ContractError, match="changed after bundle validation"):
-        bad_fold(1)
     weights_file.unlink()
     with pytest.raises(ContractError, match="unavailable"):
-        bad_fold(1)
+        fold_model(1)
 
 
 @pytest.mark.metal

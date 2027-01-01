@@ -2,30 +2,16 @@
 
 from __future__ import annotations
 
-import struct
-from dataclasses import dataclass
+from typing import cast
 
 import numpy as np
 import pytest
-from hypothesis import example, given
-from hypothesis import strategies as st
-from nnunet_reference.arrays import NumericArray
 from nnunet_reference.fixture_types import UpstreamRecording
 
 from nnunet_mlx.data.labels import parse_dataset_label_semantics
 from nnunet_mlx.plans import PlansContract
 from nnunet_mlx.prediction import inference
 from nnunet_mlx.prediction.export import restore_prediction
-
-
-@dataclass(frozen=True)
-class RecordedFold:
-    index: int
-
-    def __call__(self, values: object) -> object:
-        """Fail if a recorded-fold test unexpectedly executes a network."""
-        raise AssertionError("recorded-fold lookup must replace network execution")
-
 
 pytestmark = pytest.mark.host
 
@@ -151,47 +137,13 @@ def test_runner_head_conversion_matches_upstream(
 @pytest.mark.parametrize("count", [1, 2, 3, 7])
 def test_fp16_fold_rounding_matches_recorded_upstream_operations(
     controlled_runner_recording: UpstreamRecording,
-    monkeypatch: pytest.MonkeyPatch,
     count: int,
 ) -> None:
     """Match recorded FP16 rounding across multiple fold counts."""
     _, arrays = controlled_runner_recording
-
-    def recorded_fold(model: RecordedFold, *args: object, **kwargs: object) -> NumericArray:
-        """Return the seeded rounding input for one source fold."""
-        return arrays[f"rounding_input_{model.index}"]
-
-    monkeypatch.setattr(inference, "_predict_model_logits", recorded_fold)
-    actual = inference.average_fold_logits(
-        tuple(RecordedFold(index) for index in range(count)),
-        np.zeros((1, 8, 8, 8), dtype=np.float32),
-        patch_size=(8, 8, 8),
-        num_outputs=2,
+    actual = inference.combine_fold_logits(
+        (cast(inference.LogitArray, arrays[f"rounding_input_{index}"]) for index in range(count)),
+        count=count,
         accumulation="nnunet-fp16",
     )
     np.testing.assert_array_equal(actual, arrays[f"rounding_output_{count}"])
-
-
-@given(st.lists(st.integers(-32000, 32000).map(lambda n: n / 16), min_size=1, max_size=12))
-@example([2048.0, 1.0, -2048.0])
-@example([2048.5, 1.0, -2048.0])
-def test_fp16_fold_mean_rounds_each_fold_and_each_addition(scores: list[float]) -> None:
-    """Round each fold before adding it in source order and round the final mean."""
-    def half(value: float) -> float:
-        return struct.unpack("=e", struct.pack("=e", value))[0]
-
-    def fold(model: RecordedFold, *args: object, **kwargs: object) -> NumericArray:
-        return np.full((2, 1, 1), scores[model.index], dtype=np.float32)
-
-    total = half(scores[0])
-    for score in scores[1:]:
-        total = half(total + half(score))
-    expected = np.full((2, 1, 1), half(total / len(scores)), dtype=np.float16)
-    with pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.setattr(inference, "_predict_model_logits", fold)
-        actual = inference.average_fold_logits(
-            tuple(RecordedFold(index) for index in range(len(scores))),
-            np.zeros((1, 1, 1), dtype=np.float32), patch_size=(1, 1), num_outputs=2,
-            accumulation="nnunet-fp16",
-        )
-    np.testing.assert_array_equal(actual, expected, strict=True)

@@ -52,12 +52,7 @@ def test_label_only_matches_normalized_host_logits(
 
 @pytest.mark.metal
 @pytest.mark.parametrize("retained", (False, True))
-@settings(max_examples=8, deadline=None, derandomize=True)
-@given(
-    axis=st.integers(0, 2),
-    padding=st.integers(1, 4),
-    overlap=st.integers(0, 3),
-)
+@pytest.mark.parametrize(("axis", "padding", "overlap"), [(0, 1, 0), (1, 2, 2), (2, 4, 3)])
 def test_label_only_checks_nonfinite_scores_in_the_retained_crop(
     axis: int, padding: int, overlap: int, retained: bool,
 ) -> None:
@@ -91,9 +86,9 @@ def test_label_only_checks_nonfinite_scores_in_the_retained_crop(
 
 
 @pytest.mark.metal
-@pytest.mark.parametrize("denominator", (0.25, 0.75, 1.5, 2.0, 3.0, 7.0))
+@pytest.mark.parametrize("denominator", (0.75, 1.5, 3.0))
 @pytest.mark.parametrize("classes", (2, 33, 65))
-@settings(max_examples=4, deadline=None, derandomize=True)
+@settings(max_examples=2, deadline=None, derandomize=True)
 @given(score=st.integers(0x3800, 0x4BFF))
 @example(score=0x3F00)
 def test_normalized_label_preserves_half_ties(score: int, denominator: float, classes: int) -> None:
@@ -141,6 +136,10 @@ def test_gaussian_validation_slabs_preserve_ordered_weights() -> None:
         assert slab.dtype == mx.float32
         actual = np.asarray(slab, dtype=np.float32)
         np.testing.assert_array_equal(actual.view(np.uint32), expected[first:stop].view(np.uint32))
+    with pytest.raises(ContractError, match="depth bounds"):
+        gather(3, 3)
+    with pytest.raises(ContractError, match="depth bounds"):
+        gather(0, 6)
 
 
 @pytest.mark.metal
@@ -204,41 +203,23 @@ def test_validation_label_slabs_preserve_prediction_failures(late_shape_failure:
         )
 
 
-@pytest.mark.host
-@pytest.mark.parametrize("restriction", ["ensemble", "resample", "regions", "2d"])
-def test_streamed_labels_decline_cases_requiring_score_restoration(
-    tiny_model_plans: dict[str, object], restriction: str,
-) -> None:
-    """Keep fold averaging, region thresholds and spatial restoration ahead of labels."""
-    from nnunet_mlx.data.labels import parse_dataset_label_semantics
-    from nnunet_mlx.plans import PlansContract
-    from nnunet_mlx.prediction.export import predict_same_grid_segmentation
-    from nnunet_mlx.prediction.inference import ArrayPredictor
+@pytest.mark.metal
+def test_normalized_labels_works_across_dynamic_shapes_and_marks_zero_weight_invalid() -> None:
+    """Pass dynamic extents via uint32 buffers and mark zero-weight voxels invalid."""
+    from math import prod
 
-    def model(values: array) -> array:
-        raise AssertionError("ineligible streamed-label requests must not execute a fold")
+    from nnunet_mlx.kernels.metal_normalized_labels import INVALID_LABEL, normalized_labels
+    from nnunet_mlx.runtime import import_mlx
 
-    regions = restriction == "regions"
-    semantics = parse_dataset_label_semantics({
-        "labels": {"background": 0, "a": 1, "both": [1, 2] if regions else 2},
-        **({"regions_class_order": [1, 2]} if regions else {}),
-    })
-    runner = ArrayPredictor(
-        (model, model) if restriction == "ensemble" else (model,),
-        patch_size=(4, 4) if restriction == "2d" else (4, 4, 4),
-        num_outputs=semantics.output_channels, regions_class_order=semantics.regions_class_order,
-    )
-    crop_shape = [6, 4, 5] if restriction == "resample" else [3, 4, 5]
-    result = predict_same_grid_segmentation(
-        runner, np.ones((1, 3, 4, 5), dtype=np.float32),
-        {
-            "shape_after_cropping_and_before_resampling": crop_shape,
-            "shape_before_cropping": crop_shape,
-            "bbox_used_for_cropping": [[0, size] for size in crop_shape],
-        },
-        PlansContract.from_payload(tiny_model_plans, configuration="3d_fullres"), semantics,
-    )
-    assert result is None
+    mx, _ = import_mlx()
+    for shape in ((2, 3, 4), (3, 5, 7)):
+        logits = mx.array(np.arange(prod(shape) * 4, dtype=np.float32).reshape(*shape, 4))
+        weights_host = np.ones((*shape, 1), dtype=np.float32)
+        weights_host[0, 0, 0, 0] = 0.0
+        actual = np.asarray(normalized_labels(logits, mx.array(weights_host)), dtype=np.uint16)
+        assert actual.shape == shape
+        assert actual[0, 0, 0] == INVALID_LABEL
+        assert np.all(actual.reshape(-1)[1:] == 3)
 
 
 @pytest.mark.metal

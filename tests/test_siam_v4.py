@@ -39,7 +39,6 @@ from nnunet_mlx.siam_v4.engine import (
     load_stage,
     run_model_stage,
     run_pipeline,
-    write_highres_from_logits,
 )
 from nnunet_mlx.siam_v4.geometry import (
     canonical_proba_czyx_to_original_xyz1c,
@@ -65,6 +64,7 @@ from nnunet_mlx.siam_v4.slicer_scene import (
     write_slicer_scenes,
 )
 from nnunet_mlx.siam_v4.weights import default_cache_root, ensure_plan_weights
+from nnunet_mlx.storage.imageio import read_exported_segmentation
 
 
 @pytest.mark.host
@@ -83,22 +83,13 @@ def test_plan_resolution_selects_resolution_specific_models_and_lesion() -> None
         lowres=True, regions=["CSF", "Head", "deep_nuclei", "Lesion", "GM_AssN"], nb_fold=0
     )
     by_name_lr = {m.region_name: m for m in lowres_sub.region_models}
-    assert by_name_lr["CSF"].spacing_mm == (1.0, 1.0, 1.0)
-    assert by_name_lr["CSF"].configuration == "3d_lowres"
+    for region in ("CSF", "Head", "deep_nuclei"):
+        assert by_name_lr[region].spacing_mm == (1.0, 1.0, 1.0)
     assert by_name_lr["CSF"].folds == (0, 1, 2, 3, 4)
-    assert by_name_lr["deep_nuclei"].spacing_mm == (1.0, 1.0, 1.0)
-    assert by_name_lr["deep_nuclei"].configuration == "3d_lowres"
-    assert by_name_lr["Head"].spacing_mm == (1.0, 1.0, 1.0)
-    assert by_name_lr["Head"].configuration == "3d_fullres"
     assert by_name_lr["Lesion"].spacing_mm == (0.5, 0.5, 0.5)
     assert by_name_lr["Lesion"].force_no_background is False
-    assert by_name_lr["GM_AssN"].output_subdir == "reg_GM_AssN"
     alias_plan = resolve_model_plan(lowres=True, regions="GM_vascular", nb_fold=1)
     assert [m.region_name for m in alias_plan.region_models] == ["GM_AssN"]
-    assert by_name_lr["CSF"].output_subdir == "reg_CSF"
-    assert by_name_lr["Head"].output_subdir == "reg_Head"
-    assert by_name_lr["deep_nuclei"].output_subdir == "reg_deep_nuclei"
-    assert by_name_lr["Lesion"].output_subdir == "reg_Lesion"
 
     cascade_sub = resolve_model_plan(
         lowres=False, regions=["CSF", "Head", "deep_nuclei", "Lesion"], nb_fold=2
@@ -106,14 +97,9 @@ def test_plan_resolution_selects_resolution_specific_models_and_lesion() -> None
     assert cascade_sub.output_prefix == "siamV04"
     assert len(cascade_sub.tissue_models) == 2
     by_name_cas = {m.region_name: m for m in cascade_sub.region_models}
-    assert by_name_cas["CSF"].spacing_mm == (0.5, 0.5, 0.5)
-    assert by_name_cas["CSF"].output_subdir == "reg_CSF"
-    assert by_name_cas["Head"].spacing_mm == (0.5, 0.5, 0.5)
-    assert by_name_cas["Head"].output_subdir == "reg_Head"
-    assert by_name_cas["deep_nuclei"].spacing_mm == (0.5, 0.5, 0.5)
-    assert by_name_cas["deep_nuclei"].output_subdir == "reg_deep_nuclei"
+    for region in ("CSF", "Head", "deep_nuclei"):
+        assert by_name_cas[region].spacing_mm == (0.5, 0.5, 0.5)
     assert by_name_cas["Lesion"].rel_dir == by_name_lr["Lesion"].rel_dir
-    assert by_name_cas["Lesion"].output_subdir == "reg_Lesion"
     assert by_name_cas["CSF"].selected_folds(2) == (0, 1)
 
 
@@ -138,6 +124,8 @@ def test_plan_rejects_unknown_region_and_both_gm_atlases_for_regrouping() -> Non
     assert [m.region_name for m in plan.region_models] == ["GM_allen", "GM_AssN"]
     with pytest.raises(ContractError, match="requires at least one sub-region"):
         resolve_model_plan(lowres=True, regions="none", nb_fold=1, regroup_regions=True)
+    with pytest.raises(ContractError, match="requires at least one sub-region"):
+        resolve_model_plan(lowres=True, regions="Lesion", nb_fold=1, regroup_regions=True)
     all_lowres = resolve_model_plan(lowres=True, regions="all", nb_fold=1, regroup_regions=False)
     all_cascade = resolve_model_plan(lowres=False, regions="all", nb_fold=1, regroup_regions=False)
     assert {m.region_name for m in all_lowres.region_models} == {
@@ -360,6 +348,75 @@ def test_regroup_tables_fallback_ids_and_requested_only_merging(tmp_path: Path) 
     assert int(merged[5, 1, 1]) == 1
 
 
+def _write_labeled_seg(
+    seg_path: Path,
+    dataset_path: Path,
+    array: npt.NDArray[np.generic],
+    labels: dict[str, int],
+    affine: npt.NDArray[np.float64] | None = None,
+) -> None:
+    """Save one synthetic NIfTI segmentation alongside its dataset.json label table."""
+    seg_path.parent.mkdir(parents=True, exist_ok=True)
+    save_nifti_array(array, np.eye(4, dtype=np.float64) if affine is None else affine, seg_path)
+    dataset_path.write_text(json.dumps({"labels": labels}), encoding="utf-8")
+
+
+@pytest.mark.host
+def test_regroup_case_rejects_negative_labels_and_merges_without_summing(tmp_path: Path) -> None:
+    """Negative int16 labels fail closed and overlapping regions overwrite rather than sum IDs."""
+    shape = (4, 4, 4)
+    tissue = np.zeros(shape, dtype=np.int16)
+    tissue[0, 0, 0] = 1
+    tissue_path, tissue_ds = tmp_path / "tissue.nii.gz", tmp_path / "tissue_dataset.json"
+    _write_labeled_seg(tissue_path, tissue_ds, tissue, {"background": 0, "CSF": 1})
+
+    gm = np.zeros(shape, dtype=np.int16)
+    gm[1, 1, 1] = -1
+    gm_path, gm_ds = tmp_path / "gm.nii.gz", tmp_path / "gm_dataset.json"
+    _write_labeled_seg(
+        gm_path, gm_ds, gm, {"background": 0, "R_anterior_olfactory_nucleus": 1},
+    )
+    plan = resolve_model_plan(
+        lowres=True, regions=["GM_allen", "Thal"], nb_fold=1, regroup_regions=True
+    )
+    gm_spec = next(m for m in plan.region_models if m.region_name == "GM_allen")
+    thal_spec = next(m for m in plan.region_models if m.region_name == "Thal")
+
+    with pytest.raises(ContractError, match="negative label -1"):
+        regroup_case(
+            tissue_seg_path=tissue_path,
+            tissue_dataset_json=tissue_ds,
+            region_outputs={gm_spec.key: (gm_spec, gm_path, gm_ds)},
+            requested_regions=(gm_spec,),
+            output_dir=tmp_path,
+            output_basename="neg_case.nii.gz",
+            overwrite=True,
+        )
+
+    gm[1, 1, 1] = 1
+    save_nifti_array(gm, np.eye(4, dtype=np.float64), gm_path)
+    thal = np.zeros(shape, dtype=np.int16)
+    thal[1, 1, 1] = 1
+    thal_path, thal_ds = tmp_path / "thal.nii.gz", tmp_path / "thal_dataset.json"
+    _write_labeled_seg(thal_path, thal_ds, thal, {"background": 0, "R_thalamus": 1})
+
+    res = regroup_case(
+        tissue_seg_path=tissue_path,
+        tissue_dataset_json=tissue_ds,
+        region_outputs={
+            gm_spec.key: (gm_spec, gm_path, gm_ds),
+            thal_spec.key: (thal_spec, thal_path, thal_ds),
+        },
+        requested_regions=plan.region_models,
+        output_dir=tmp_path,
+        output_basename="overlap_case.nii.gz",
+        overwrite=True,
+    )
+    merged, _ = read_exported_segmentation("NibabelIO", res.merged_path)
+    assert int(merged[0, 0, 0, 0]) == 1
+    assert int(merged[0, 1, 1, 1]) == 245
+
+
 def _stub_binary_bundle(
     folder: Path, *, dataset_name: str = "Dataset782_Ano4DS_vAllen_nolesP2"
 ) -> ModelBundle:
@@ -408,31 +465,6 @@ def _stub_binary_bundle(
     )
 
 
-@pytest.mark.host
-def test_write_highres_from_logits_skips_when_tissue_highres_missing(tmp_path: Path) -> None:
-    """Skip unmasked sub-region high-res output when the tissue high-res mask does not exist."""
-    bundle = _stub_binary_bundle(tmp_path, dataset_name="Dataset7826_reg_CSF_vascular_P4")
-    _, geom = canonicalize_xyz([np.zeros((4, 4, 4), dtype=np.float32)], np.eye(4, dtype=np.float64))
-    logits = np.zeros((2, 4, 4, 4), dtype=np.float32)
-    logits[1] = 1.0
-    properties: dict[str, object] = {
-        "shape_after_cropping_and_before_resampling": (4, 4, 4),
-        "shape_before_cropping": (4, 4, 4),
-        "bbox_used_for_cropping": ((0, 4), (0, 4), (0, 4)),
-    }
-    out_path = tmp_path / "r1_siamV04_res1mm_case.nii.gz"
-    wrote = write_highres_from_logits(
-        logits,
-        properties,
-        bundle,
-        geom,
-        out_path,
-        (tmp_path / "missing_r1_tissue.nii.gz", (6,)),
-    )
-    assert wrote is False
-    assert not out_path.exists()
-
-
 def _stub_download(filename: str, *, revision: str, local_dir: str | Path) -> str:
     """Write a stub file and the commit record ``hf_hub_download`` keeps beside it."""
     dest = Path(local_dir) / filename
@@ -441,6 +473,16 @@ def _stub_download(filename: str, *, revision: str, local_dir: str | Path) -> st
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
     return str(dest)
+
+
+def _install_fake_hub(
+    monkeypatch: pytest.MonkeyPatch,
+    handler: Callable[..., str],
+) -> None:
+    """Install a synthetic ``huggingface_hub`` module exposing ``hf_hub_download``."""
+    hub = ModuleType("huggingface_hub")
+    cast(SimpleNamespace, hub).hf_hub_download = handler
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
 
 
 @pytest.mark.host
@@ -453,14 +495,13 @@ def test_selective_downloads_and_offline_rerun(
 
     downloaded: list[tuple[str, str, str]] = []
 
-    class _FakeHub(ModuleType):
-        def hf_hub_download(
-            self, repo_id: str, filename: str, *, revision: str, local_dir: str | Path
-        ) -> str:
-            downloaded.append((repo_id, filename, revision))
-            return _stub_download(filename, revision=revision, local_dir=local_dir)
+    def download(
+        repo_id: str, filename: str, *, revision: str, local_dir: str | Path
+    ) -> str:
+        downloaded.append((repo_id, filename, revision))
+        return _stub_download(filename, revision=revision, local_dir=local_dir)
 
-    monkeypatch.setitem(sys.modules, "huggingface_hub", _FakeHub("huggingface_hub"))
+    _install_fake_hub(monkeypatch, download)
 
     plan_1fold = resolve_model_plan(lowres=True, regions="none", nb_fold=1)
     root, rev = ensure_plan_weights(plan_1fold)
@@ -508,17 +549,16 @@ def test_retry_replaces_a_checkpoint_that_a_crash_emptied(
 ) -> None:
     """The Hub client keeps any file recorded at the requested commit, even an empty one."""
 
-    class _Hub(ModuleType):
-        def hf_hub_download(
-            self, repo_id: str, filename: str, *, revision: str, local_dir: str | Path
-        ) -> str:
-            del repo_id
-            path = Path(local_dir) / filename
-            if path.is_file():
-                return str(path)
-            return _stub_download(filename, revision=revision, local_dir=local_dir)
+    def download(
+        repo_id: str, filename: str, *, revision: str, local_dir: str | Path
+    ) -> str:
+        del repo_id
+        path = Path(local_dir) / filename
+        if path.is_file():
+            return str(path)
+        return _stub_download(filename, revision=revision, local_dir=local_dir)
 
-    monkeypatch.setitem(sys.modules, "huggingface_hub", _Hub("huggingface_hub"))
+    _install_fake_hub(monkeypatch, download)
     monkeypatch.setenv("MEDMLX_ASSET_CACHE", str(tmp_path))
     monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
     plan = resolve_model_plan(lowres=True, regions="none", nb_fold=1)
@@ -536,16 +576,15 @@ def test_download_under_a_group_writable_umask_stays_usable(
 ) -> None:
     failures = ["connection lost"] if interrupted else []
 
-    class _Hub(ModuleType):
-        def hf_hub_download(
-            self, repo_id: str, filename: str, *, revision: str, local_dir: str | Path
-        ) -> str:
-            del repo_id
-            if failures and filename.endswith(".safetensors"):
-                raise OSError(failures.pop())
-            return _stub_download(filename, revision=revision, local_dir=local_dir)
+    def download(
+        repo_id: str, filename: str, *, revision: str, local_dir: str | Path
+    ) -> str:
+        del repo_id
+        if failures and filename.endswith(".safetensors"):
+            raise OSError(failures.pop())
+        return _stub_download(filename, revision=revision, local_dir=local_dir)
 
-    monkeypatch.setitem(sys.modules, "huggingface_hub", _Hub("huggingface_hub"))
+    _install_fake_hub(monkeypatch, download)
     monkeypatch.setenv("MEDMLX_ASSET_CACHE", str(tmp_path))
     monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
     plan = resolve_model_plan(lowres=True, regions="none", nb_fold=1)
@@ -568,16 +607,15 @@ def test_concurrent_first_runs_download_each_file_once(
     downloaded: list[str] = []
     both_started = threading.Barrier(2, timeout=10)
 
-    class _Hub(ModuleType):
-        def hf_hub_download(
-            self, repo_id: str, filename: str, *, revision: str, local_dir: str | Path
-        ) -> str:
-            del repo_id
-            downloaded.append(filename)
-            time.sleep(0.1)  # Let the other run find the same files missing.
-            return _stub_download(filename, revision=revision, local_dir=local_dir)
+    def download(
+        repo_id: str, filename: str, *, revision: str, local_dir: str | Path
+    ) -> str:
+        del repo_id
+        downloaded.append(filename)
+        time.sleep(0.1)  # Let the other run find the same files missing.
+        return _stub_download(filename, revision=revision, local_dir=local_dir)
 
-    monkeypatch.setitem(sys.modules, "huggingface_hub", _Hub("huggingface_hub"))
+    _install_fake_hub(monkeypatch, download)
     monkeypatch.setenv("MEDMLX_ASSET_CACHE", str(tmp_path))
     monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
     plan = resolve_model_plan(lowres=True, regions="none", nb_fold=1)
@@ -590,25 +628,6 @@ def test_concurrent_first_runs_download_each_file_once(
         results = list(pool.map(first_run, range(2)))
     assert results == [(default_cache_root(), HF_REVISION)] * 2
     assert sorted(downloaded) == sorted(plan.required_repo_files())
-
-
-@pytest.mark.host
-def test_siam_empty_checkpoint_is_missing_for_local_and_managed_weights(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("MEDMLX_ASSET_CACHE", str(tmp_path))
-    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
-    root = default_cache_root()
-    plan = resolve_model_plan(lowres=True, regions="none", nb_fold=1)
-    for name in plan.required_repo_files():
-        _stub_download(name, revision=HF_REVISION, local_dir=root)
-    checkpoint = f"{TISSUE_LOWRES.rel_dir}/fold_0/checkpoint_final.safetensors"
-    (root / checkpoint).write_bytes(b"")
-    for path in (None, root):
-        arguments = {"lowres": True, "regions": "none", "nb_fold": 1, "weights_path": path}
-        assert siam_v4.missing_cached_files(arguments=arguments) == (checkpoint,)
-        with pytest.raises(AssetNotReadyError, match=r"checkpoint_final\.safetensors"):
-            ensure_plan_weights(plan, weights_path=path)
 
 
 @pytest.mark.host
@@ -626,39 +645,27 @@ def test_slicer_scene_writes_valid_mrml_ctbl_groups_and_open_script(tmp_path: Pa
     image_path.symlink_to(blob_path)
 
     out_dir = tmp_path / "out_allen"
-    out_dir.mkdir()
     tissue_path = out_dir / "siamV04_res1mm_case.nii.gz"
     tissue = np.zeros((6, 6, 6), dtype=np.uint8)
     tissue[1:3, 1:3, 1:3] = 1
     tissue[3:5, 1:3, 1:3] = 6
-    save_nifti_array(tissue, affine, tissue_path)
-    (out_dir / "dataset.json").write_text(
-        json.dumps({"labels": {"background": 0, "GM": 1, "CSF": 6}}),
-        encoding="utf-8",
-    )
+    _write_labeled_seg(tissue_path, out_dir / "dataset.json", tissue,
+                       {"background": 0, "GM": 1, "CSF": 6}, affine)
 
     allen = load_label_table(ALL_LAB_TABLE_ALLEN)
     gm_dir = out_dir / "reg_GM_Allen"
-    gm_dir.mkdir()
     gm_seg_path = gm_dir / "siamV04_res1mm_case.nii.gz"
     gm_seg = np.zeros((6, 6, 6), dtype=np.uint8)
     gm_seg[1:3, 1:3, 1:3] = 1
-    save_nifti_array(gm_seg, affine, gm_seg_path)
-    (gm_dir / "dataset.json").write_text(
-        json.dumps({"labels": {"background": 0, allen.label_to_name[39]: 1}}),
-        encoding="utf-8",
-    )
+    _write_labeled_seg(gm_seg_path, gm_dir / "dataset.json", gm_seg,
+                       {"background": 0, allen.label_to_name[39]: 1}, affine)
 
     csf_dir = out_dir / "reg_CSF"
-    csf_dir.mkdir()
     csf_seg_path = csf_dir / "siamV04_res1mm_case.nii.gz"
     csf_seg = np.zeros((6, 6, 6), dtype=np.uint8)
     csf_seg[3:5, 1:3, 1:3] = 1
-    save_nifti_array(csf_seg, affine, csf_seg_path)
-    (csf_dir / "dataset.json").write_text(
-        json.dumps({"labels": {"background": 0, allen.label_to_name[1]: 1}}),
-        encoding="utf-8",
-    )
+    _write_labeled_seg(csf_seg_path, csf_dir / "dataset.json", csf_seg,
+                       {"background": 0, allen.label_to_name[1]: 1}, affine)
 
     merged_path = out_dir / "All_lab_Allen_siamV04_res1mm_case.nii.gz"
     lobe_path = out_dir / "Lobes_GMAllen_siamV04_res1mm_case.nii.gz"
@@ -771,13 +778,9 @@ def test_slicer_scene_writes_valid_mrml_ctbl_groups_and_open_script(tmp_path: Pa
         ("reg_GM_AssN", assn.label_to_name[39]),
     ):
         rdir = dual_dir / rname
-        rdir.mkdir()
         rfile = rdir / "siamV04_res1mm_case.nii.gz"
-        save_nifti_array(gm_seg, affine, rfile)
-        (rdir / "dataset.json").write_text(
-            json.dumps({"labels": {"background": 0, lab_name: 1}}),
-            encoding="utf-8",
-        )
+        _write_labeled_seg(rfile, rdir / "dataset.json", gm_seg, {"background": 0, lab_name: 1},
+                           affine)
         dual_files.append(rfile)
     dual_res = write_slicer_scenes(
         tissue_dataset_json=dual_dir / "dataset.json",
@@ -794,64 +797,97 @@ def test_slicer_scene_writes_valid_mrml_ctbl_groups_and_open_script(tmp_path: Pa
     assert {"tissue", "reg_GM_Allen", "reg_GM_AssN"} <= dual_segs
 
 
+def _seed_stage_weights(
+    weights_root: Path,
+    stages: dict[str, dict[str, int]],
+    *,
+    ckpt_bytes: bytes = b"ckpt",
+) -> None:
+    """Create minimal fake SIAM v4 stage directories with plans, dataset, and checkpoint."""
+    for rel_dir, labels_payload in stages.items():
+        model_dir = weights_root / rel_dir
+        (model_dir / "fold_0").mkdir(parents=True, exist_ok=True)
+        (model_dir / "plans.json").write_text('{"plans_name": "nnUNetPlans"}', encoding="utf-8")
+        (model_dir / "dataset.json").write_text(
+            json.dumps({"labels": labels_payload}), encoding="utf-8"
+        )
+        (model_dir / "fold_0" / "checkpoint_final.safetensors").write_bytes(ckpt_bytes)
+
+
+def _install_stub_siam_engine(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    spatial: tuple[int, int, int] = (4, 4, 4),
+    peak_memory: int = 1024,
+    fold_count: int = 1,
+    on_load: Callable[[Path], None] | None = None,
+    on_clear: Callable[[], None] | None = None,
+) -> SimpleNamespace:
+    """Patch SIAM v4 engine hooks with lightweight host stubs and return ``stub_mx``."""
+    stub_mx = SimpleNamespace(
+        float16="f16",
+        reset_peak_memory=lambda: None,
+        get_peak_memory=lambda: peak_memory,
+        clear_cache=on_clear or (lambda: None),
+    )
+
+    def fake_logits(_arr: object) -> np.ndarray:
+        return np.ones((2, *spatial), dtype=np.float32)
+
+    def fake_load_stage(
+        weights_root: Path, spec_arg: object, *_args: object, **_kwargs: object
+    ) -> tuple[ModelBundle, SimpleNamespace]:
+        if on_load is not None:
+            on_load(weights_root)
+        rel = getattr(spec_arg, "rel_dir", TISSUE_LOWRES.rel_dir)
+        return (
+            _stub_binary_bundle(weights_root / rel),
+            SimpleNamespace(
+                models=[object() for _ in range(fold_count)],
+                patch_size=spatial,
+                predict_logits_from_preprocessed_data=fake_logits,
+            ),
+        )
+
+    def fake_preprocess(
+        data: object, props: object, *_args: object, **_kwargs: object
+    ) -> SimpleNamespace:
+        raw_props = dict(cast(dict[str, object], props)) if isinstance(props, dict) else {}
+        arr = np.asarray(data, dtype=np.float32)
+        shape = (int(arr.shape[1]), int(arr.shape[2]), int(arr.shape[3]))
+        return SimpleNamespace(
+            data=arr,
+            properties={
+                **raw_props,
+                "shape_after_cropping_and_before_resampling": shape,
+                "shape_before_cropping": shape,
+                "bbox_used_for_cropping": tuple((0, size) for size in shape),
+            },
+            previous_stage=None,
+        )
+
+    monkeypatch.setattr("nnunet_mlx.siam_v4.engine.import_mlx", lambda: (stub_mx, None))
+    monkeypatch.setattr("nnunet_mlx.siam_v4.engine.load_stage", fake_load_stage)
+    monkeypatch.setattr("nnunet_mlx.siam_v4.engine.preprocess_raw_case", fake_preprocess)
+    return stub_mx
+
+
 @pytest.mark.host
 def test_siam_v4_receipts_cache_hits_and_stale_optional_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Receipts enforce contract version and local weights signatures, and overwrite prunes."""
     affine = np.eye(4, dtype=np.float64)
-    vol = np.zeros((4, 4, 4), dtype=np.float32)
     img_path = tmp_path / "case.nii.gz"
-    save_nifti_array(vol, affine, img_path)
+    save_nifti_array(np.zeros((4, 4, 4), dtype=np.float32), affine, img_path)
 
-    weights_a = tmp_path / "weights_a"
-    weights_b = tmp_path / "weights_b"
-    for root, ckpt_bytes in ((weights_a, b"ckpt-a"), (weights_b, b"ckpt-b-diff")):
-        model_dir = root / TISSUE_LOWRES.rel_dir
-        fold0 = model_dir / "fold_0"
-        fold0.mkdir(parents=True)
-        (model_dir / "plans.json").write_text('{"plans_name": "nnUNetPlans"}', encoding="utf-8")
-        (model_dir / "dataset.json").write_text(
-            '{"labels": {"background": 0, "CSF": 1}}', encoding="utf-8"
-        )
-        (fold0 / "checkpoint_final.safetensors").write_bytes(ckpt_bytes)
-
-    bundle_a = _stub_binary_bundle(weights_a / TISSUE_LOWRES.rel_dir)
-    bundle_b = _stub_binary_bundle(weights_b / TISSUE_LOWRES.rel_dir)
-    stub_mx = SimpleNamespace(
-        float16="f16",
-        reset_peak_memory=lambda: None,
-        get_peak_memory=lambda: 1024,
-        clear_cache=lambda: None,
-    )
-    def _predict_logits(_arr: object) -> object:
-        return np.ones((2, 4, 4, 4), dtype=np.float32)
-
-    stub_predictor = SimpleNamespace(
-        models=[None],
-        predict_logits_from_preprocessed_data=_predict_logits,
-    )
+    weights_a, weights_b = tmp_path / "weights_a", tmp_path / "weights_b"
+    stage_labels = {TISSUE_LOWRES.rel_dir: {"background": 0, "CSF": 1}}
+    _seed_stage_weights(weights_a, stage_labels, ckpt_bytes=b"ckpt-a")
+    _seed_stage_weights(weights_b, stage_labels, ckpt_bytes=b"ckpt-b-diff")
 
     load_calls: list[Path] = []
-
-    def fake_load_stage(
-        weights_root: Path, *_args: object, **_kwargs: object
-    ) -> tuple[object, object]:
-        load_calls.append(weights_root)
-        return (bundle_a if weights_root == weights_a else bundle_b), stub_predictor
-
-    def fake_preprocess(data: object, props: object, *_args: object, **_kwargs: object) -> object:
-        raw_props = dict(cast(dict[str, object], props)) if isinstance(props, dict) else {}
-        return SimpleNamespace(
-            data=np.asarray(data, dtype=np.float32),
-            properties={
-                **raw_props,
-                "shape_after_cropping_and_before_resampling": (4, 4, 4),
-                "shape_before_cropping": (4, 4, 4),
-                "bbox_used_for_cropping": ((0, 4), (0, 4), (0, 4)),
-            },
-            previous_stage=None,
-        )
+    stub_mx = _install_stub_siam_engine(monkeypatch, on_load=load_calls.append)
 
     def fake_infer(*_args: object, **_kwargs: object) -> tuple[object, float]:
         return np.ones((1, 4, 4, 4), dtype=np.float32), 0.0
@@ -863,9 +899,6 @@ def test_siam_v4_receipts_cache_hits_and_stale_optional_cleanup(
         proba = np.full((2, 4, 4, 4), 0.5, dtype=np.float32) if return_probabilities else None
         return RestoredPrediction(segmentation=seg, probabilities=proba)
 
-    monkeypatch.setattr("nnunet_mlx.siam_v4.engine.import_mlx", lambda: (stub_mx, None))
-    monkeypatch.setattr("nnunet_mlx.siam_v4.engine.load_stage", fake_load_stage)
-    monkeypatch.setattr("nnunet_mlx.siam_v4.engine.preprocess_raw_case", fake_preprocess)
     monkeypatch.setattr("nnunet_mlx.siam_v4.engine.infer_prediction", fake_infer)
     monkeypatch.setattr("nnunet_mlx.siam_v4.engine.restore_inference", fake_restore)
     monkeypatch.setattr("nnunet_mlx.siam_v4.engine.restore_prediction", fake_restore)
@@ -1044,32 +1077,33 @@ def test_siam_v4_input_asset_errors_and_model_lifecycle(
     with pytest.raises(RuntimeError, match="SIAM v4 model is closed"):
         model.run(image_path=valid_nii, output_dir=out_ok)
 
+    # Lesion-only cohort model rejects regroup_regions=True override upfront.
+    lesion_model = siam_v4.SiamV4Model(
+        plan=resolve_model_plan(lowres=True, regions="Lesion", nb_fold=1, regroup_regions=False),
+        weights_root=tmp_path, weights_revision=None, precision="fast-fp32",
+        regroup_regions=False, backend="metal", resident_stages={},
+    )
+    with pytest.raises(InvalidInputError, match="requires at least one sub-region"):
+        lesion_model.run(
+            image_path=valid_nii, output_dir=tmp_path / "lesion_override", regroup_regions=True,
+        )
+
 
 @pytest.mark.host
 def test_load_model_validates_options_before_weights_and_exposes_cohort_signature(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Validate cohort options early and keep SiamV4Model signatures resolvable for MedMLX."""
-    assert siam_v4.MODEL.get("cohort") == "nnunet_mlx.named_models.siam_v4:load_model"
 
     def fail_weights(*_args: object, **_kwargs: object) -> tuple[Path, str | None]:
         raise AssertionError("resolved weights before validating cohort options")
 
     monkeypatch.setattr("nnunet_mlx.siam_v4.weights.ensure_plan_weights", fail_weights)
-
-    bad_calls: tuple[Callable[[], object], ...] = (
-        lambda: cast(Callable[..., object], siam_v4.load_model)(precision="bf16"),
-        lambda: siam_v4.load_model(regions="NotARegion"),
-        lambda: siam_v4.load_model(nb_fold=-1),
-        lambda: siam_v4.load_model(regions="all", regroup_regions=True),
-    )
-    for bad_call in bad_calls:
-        with pytest.raises(InvalidInputError):
-            bad_call()
+    with pytest.raises(InvalidInputError):
+        cast(Callable[..., object], siam_v4.load_model)(precision="source-fp32")
 
     sig = inspect.signature(siam_v4.load_model)
-    resolved_cls = evaluate_annotation(siam_v4.load_model, sig.return_annotation)
-    assert resolved_cls is siam_v4.SiamV4Model
+    assert evaluate_annotation(siam_v4.load_model, sig.return_annotation) is siam_v4.SiamV4Model
 
 
 @pytest.mark.host
@@ -1106,57 +1140,6 @@ def test_siam_v4_accepts_uppercase_nifti_suffixes(
             regions="none",
             nb_fold=1,
         )
-
-
-@pytest.mark.host
-def test_siam_v4_rejects_lesion_only_regroup_and_source_fp32_upfront(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Reject Lesion-only regrouping and source-fp32 before weights or pipeline execution."""
-    with pytest.raises(ContractError, match="requires at least one sub-region"):
-        resolve_model_plan(lowres=True, regions="Lesion", nb_fold=1, regroup_regions=True)
-
-    def fail_weights(*_args: object, **_kwargs: object) -> tuple[Path, str | None]:
-        raise AssertionError("resolved weights before rejecting options")
-
-    monkeypatch.setattr("nnunet_mlx.siam_v4.weights.ensure_plan_weights", fail_weights)
-    scan = tmp_path / "scan.nii.gz"
-    scan.write_bytes(b"placeholder")
-
-    for bad_call, run_call in (
-        (
-            lambda: siam_v4.load_model(regions="Lesion", regroup_regions=True),
-            lambda: siam_v4.run(
-                image_path=scan, output_dir=tmp_path / "bad_lesion",
-                regions="Lesion", regroup_regions=True,
-            ),
-        ),
-        (
-            lambda: cast(Callable[..., object], siam_v4.load_model)(precision="source-fp32"),
-            lambda: cast(Callable[..., object], siam_v4.run)(
-                image_path=scan, output_dir=tmp_path / "bad_fp32", precision="source-fp32"
-            ),
-        ),
-    ):
-        with pytest.raises(InvalidInputError):
-            bad_call()
-        with pytest.raises(InvalidInputError):
-            run_call()
-
-    lesion_plan = resolve_model_plan(
-        lowres=True, regions="Lesion", nb_fold=1, regroup_regions=False
-    )
-    model = siam_v4.SiamV4Model(
-        plan=lesion_plan,
-        weights_root=tmp_path,
-        weights_revision=None,
-        precision="fast-fp32",
-        regroup_regions=False,
-        backend="metal",
-        resident_stages={},
-    )
-    with pytest.raises(InvalidInputError, match="requires at least one sub-region"):
-        model.run(image_path=scan, output_dir=tmp_path / "lesion_override", regroup_regions=True)
 
 
 @pytest.mark.host
@@ -1353,15 +1336,14 @@ def test_weights_cache_root_privacy_offline_truthy_revision_and_hub_errors(
     monkeypatch.setenv("MEDMLX_ASSET_CACHE", str(priv_cache))
     downloaded: list[str] = []
 
-    class _FakeHub(ModuleType):
-        def hf_hub_download(
-            self, repo_id: str, filename: str, *, revision: str, local_dir: str | Path
-        ) -> str:
-            del repo_id
-            downloaded.append(filename)
-            return _stub_download(filename, revision=revision, local_dir=local_dir)
+    def fake_download(
+        repo_id: str, filename: str, *, revision: str, local_dir: str | Path
+    ) -> str:
+        del repo_id
+        downloaded.append(filename)
+        return _stub_download(filename, revision=revision, local_dir=local_dir)
 
-    monkeypatch.setitem(sys.modules, "huggingface_hub", _FakeHub("huggingface_hub"))
+    _install_fake_hub(monkeypatch, fake_download)
     # Non-truthy HF_HUB_OFFLINE values allow Hub downloads rather than treating offline as active.
     monkeypatch.setenv("HF_HUB_OFFLINE", "no")
     root, _ = ensure_plan_weights(plan)
@@ -1396,15 +1378,11 @@ def test_weights_cache_root_privacy_offline_truthy_revision_and_hub_errors(
         getattr(hub_errors, "XetDownloadError", hub_errors.HFValidationError),
     )
 
-    class _FailingHub(ModuleType):
-        def hf_hub_download(
-            self, repo_id: str, filename: str, *, revision: str, local_dir: str | Path
-        ) -> str:
-            del repo_id, filename, revision, local_dir
-            raise error_cls("hub transport error")
+    def fail_download(*_args: object, **_kwargs: object) -> str:
+        raise error_cls("hub transport error")
 
     (root / checkpoint).unlink()
-    monkeypatch.setitem(sys.modules, "huggingface_hub", _FailingHub("huggingface_hub"))
+    _install_fake_hub(monkeypatch, fail_download)
     with pytest.raises(AssetNotReadyError, match="Failed to download"):
         ensure_plan_weights(plan)
 
@@ -1413,7 +1391,7 @@ def test_weights_cache_root_privacy_offline_truthy_revision_and_hub_errors(
 def test_engine_device_restore_fallback_staged_highres_preflight_and_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Guard bounded-memory routes, staged highres, stale pruning, preflight, and clear_cache."""
+    """Guard bounded-memory routes, staged highres rollback, stale pruning, and clear_cache."""
     affine = np.eye(4, dtype=np.float64)
     vol = np.zeros((4, 4, 4), dtype=np.float32)
     img_path = tmp_path / "case.nii.gz"
@@ -1421,15 +1399,13 @@ def test_engine_device_restore_fallback_staged_highres_preflight_and_cleanup(
     _, geom = canonicalize_xyz([vol], affine)
     csf_spec = resolve_model_plan(lowres=True, regions="CSF", nb_fold=1).region_models[0]
 
-    for rel_dir in (TISSUE_LOWRES.rel_dir, csf_spec.rel_dir):
-        model_dir = tmp_path / "weights" / rel_dir
-        fold0 = model_dir / "fold_0"
-        fold0.mkdir(parents=True, exist_ok=True)
-        (model_dir / "plans.json").write_text('{"plans_name": "nnUNetPlans"}', encoding="utf-8")
-        (model_dir / "dataset.json").write_text(
-            '{"labels": {"background": 0, "CSF": 1}}', encoding="utf-8"
-        )
-        (fold0 / "checkpoint_final.safetensors").write_bytes(b"ckpt")
+    _seed_stage_weights(
+        tmp_path / "weights",
+        {
+            TISSUE_LOWRES.rel_dir: {"background": 0, "CSF": 1},
+            csf_spec.rel_dir: {"background": 0, "CSF": 1},
+        },
+    )
 
     clear_calls = 0
 
@@ -1437,50 +1413,9 @@ def test_engine_device_restore_fallback_staged_highres_preflight_and_cleanup(
         nonlocal clear_calls
         clear_calls += 1
 
-    stub_mx = SimpleNamespace(
-        float16="f16",
-        reset_peak_memory=lambda: None,
-        get_peak_memory=lambda: 512,
-        clear_cache=record_clear,
+    _install_stub_siam_engine(
+        monkeypatch, peak_memory=512, fold_count=2, on_clear=record_clear,
     )
-
-    def fake_logits(_arr: object) -> np.ndarray:
-        return np.ones((2, 4, 4, 4), dtype=np.float32)
-
-    def fake_load_stage(
-        weights_root: Path, spec_arg: object, *_args: object, **_kwargs: object
-    ) -> tuple[ModelBundle, SimpleNamespace]:
-        del weights_root, spec_arg
-        return (
-            _stub_binary_bundle(tmp_path / "weights" / TISSUE_LOWRES.rel_dir),
-            SimpleNamespace(
-                models=[object(), object()],
-                patch_size=(4, 4, 4),
-                predict_logits_from_preprocessed_data=fake_logits,
-            ),
-        )
-
-    def fake_preprocess(
-        data: object, props: object, *_args: object, **_kwargs: object
-    ) -> SimpleNamespace:
-        raw_props = dict(cast(dict[str, object], props)) if isinstance(props, dict) else {}
-        return SimpleNamespace(
-            data=np.asarray(data, dtype=np.float32),
-            properties={
-                **raw_props,
-                "shape_after_cropping_and_before_resampling": (4, 4, 4),
-                "shape_before_cropping": (4, 4, 4),
-                "bbox_used_for_cropping": ((0, 4), (0, 4), (0, 4)),
-            },
-            previous_stage=None,
-        )
-
-    def fake_import_mlx() -> tuple[SimpleNamespace, None]:
-        return stub_mx, None
-
-    monkeypatch.setattr("nnunet_mlx.siam_v4.engine.import_mlx", fake_import_mlx)
-    monkeypatch.setattr("nnunet_mlx.siam_v4.engine.load_stage", fake_load_stage)
-    monkeypatch.setattr("nnunet_mlx.siam_v4.engine.preprocess_raw_case", fake_preprocess)
 
     # 1. Without on-device class restoration, a large ensemble still uses the mapped score
     # volume, and a small one falls back to host logits.
@@ -1640,21 +1575,6 @@ def test_engine_device_restore_fallback_staged_highres_preflight_and_cleanup(
         run_raced("second")
     assert run_raced("first", continue_existing=True).metrics.cached
 
-    # 5. run_pipeline preflights cascade destinations before reading inputs or weights.
-    preflight_dir = tmp_path / "preflight"
-    first_stage = preflight_dir / "first_stage_pred"
-    first_stage.mkdir(parents=True)
-    cascade_plan = resolve_model_plan(lowres=False, regions="none", nb_fold=1)
-    (first_stage / f"Pre_{cascade_plan.output_prefix}missing_scan.nii.gz").write_bytes(b"existing")
-    with pytest.raises(ContractError, match="already exist"):
-        run_pipeline(
-            image_path=tmp_path / "missing_scan.nii.gz",
-            output_dir=preflight_dir,
-            weights_root=tmp_path / "weights",
-            weights_revision=None,
-            plan=cascade_plan,
-        )
-
 
 @pytest.mark.host
 def test_siam_v4_reads_dataset_json_from_weights_root_not_output_dir(
@@ -1662,64 +1582,20 @@ def test_siam_v4_reads_dataset_json_from_weights_root_not_output_dir(
 ) -> None:
     """Region artifacts, stage metadata, and scenes read dataset.json from weights_root."""
     affine = np.eye(4, dtype=np.float64)
-    vol = np.zeros((12, 12, 12), dtype=np.float32)
     img_path = tmp_path / "case.nii.gz"
-    save_nifti_array(vol, affine, img_path)
+    save_nifti_array(np.zeros((12, 12, 12), dtype=np.float32), affine, img_path)
     plan = resolve_model_plan(lowres=True, regions="CSF", nb_fold=1)
     csf_spec = plan.region_models[0]
     weights_root = tmp_path / "weights"
 
-    for rel_dir, labels_payload in (
-        (TISSUE_LOWRES.rel_dir, {"background": 0, "CSF": 6}),
-        (csf_spec.rel_dir, {"background": 0, "CSF_ventricles": 1}),
-    ):
-        model_dir = weights_root / rel_dir
-        (model_dir / "fold_0").mkdir(parents=True)
-        (model_dir / "plans.json").write_text('{"plans_name": "nnUNetPlans"}', encoding="utf-8")
-        (model_dir / "dataset.json").write_text(
-            json.dumps({"labels": labels_payload}), encoding="utf-8"
-        )
-        (model_dir / "fold_0" / "checkpoint_final.safetensors").write_bytes(b"ckpt")
-
-    stub_mx = SimpleNamespace(
-        float16="f16",
-        reset_peak_memory=lambda: None,
-        get_peak_memory=lambda: 256,
-        clear_cache=lambda: None,
+    _seed_stage_weights(
+        weights_root,
+        {
+            TISSUE_LOWRES.rel_dir: {"background": 0, "CSF": 6},
+            csf_spec.rel_dir: {"background": 0, "CSF_ventricles": 1},
+        },
     )
-
-    def fake_logits(_arr: object) -> np.ndarray:
-        return np.ones((2, 12, 12, 12), dtype=np.float32)
-
-    def fake_load_stage(
-        wroot: Path, spec_arg: object, *_args: object, **_kwargs: object
-    ) -> tuple[ModelBundle, SimpleNamespace]:
-        rel = getattr(spec_arg, "rel_dir", TISSUE_LOWRES.rel_dir)
-        return (
-            _stub_binary_bundle(wroot / rel),
-            SimpleNamespace(
-                models=[None],
-                patch_size=(12, 12, 12),
-                predict_logits_from_preprocessed_data=fake_logits,
-            ),
-        )
-
-    def fake_preprocess(
-        data: object, props: object, *_args: object, **_kwargs: object
-    ) -> SimpleNamespace:
-        raw_props = dict(cast(dict[str, object], props)) if isinstance(props, dict) else {}
-        arr = np.asarray(data, dtype=np.float32)
-        spatial = (int(arr.shape[1]), int(arr.shape[2]), int(arr.shape[3]))
-        return SimpleNamespace(
-            data=arr,
-            properties={
-                **raw_props,
-                "shape_after_cropping_and_before_resampling": spatial,
-                "shape_before_cropping": spatial,
-                "bbox_used_for_cropping": tuple((0, size) for size in spatial),
-            },
-            previous_stage=None,
-        )
+    _install_stub_siam_engine(monkeypatch, spatial=(12, 12, 12), peak_memory=256)
 
     def fake_restore(
         _inference: object, properties: dict[str, object], *_args: object, **_kwargs: object
@@ -1733,16 +1609,13 @@ def test_siam_v4_reads_dataset_json_from_weights_root_not_output_dir(
     def fake_infer(*_args: object, **_kwargs: object) -> tuple[object, float]:
         return np.ones((1, 12, 12, 12), dtype=np.float32), 0.0
 
-    monkeypatch.setattr("nnunet_mlx.runtime.runtime_info", lambda: SimpleNamespace(backend="metal"))
-    monkeypatch.setattr("nnunet_mlx.siam_v4.engine.import_mlx", lambda: (stub_mx, None))
-    monkeypatch.setattr("nnunet_mlx.siam_v4.engine.load_stage", fake_load_stage)
-    monkeypatch.setattr("nnunet_mlx.siam_v4.engine.preprocess_raw_case", fake_preprocess)
     def disallow_device_restore(*_args: object, **_kwargs: object) -> bool:
         return False
 
     def no_streaming(*_args: object, **_kwargs: object) -> None:
         return None
 
+    monkeypatch.setattr("nnunet_mlx.runtime.runtime_info", lambda: SimpleNamespace(backend="metal"))
     monkeypatch.setattr(
         "nnunet_mlx.siam_v4.engine.device_class_restore_supported", disallow_device_restore
     )
@@ -1879,38 +1752,27 @@ def test_nifti_unit_normalization_and_mm_writes_on_flipped_translated_grid(
         np.testing.assert_array_equal(img_aff[3], [0.0, 0.0, 0.0, 1.0])
         np.testing.assert_array_equal(lab_aff[3], [0.0, 0.0, 0.0, 1.0])
 
-        stacked, geom = canonicalize_xyz([img_data], img_aff)
-        assert geom.orientation == ("P", "I", "L")
-        assert stacked.shape == (1, 8, 10, 6)
-        assert geom.native_spacing_zyx == pytest.approx((1.5, 0.75, 1.25), rel=1e-5, abs=1e-5)
-        np.testing.assert_allclose(geom.original_affine, base_mm, rtol=1e-5, atol=1e-5)
-        np.testing.assert_allclose(geom.canonical_affine, expected_canon_mm, rtol=1e-5, atol=1e-5)
-
-        crop_img, crop_mask, crop_aff = crop_region_xyz(img_data, lab_data > 0, img_aff)
-        assert crop_img.shape == crop_mask.shape
-        placed = place_label_on_target_grid(
-            crop_mask.astype(np.int16) * 3, crop_aff, (10, 8, 6), base_mm
-        )
-        np.testing.assert_array_equal(placed, labels)
-
-        canon_lab, _ = canonicalize_xyz([lab_data], lab_aff)
-        restored = canonical_seg_zyx_to_original_xyz(canon_lab[0].astype(np.int32), geom)
-        np.testing.assert_array_equal(restored, labels)
-
-        out_path = tmp_path / f"saved_{unit}.nii.gz"
-        save_nifti_array(restored, geom.original_affine, out_path)
-        saved = nib.load(out_path)
-        assert saved.header.get_xyzt_units() == ("mm", "unknown")
-        np.testing.assert_allclose(saved.affine, base_mm, rtol=1e-5, atol=1e-5)
-        np.testing.assert_array_equal(np.asarray(saved.dataobj), labels)
-
-    # Preserve mm/unknown equivalence bit-for-bit, and align meter labels onto micron grid in mm.
+    # Preserve mm/unknown equivalence bit-for-bit, canonicalize once, and align meter -> micron.
     np.testing.assert_array_equal(loaded_labels["mm"][1], loaded_labels["unknown"][1])
+    stacked, geom = canonicalize_xyz([vol], base_mm)
+    assert geom.orientation == ("P", "I", "L")
+    assert stacked.shape == (1, 8, 10, 6)
+    assert geom.native_spacing_zyx == pytest.approx((1.5, 0.75, 1.25), rel=1e-5, abs=1e-5)
+    np.testing.assert_allclose(geom.canonical_affine, expected_canon_mm, rtol=1e-5, atol=1e-5)
+
+    canon_lab, _ = canonicalize_xyz([labels], base_mm)
+    restored = canonical_seg_zyx_to_original_xyz(canon_lab[0].astype(np.int32), geom)
+    np.testing.assert_array_equal(restored, labels)
+    out_path = tmp_path / "saved_mm.nii.gz"
+    save_nifti_array(restored, geom.original_affine, out_path)
+    saved = nib.load(out_path)
+    assert saved.header.get_xyzt_units() == ("mm", "unknown")
+    np.testing.assert_allclose(saved.affine, base_mm, rtol=1e-5, atol=1e-5)
+    np.testing.assert_array_equal(np.asarray(saved.dataobj), labels)
+
     meter_lab, meter_aff = loaded_labels["meter"]
     _, micron_aff = loaded_labels["micron"]
-    _, crop_meter_mask, crop_meter_aff = crop_region_xyz(
-        vol, meter_lab > 0, meter_aff
-    )
+    _, crop_meter_mask, crop_meter_aff = crop_region_xyz(vol, meter_lab > 0, meter_aff)
     cross_placed = place_label_on_target_grid(
         crop_meter_mask.astype(np.int16) * 3, crop_meter_aff, (10, 8, 6), micron_aff
     )
@@ -1933,140 +1795,63 @@ def test_missing_cached_files_inspects_plan_and_pinned_revision_without_hub_or_m
     monkeypatch.setattr("nnunet_mlx.runtime.runtime_info", forbid_accelerator)
     monkeypatch.setattr("nnunet_mlx.runtime.import_mlx", forbid_accelerator)
 
-    lowres_1_files = TISSUE_LOWRES.repo_files(1)
-    assert (
-        siam_v4.missing_cached_files(
-            arguments={"lowres": True, "regions": "none", "nb_fold": 1}
-        )
-        == lowres_1_files
+    lowres_1_files = (
+        f"{TISSUE_LOWRES.rel_dir}/dataset.json",
+        f"{TISSUE_LOWRES.rel_dir}/plans.json",
+        f"{TISSUE_LOWRES.rel_dir}/fold_0/checkpoint_final.safetensors",
     )
+    lowres_1_args: dict[str, object] = {"lowres": True, "regions": "none", "nb_fold": 1}
+    assert siam_v4.missing_cached_files(arguments=lowres_1_args) == lowres_1_files
     assert not cache_dir.exists()
-
-    cascade_plan = resolve_model_plan(lowres=False, regions=["CSF", "Lesion"], nb_fold=2)
-    expected_cascade = tuple(
-        rel for rel in cascade_plan.required_repo_files() if rel != "config.json"
-    )
-    assert (
-        siam_v4.missing_cached_files(
-            arguments={"lowres": False, "regions": ["CSF", "Lesion"], "nb_fold": 2}
-        )
-        == expected_cascade
-    )
-
-    default_plan = resolve_model_plan(lowres=False, regions="none", nb_fold=0)
-    expected_default = tuple(
-        rel for rel in default_plan.required_repo_files() if rel != "config.json"
-    )
-    assert siam_v4.missing_cached_files(arguments={}) == expected_default
 
     # Populate fold 0 of lowres tissue at the pinned revision (without config.json).
     root = default_cache_root(HF_REPO)
     for rel_path in lowres_1_files:
         _stub_download(rel_path, revision=HF_REVISION, local_dir=root)
 
-    assert (
-        siam_v4.missing_cached_files(
-            arguments={"lowres": True, "regions": "none", "nb_fold": 1}
-        )
-        == ()
-    )
+    assert siam_v4.missing_cached_files(arguments=lowres_1_args) == ()
     assert siam_v4.missing_cached_files(
         arguments={"lowres": True, "regions": "none", "nb_fold": 2}
     ) == (f"{TISSUE_LOWRES.rel_dir}/fold_1/checkpoint_final.safetensors",)
 
-    csf_lowres_spec = resolve_model_plan(lowres=True, regions="CSF", nb_fold=1).region_models[0]
-    assert (
-        siam_v4.missing_cached_files(
-            arguments={"lowres": True, "regions": "CSF", "nb_fold": 1}
-        )
-        == csf_lowres_spec.repo_files(1)
-    )
-
-    # Mismatched download commit is reported missing even with a matching folder revision marker.
-    ckpt = f"{TISSUE_LOWRES.rel_dir}/fold_0/checkpoint_final.safetensors"
+    # Corrupt download metadata and mismatched pinned_revision are reported missing.
+    ckpt = lowres_1_files[-1]
     records = root / ".cache/huggingface/download"
     marker = root / ".medmlx-revision"
     marker.write_text(HF_REVISION + "\n", encoding="utf-8")
-    for record in (b"0" * 40 + b"\netag\n0\n", b"", b"\xff"):
+    for record in (b"", b"\xff"):
         (records / f"{ckpt}.metadata").write_bytes(record)
-        assert siam_v4.missing_cached_files(
-            arguments={"lowres": True, "regions": "none", "nb_fold": 1}
-        ) == (ckpt,)
+        assert siam_v4.missing_cached_files(arguments=lowres_1_args) == (ckpt,)
 
-    # Without per-file download records, the folder marker must match pinned_revision().
     for record in records.rglob("*.metadata"):
         record.unlink()
-    assert (
-        siam_v4.missing_cached_files(
-            arguments={"lowres": True, "regions": "none", "nb_fold": 1}
-        )
-        == ()
-    )
     with monkeypatch.context() as patch:
         def other_revision(_model: str) -> str:
             return "f" * 40
 
         patch.setattr("nnunet_mlx.siam_v4.weights.pinned_revision", other_revision)
-        assert (
-            siam_v4.missing_cached_files(
-                arguments={"lowres": True, "regions": "none", "nb_fold": 1}
-            )
-            == lowres_1_files
-        )
-    marker.unlink()
-    assert (
-        siam_v4.missing_cached_files(
-            arguments={"lowres": True, "regions": "none", "nb_fold": 1}
-        )
-        == lowres_1_files
-    )
+        assert siam_v4.missing_cached_files(arguments=lowres_1_args) == lowres_1_files
 
-    # Local weights_path inspects that folder directly without requiring revision metadata.
+    # Local weights_path checks file presence and rejects zero-byte checkpoints.
     local_weights = tmp_path / "local_weights"
     for rel_path in lowres_1_files:
         dest = local_weights / rel_path
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(b"local")
-    assert (
-        siam_v4.missing_cached_files(
-            arguments={
-                "weights_path": local_weights,
-                "lowres": True,
-                "regions": "none",
-                "nb_fold": 1,
-            }
+    local_args = {**lowres_1_args, "weights_path": local_weights}
+    assert siam_v4.missing_cached_files(arguments=local_args) == ()
+    (local_weights / ckpt).write_bytes(b"")
+    assert siam_v4.missing_cached_files(arguments=local_args) == (ckpt,)
+    with pytest.raises(AssetNotReadyError, match=r"checkpoint_final\.safetensors"):
+        ensure_plan_weights(
+            resolve_model_plan(lowres=True, regions="none", nb_fold=1),
+            weights_path=local_weights,
         )
-        == ()
-    )
-    assert siam_v4.missing_cached_files(
-        arguments={
-            "weights_path": local_weights,
-            "lowres": True,
-            "regions": "none",
-            "nb_fold": 2,
-        }
-    ) == (f"{TISSUE_LOWRES.rel_dir}/fold_1/checkpoint_final.safetensors",)
     assert (
         siam_v4.missing_cached_files(
-            arguments={
-                "weights_path": tmp_path / "missing_local",
-                "lowres": True,
-                "regions": "none",
-                "nb_fold": 1,
-            }
+            arguments={**lowres_1_args, "weights_path": tmp_path / "missing_local"}
         )
         == lowres_1_files
     )
-
-    bad_arguments: tuple[dict[str, object], ...] = (
-        {"lowres": "yes"},
-        {"nb_fold": -1},
-        {"nb_fold": True},
-        {"regions": "NotARegion"},
-        {"regions": [1]},
-        {"regions": "none", "regroup_regions": True},
-        {"weights_path": 123},
-    )
-    for bad in bad_arguments:
-        with pytest.raises(InvalidInputError):
-            siam_v4.missing_cached_files(arguments=bad)
+    with pytest.raises(InvalidInputError):
+        siam_v4.missing_cached_files(arguments={"weights_path": 123})

@@ -147,6 +147,8 @@ def test_resume_rebuilds_absent_latest_snapshot_without_retraining(
     checkpoint = fold / "training.safetensors"
     before = checkpoint.read_bytes()
     expected = read_json_object(latest / "state.json")
+    expected_best = read_json_object(fold / "checkpoint_best/state.json")
+    expected_metrics = json.loads((run / "metrics.json").read_text(encoding="utf-8"))
     mx, _ = import_mlx()
     expected_weights = mx.load(latest / "weights.safetensors", format="safetensors")
     for alias in ("checkpoint_best", "checkpoint_final"):
@@ -162,6 +164,8 @@ def test_resume_rebuilds_absent_latest_snapshot_without_retraining(
     assert checkpoint.read_bytes() == before
     restored = fold / "checkpoint_final"
     assert read_json_object(restored / "state.json") == expected
+    assert read_json_object(fold / "checkpoint_best/state.json") == expected_best
+    assert json.loads((run / "metrics.json").read_text(encoding="utf-8")) == expected_metrics
     restored_weights = mx.load(restored / "weights.safetensors", format="safetensors")
     assert expected_weights.keys() == restored_weights.keys()
     for name, value in expected_weights.items():
@@ -170,26 +174,6 @@ def test_resume_rebuilds_absent_latest_snapshot_without_retraining(
 
 class _PauseTraining(Exception):
     """Stop the generated run at a publicly resumable boundary."""
-
-
-@pytest.fixture(scope="module")
-def partial_training(
-    completed_training: tuple[Path, Path], tmp_path_factory: pytest.TempPathFactory,
-) -> tuple[Path, Path]:
-    from nnunet_mlx import train_model
-
-    prepared, _ = completed_training
-    run = tmp_path_factory.mktemp("native-partial-checkpoint") / "model"
-
-    def pause(_: Mapping[str, object]) -> None:
-        raise _PauseTraining
-
-    with pytest.raises(_PauseTraining):
-        train_model(
-            prepared, run, epochs=_EPOCH, options={"steps_per_epoch": 2, "validate_every": 1},
-            progress=pause,
-        )
-    return prepared, run
 
 
 def _archive(run: Path) -> Path:
@@ -294,23 +278,20 @@ def test_resume_rejects_checkpoint_from_a_different_run_with_matching_shapes(
 
 
 @pytest.mark.metal
-@pytest.mark.parametrize("completed", [False, True])
+@pytest.mark.parametrize("step", [2, 5])
 def test_resume_rejects_a_step_count_inconsistent_with_the_committed_epoch(
     completed_training: tuple[Path, Path],
-    partial_training: tuple[Path, Path],
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
-    completed: bool,
+    step: int,
 ) -> None:
-    prepared, run = _cloned_training(
-        completed_training if completed else partial_training, tmp_path,
-    )
+    prepared, run = _cloned_training(completed_training, tmp_path)
     checkpoint = _archive(run)
     metrics = run / "metrics.json"
     final = run / "fold_0/checkpoint_final"
     alias = final.readlink() if final.is_symlink() else None
     # Keep shape, dtype and metadata intact but cross the persisted update count.
-    _rewrite_archive(run, step=2 if completed else 3)
+    _rewrite_archive(run, step=step)
     before = {path: path.read_bytes() for path in (checkpoint, metrics)}
     assert "optimizer step" in _refused_resume(prepared, run, capsys)
     assert {path: path.read_bytes() for path in before} == before

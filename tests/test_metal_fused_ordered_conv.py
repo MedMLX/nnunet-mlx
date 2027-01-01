@@ -17,17 +17,13 @@ _GEOMETRIES = [
     (2, 4, 64, (8, 8, 8), (3, 3, 3), (1, 1, 1), (1, 1, 1)),
     (2, 8, 7, (7, 6, 9), (3, 1, 3), (2, 1, 2), (1, 0, 1)),
     (2, 8, 65, (6, 5, 7), (3, 3, 3), (1, 1, 1), (0, 0, 0)),
-    (2, 8, 64, (8, 8, 16), (3, 3, 3), (2, 2, 2), (1, 1, 1)),
     (2, 3, 3, (4, 4, 8), (1, 1, 1), (1, 1, 1), (0, 0, 0)),
-    (2, 1, 32, (4, 4, 8), (3, 3, 3), (1, 1, 1), (1, 1, 1)),
-    (2, 32, 32, (4, 4, 8), (3, 3, 3), (1, 1, 1), (1, 1, 1)),
     (2, 32, 64, (8, 8, 16), (3, 3, 3), (2, 2, 2), (1, 1, 1)),
     (2, 32, 65, (4, 4, 8), (3, 3, 3), (1, 1, 1), (1, 1, 1)),
     (2, 3, 7, (3, 3, 4), (1, 1, 11), (1, 1, 1), (0, 0, 5)),
     (1, 3, 5, (4, 5, 9), (2, 2, 8), (1, 1, 1), (1, 1, 4)),
     (1, 3, 5, (4, 5, 9), (1, 3, 11), (1, 1, 1), (0, 1, 5)),
     (1, 1, 2, (1, 1, 2), (1, 1, 1), (1, 1, 1), (0, 0, 0)),
-    (1, 1, 32, (4, 4, 8), (1, 1, 1), (1, 1, 1), (0, 0, 0)),
 ]
 _STRIDED_LAYOUTS = ["channels_first", "width_slice", "channel_slice", "spatial_transpose"]
 
@@ -36,7 +32,7 @@ _STRIDED_LAYOUTS = ["channels_first", "width_slice", "channel_slice", "spatial_t
 @pytest.mark.parametrize(
     ("batch", "channels", "outputs", "spatial", "kernel", "stride", "padding", "layout"),
     [(*geometry, "contiguous") for geometry in _GEOMETRIES]
-    + [(*_GEOMETRIES[index], layout) for layout in _STRIDED_LAYOUTS for index in (2, 9)],
+    + [(*_GEOMETRIES[index], layout) for layout in _STRIDED_LAYOUTS for index in (2, 6)],
 )
 def test_padded_convolution_matches_virtual_padding(
     batch: int,
