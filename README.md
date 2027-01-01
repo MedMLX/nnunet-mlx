@@ -7,7 +7,7 @@ Train and run nnU-Net models for 3D medical image segmentation.
 [![PyPI](https://img.shields.io/pypi/v/nnunet-mlx)](https://pypi.org/project/nnunet-mlx/)
 [![Python](https://img.shields.io/pypi/pyversions/nnunet-mlx)](https://pypi.org/project/nnunet-mlx/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/nnunet-mlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0_%26_MIT-blue)](https://github.com/MedMLX/nnunet-mlx/blob/v0.13.1/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0_%26_MIT-blue)](https://github.com/MedMLX/nnunet-mlx/blob/v0.14.0/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/nnunet-liver-mlx)
 [![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
@@ -52,16 +52,13 @@ create a virtual environment with [uv](https://docs.astral.sh/uv/getting-started
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
-uv pip install "nnunet-mlx>=0.13.1"
+uv pip install "nnunet-mlx>=0.14.0"
 ```
 
 The package includes the DKFZ Hub models and SIAM v4.
 
-Version 0.14 is not released yet. It moves the DKFZ Hub runners to
-`nnunet_mlx.named_models.dkfz`, as the examples below show. In the published 0.13.1,
-import each from `nnunet_mlx.named_models`, as in
-`from nnunet_mlx.named_models import hepaticvessel`. To use 0.14 from a checkout of the
-`dev` branch, run `uv pip install -e .` in the active environment.
+Version 0.14 moved the DKFZ Hub runners to `nnunet_mlx.named_models.dkfz`. Update
+imports such as `from nnunet_mlx.named_models import hepaticvessel` from earlier versions.
 
 ## Run
 
@@ -197,9 +194,8 @@ nnunet-mlx predict -i imagesTs -o predictions -d 3 -c 3d_fullres
 
 - **Caching:** the first run converts the PyTorch checkpoints to MLX and caches the
   result in `~/.cache/nnunet-mlx` (`NNUNET_MLX_CACHE`); later runs reuse it until a
-  checkpoint changes. In 0.13.1, a refresh keeps the old folder beside its
-  replacement under a hidden `.previous-` name. From 0.14, a successful refresh
-  removes it unless it contains extra files or symbolic links.
+  checkpoint changes. A successful refresh removes the old folder unless it contains
+  extra files or symbolic links.
 - **Model selection:** `-m` takes a trained model folder instead of `-d`/`-c`/`-tr`/`-p`.
 - **Other options:** `-f`, `-chk`, `-step_size`, `--disable_tta`, `--save_probabilities`,
   `--continue_prediction`, `-npp`, `-nps`, `-prev_stage_predictions`, `-num_parts`,
@@ -305,7 +301,7 @@ For the CLI and MCP server, install the `segment` group in an isolated tool
 environment. Skip the install if you already have `medmlx[all,mcp]`.
 
 ```sh
-uv tool install --python 3.13 "medmlx[segment,mcp]>=0.17.0"
+uv tool install --python 3.13 "medmlx[segment,mcp]>=0.18.0"
 medmlx doctor nnunet-liver
 medmlx describe nnunet-liver
 ```
@@ -325,4 +321,4 @@ medmlx run nnunet-veela image_path=portal_venous.nii.gz output_dir=veins
 
 ## License
 
-[Apache-2.0](https://github.com/MedMLX/nnunet-mlx/blob/v0.13.1/LICENSE) and [MIT](https://github.com/MedMLX/nnunet-mlx/blob/v0.13.1/THIRD_PARTY_NOTICES.md#full-license-mlx-license) (derived Metal kernels). See [third-party notices](https://github.com/MedMLX/nnunet-mlx/blob/v0.13.1/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms.
+[Apache-2.0](https://github.com/MedMLX/nnunet-mlx/blob/v0.14.0/LICENSE) and [MIT](https://github.com/MedMLX/nnunet-mlx/blob/v0.14.0/THIRD_PARTY_NOTICES.md#full-license-mlx-license) (derived Metal kernels). See [third-party notices](https://github.com/MedMLX/nnunet-mlx/blob/v0.14.0/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms.
