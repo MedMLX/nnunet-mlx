@@ -110,6 +110,20 @@ trainer, `nnunet-mlx` declares 84 `medmlx.models` entry points. The
 - **MRSegmentator** averages five folds; `fast=True` uses fold 0 and `fold=` selects 0–4.
   It runs without mirroring, with `source-fp32` precision, and requires a local
   `weights_path` (`setup_supported=False`).
+- **nnU-Net Model Hub** models take `use_mirroring` and `step_fraction`. A larger step runs
+  fewer patches and can change the prediction.
+
+### Left and right
+
+nnU-Net reads voxels in the order the file stores them. A model that names left and right
+structures and was trained without left-right mirroring learns the sides from that order, so
+it swaps them on a scan stored the other way. `nnunet-hanseg-ct`, `nnunet-pddca`,
+`nnunet-toothfairy2`, `nnunet-toothfairy3`, `nnunet-topcow2024` and `nnunet-word` therefore
+turn the scan to the order of their training scans, predict, and turn the mask back. Voxels
+are flipped or reordered, never interpolated, and a scan already in that order is used as it
+is.
+
+### SIAM
 
 **SIAM** v0.3 is the contrast-agnostic head tissue model by Valabregue et al.
 ([repository](https://github.com/romainVala/SIAM), [paper](https://arxiv.org/abs/2605.02737)),

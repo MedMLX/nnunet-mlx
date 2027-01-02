@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from pathlib import Path
 from typing import TYPE_CHECKING, Self
 
 from medmlx_core.files import PathLike, input_channels
@@ -37,14 +38,34 @@ class _LoadedModel:
 class SingleImageModel(_LoadedModel):
     """Segment individual volumes on their source grids."""
 
+    def __init__(
+        self, model: medmlx.NnUNetModel, *, named_model: NamedModel | None = None,
+        trained_axes: str | None = None,
+    ) -> None:
+        super().__init__(model, named_model=named_model)
+        self._trained_axes = trained_axes
+
     def run(
         self, *, image_path: PathLike, output_dir: PathLike, overwrite: bool = False,
     ) -> RunResult:
         """Segment one CT or MRI with the loaded model."""
-        return self._model.segment_case(
-            named_model=self._named_model,
-            image_paths=[image_path], output_dir=output_dir, overwrite=overwrite,
-            grid_of="image_path",
+        def predict(image: PathLike, destination: PathLike, replace: bool) -> RunResult:
+            return self._model.segment_case(
+                named_model=self._named_model,
+                image_paths=[image], output_dir=destination, overwrite=replace,
+                grid_of="image_path",
+            )
+
+        if self._named_model is None or self._trained_axes is None:
+            return predict(image_path, output_dir, overwrite)
+        from nnunet_mlx.named_models._orientation import segment_in_axes
+
+        (source,), _ = medmlx.check_request(
+            [image_path], output_dir=output_dir, overwrite=overwrite,
+        )
+        return segment_in_axes(
+            source, Path(output_dir).expanduser(), axes=self._trained_axes,
+            name=self._named_model.model_id, overwrite=overwrite, predict=predict,
         )
 
 
