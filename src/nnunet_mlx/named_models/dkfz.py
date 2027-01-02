@@ -793,6 +793,7 @@ hanseg_ct = HubModel(
     summary="30 head and neck radiotherapy organs at risk on CT.",
     image={"modality": "CT", "units": "HU"},
     example="head_neck_ct.nii.gz", peak_memory_gb=2.3,
+    trained_axes="LPS",
 )
 
 # MSD HepaticVessel segments hepatic vessels (1) and tumors (2) on portal venous CT.
@@ -1259,6 +1260,7 @@ pddca = HubModel(
     summary="Nine head and neck radiotherapy organs at risk on CT.",
     image={"modality": "CT", "units": "HU"},
     example="head_neck_ct.nii.gz", peak_memory_gb=2.84,
+    trained_axes="RAS",
 )
 
 # PROMISE12 segments the prostate gland on T2-weighted pelvic MRI.
@@ -1430,6 +1432,7 @@ toothfairy2 = HubModel(
     summary="42 jaw, sinus, alveolar canal, restoration and tooth structures on CBCT.",
     image={"modality": "CT", "units": "HU"},
     example="dental_cbct.nii.gz", peak_memory_gb=4.77,
+    trained_axes="RAS",
 )
 
 # ToothFairy3 segments 77 jaw, sinus, canal, tooth and pulp structures on CBCT.
@@ -1523,6 +1526,7 @@ toothfairy3 = HubModel(
     summary="77 jaw, sinus, canal, restoration, tooth and dental pulp structures on CBCT.",
     image={"modality": "CT", "units": "HU"},
     example="dental_cbct.nii.gz", peak_memory_gb=6.96,
+    trained_axes="RAS",
 )
 
 # TopCoW24 segments 13 Circle of Willis vessel labels on brain CTA or MRA.
@@ -1552,6 +1556,7 @@ topcow2024 = HubModel(
     image={"modality": "CT", "units": "HU", "phase": "arterial", "contrast": "enhanced"},
     extra_images=({"modality": "MRI"},),
     example="brain_cta.nii.gz", peak_memory_gb=3.18,
+    trained_axes="LPS",
 )
 
 # TriALS 2025 Task 3 segments liver lesions (1) and liver (2) across CT phases.
@@ -1738,4 +1743,5 @@ word = HubModel(
     summary="16 abdominal and pelvic organs including rectum and femoral heads on CT.",
     image={"modality": "CT", "units": "HU"},
     example="abdomen_ct.nii.gz", peak_memory_gb=4.07,
+    trained_axes="LPS",
 )

@@ -19,6 +19,7 @@ from nnunet_mlx.errors import ContractError
 from nnunet_mlx.medmlx_types import RunResult
 from nnunet_mlx.named_models import READINESS
 from nnunet_mlx.named_models._cohort import MultiImageModel, SingleImageModel
+from nnunet_mlx.named_models._orientation import segment_in_axes
 from nnunet_mlx.plans import read_json_object
 from nnunet_mlx.storage.radnn_checkpoint import read_radnn_checkpoint_metadata
 
@@ -169,6 +170,9 @@ class HubModel(_DatasetModel):
     image: ImageInput = field(kw_only=True)
     extra_images: tuple[ImageInput, ...] = field(default=(), kw_only=True)
     example: str = field(kw_only=True)
+    # Direction of the training scans' voxel axes. Set it for a model that labels left and
+    # right and was trained without left-right mirroring: it tells the sides by voxel order.
+    trained_axes: str | None = field(default=None, kw_only=True)
 
     def _inputs(self) -> tuple[list[InputOption], dict[str, object]]:
         images = (self.image, *self.extra_images)
@@ -187,12 +191,25 @@ class HubModel(_DatasetModel):
             overwrite: Replace an existing output mask.
             use_mirroring: Average test-time flips as in the publisher's default prediction.
         """
-        return medmlx.segment_case(
-            download_id=self.model_id if weights_path is None else None,
-            named_model=self,
-            weights_path=lambda: _folder(self, weights_path), configuration="3d_fullres",
-            folds=["all"], use_mirroring=use_mirroring, image_paths=[image_path],
-            output_dir=output_dir, overwrite=overwrite, grid_of="image_path",
+        def predict(image: Path, destination: Path, replace: bool) -> RunResult:
+            return medmlx.segment_case(
+                download_id=self.model_id if weights_path is None else None,
+                named_model=self,
+                weights_path=lambda: _folder(self, weights_path), configuration="3d_fullres",
+                folds=["all"], use_mirroring=use_mirroring, image_paths=[image],
+                output_dir=destination, overwrite=replace, grid_of="image_path",
+            )
+
+        (source,), _ = medmlx.check_request(
+            [image_path], output_dir=output_dir, overwrite=overwrite, folds=["all"],
+            use_mirroring=use_mirroring,
+        )
+        output = Path(output_dir).expanduser()
+        if self.trained_axes is None:
+            return predict(source, output, overwrite)
+        return segment_in_axes(
+            source, output, axes=self.trained_axes, name=self.model_id, overwrite=overwrite,
+            predict=predict,
         )
 
     def load_model(
@@ -202,7 +219,7 @@ class HubModel(_DatasetModel):
         return SingleImageModel(medmlx.load_model(
             weights_path=lambda: _folder(self, weights_path), configuration="3d_fullres",
             folds=["all"], use_mirroring=use_mirroring,
-        ), named_model=self)
+        ), named_model=self, trained_axes=self.trained_axes)
 
 
 @dataclass(frozen=True, slots=True)
