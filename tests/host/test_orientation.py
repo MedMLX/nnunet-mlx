@@ -69,21 +69,23 @@ def test_sides_follow_the_patient_for_every_stored_order(tmp_path: Path) -> None
         assert x[labels == 1].min() > x[labels == 2].max(), order
 
 
-def test_side_labelling_models_turn_the_scan(
+def test_side_labelling_models_turn_the_scan_and_pass_the_step(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """One scan and a loaded batch both reach the predictor in the training order."""
-    seen: list[str] = []
+    seen: list[tuple[str, object]] = []
 
     def predict(**options: object) -> RunResult:
         (scan,) = cast(list[Path], options["image_paths"])
-        seen.append("".join(nib.aff2axcodes(nib.load(scan).affine)))
+        order = "".join(nib.aff2axcodes(nib.load(scan).affine))
+        seen.append((order, options.get("step_fraction")))
         return _right_half(scan, cast(Path, options["output_dir"]), False)
 
     class Loaded:
         segment_case = staticmethod(predict)
 
-    def load(**_options: object) -> Loaded:
+    def load(**options: object) -> Loaded:
+        seen.append(("load", options["step_fraction"]))
         return Loaded()
 
     monkeypatch.setattr(medmlx, "segment_case", predict)
@@ -91,12 +93,12 @@ def test_side_labelling_models_turn_the_scan(
     source = tmp_path / "ras.nii.gz"
     nib.save(nib.Nifti1Image(np.zeros(SHAPE, np.int16), np.eye(4)), source)
 
-    word.run(image_path=source, output_dir=tmp_path / "word")
+    word.run(image_path=source, output_dir=tmp_path / "word", step_fraction=0.7)
     toothfairy2.run(image_path=source, output_dir=tmp_path / "teeth")
-    word.load_model().run(image_path=source, output_dir=tmp_path / "batch")
+    word.load_model(step_fraction=0.7).run(image_path=source, output_dir=tmp_path / "batch")
     flare2022.run(image_path=source, output_dir=tmp_path / "flare")
 
-    assert seen == ["LPS", "RAS", "LPS", "RAS"]
+    assert seen == [("LPS", 0.7), ("RAS", 0.5), ("load", 0.7), ("LPS", None), ("RAS", 0.5)]
     first, batch = (nib.load(tmp_path / name / "mask.nii.gz") for name in ("word", "batch"))
     np.testing.assert_array_equal(np.asarray(first.dataobj), np.asarray(batch.dataobj))
     # In the input's RAS order the first voxel axis runs to the patient's right.

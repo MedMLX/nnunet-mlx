@@ -110,6 +110,8 @@ trainer, `nnunet-mlx` declares 84 `medmlx.models` entry points. The
 - **MRSegmentator** averages five folds; `fast=True` uses fold 0 and `fold=` selects 0–4.
   It runs without mirroring, with `source-fp32` precision, and requires a local
   `weights_path` (`setup_supported=False`).
+- **nnU-Net Model Hub** models take `use_mirroring` and `step_fraction`. A larger step runs
+  fewer patches and can change the prediction.
 
 ### Left and right
 
